@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.13](https://github.com/workos/oagen-emitters/compare/v0.25.12...v0.25.13) (2026-11-30)
+
+
+### Bug Fixes
+
+* **python:** recognize ruff-wrapped round-trip test signatures ([#329](https://github.com/workos/oagen-emitters/issues/329)) ([ab970db](https://github.com/workos/oagen-emitters/commit/ab970db9694647a3bfc39d8f5710110d6dfd5d47))
+
 ## [0.25.12](https://github.com/workos/oagen-emitters/compare/v0.25.11...v0.25.12) (2026-11-24)
 
 
