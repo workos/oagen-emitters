@@ -609,6 +609,144 @@ describe('python scoped aggregates', () => {
 
       rmSync(outputDir, { recursive: true, force: true });
     });
+
+    describe('prior signatures ruff wrapped past the line length', () => {
+      // The prior file is ruff-formatted. A model name this long pushes
+      // `    def test_<name>_round_trip(self):` past 88 columns, so ruff splits
+      // the signature after the opening parenthesis.
+      const LONG = 'WidgetWithAnExtraordinarilyLongNameThatRuffWrapsOntoThreeLines';
+      const LONG_KEY = 'widget_with_an_extraordinarily_long_name_that_ruff_wraps_onto_three_lines';
+      const wrappedDef = (method: string) => [`    def test_${method}(`, '        self,', '    ):'];
+      const count = (content: string, needle: string) => content.split(needle).length - 1;
+
+      const longSpec: ApiSpec = {
+        ...localSpec,
+        services: [
+          {
+            name: 'Widgets',
+            operations: [...localSpec.services[0].operations, mkOp('getWidgetLong', '/widgets/long/{id}', LONG)],
+          },
+        ],
+        models: [
+          ...localModels,
+          {
+            name: LONG,
+            fields: [
+              {
+                name: 'id',
+                type: { kind: 'primitive', type: 'string' },
+                required: true,
+              },
+            ],
+          },
+        ],
+      };
+      // The long-named model's file and fixture are already on disk.
+      const mkLongCtx = (outputDir: string, scopedModelNames: string[]) => {
+        const ctx = {
+          ...mkCtx(outputDir),
+          spec: longSpec,
+          scopedModelNames: new Set(scopedModelNames),
+        } as EmitterContext;
+        ctx.priorTargetManifestPaths!.add(`src/workos/widgets/models/${LONG_KEY}.py`);
+        ctx.priorTargetManifestPaths!.add(`tests/fixtures/${LONG_KEY}.json`);
+        return ctx;
+      };
+
+      it('emits an in-scope model once when its frozen neighbor precedes it', () => {
+        // WidgetLegacy is out of scope (frozen); the long-named model is in
+        // scope (re-rendered). Its stale prior group must be replaced, not
+        // kept at the tail of WidgetLegacy's group next to the fresh one.
+        const outputDir = seedPrior(
+          [
+            '    def test_widget_legacy_round_trip(self):',
+            '        data = load_fixture("widget_legacy.json")',
+            '        assert "legacy_only" not in WidgetLegacy.from_dict(data).to_dict()',
+            '',
+            ...wrappedDef(`${LONG_KEY}_round_trip`),
+            `        data = load_fixture("${LONG_KEY}.json")`,
+            `        assert "stale_long_copy" not in ${LONG}.from_dict(data).to_dict()`,
+            '',
+            ...wrappedDef(`${LONG_KEY}_minimal_payload`),
+            `        assert ${LONG}.from_dict({"id": "stale"}).to_dict() is not None`,
+          ],
+          `WidgetLegacy, ${LONG}`,
+        );
+        try {
+          const rt = generateTests(longSpec, mkLongCtx(outputDir, ['WidgetA', LONG])).find((f) => f.path === RT_PATH);
+          expect(count(rt!.content, `def test_${LONG_KEY}_round_trip(`)).toBe(1);
+          expect(count(rt!.content, `def test_${LONG_KEY}_minimal_payload(`)).toBe(1);
+          expect(rt!.content).not.toContain('stale_long_copy');
+          // The frozen neighbor keeps its own group.
+          expect(rt!.content).toContain('assert "legacy_only" not in WidgetLegacy.from_dict(data).to_dict()');
+        } finally {
+          rmSync(outputDir, { recursive: true, force: true });
+        }
+      });
+
+      it('retains an out-of-scope model when its in-scope neighbor precedes it', () => {
+        // WidgetA is in scope (re-rendered); the long-named model is out of
+        // scope but still on disk, so its prior group is frozen verbatim.
+        const longGroup = [
+          ...wrappedDef(`${LONG_KEY}_round_trip`),
+          `        data = load_fixture("${LONG_KEY}.json")`,
+          `        assert "long_only" not in ${LONG}.from_dict(data).to_dict()`,
+        ];
+        const outputDir = seedPrior(
+          [
+            '    def test_widget_a_round_trip(self):',
+            '        data = load_fixture("widget_a.json")',
+            '        assert "stale_widget_a_copy" not in WidgetA.from_dict(data).to_dict()',
+            '',
+            ...longGroup,
+          ],
+          `WidgetA, ${LONG}`,
+        );
+        try {
+          const rt = generateTests(longSpec, mkLongCtx(outputDir, ['WidgetA'])).find((f) => f.path === RT_PATH);
+          expect(rt!.content).toContain(longGroup.join('\n'));
+          expect(rt!.content).toContain(`from workos.widgets.models import WidgetA, ${LONG}`);
+          expect(rt!.content).not.toContain('stale_widget_a_copy');
+        } finally {
+          rmSync(outputDir, { recursive: true, force: true });
+        }
+      });
+
+      it('retains a removed dispatcher when an in-scope model retires the group before it', () => {
+        // WidgetA used to be a dispatcher and is in scope, so its prior
+        // dispatch group is retired. The group after it belongs to a model the
+        // spec no longer produces (its file is untouched on disk) and must be
+        // carried over on its own, not retired along with WidgetA's.
+        const removedGroup = [
+          ...wrappedDef(`${LONG_KEY}_removed_dispatches_known_variant`),
+          `        data = load_fixture("widget_a.json")`,
+          `        assert isinstance(${LONG}Removed.from_dict(data), WidgetA)`,
+        ];
+        const outputDir = seedPrior(
+          [
+            '    def test_widget_a_round_trip(self):',
+            '        assert WidgetA.from_dict({"id": "a"}).to_dict() == {"id": "a"}',
+            '',
+            '',
+            'class TestDiscriminatorDispatch:',
+            '',
+            '    def test_widget_a_dispatches_known_variant(self):',
+            '        assert "stale_widget_a_dispatch" not in WidgetA.from_dict({"id": "a"}).to_dict()',
+            '',
+            ...removedGroup,
+          ],
+          `WidgetA, ${LONG}Removed`,
+        );
+        try {
+          const rt = generateTests(localSpec, mkCtx(outputDir)).find((f) => f.path === RT_PATH);
+          expect(rt!.content).toContain(removedGroup.join('\n'));
+          expect(rt!.content).toContain(`from workos.widgets.models import WidgetA, ${LONG}Removed`);
+          expect(rt!.content).not.toContain('stale_widget_a_dispatch');
+        } finally {
+          rmSync(outputDir, { recursive: true, force: true });
+        }
+      });
+    });
   });
 
   describe('brand-new out-of-scope service gets no empty models barrel', () => {

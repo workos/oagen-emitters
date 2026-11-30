@@ -2055,6 +2055,14 @@ interface PriorRoundTripFile {
  * the next such anchor (or the end of the class). Anchoring on the first method
  * rather than enumerating every suffix keeps the parser correct when a new
  * per-model assertion is added: it lands inside the preceding group.
+ *
+ * The file on disk is ruff-formatted, not what this emitter printed. Once a
+ * signature passes the line length, ruff splits it after the opening
+ * parenthesis (`def test_<name>_round_trip(` / `self,` / `):`), so each anchor
+ * accepts both shapes. An anchor that matched only the one-line form left a
+ * long-named model without a group of its own: its methods rode along in the
+ * PRECEDING model's group, so a scoped run either emitted them twice (that
+ * neighbor frozen, the model itself in scope) or dropped them (the reverse).
  */
 function parsePriorRoundTripFile(content: string | null): PriorRoundTripFile {
   const result: PriorRoundTripFile = {
@@ -2081,12 +2089,12 @@ function parsePriorRoundTripFile(content: string | null): PriorRoundTripFile {
   const anchors: { cls: string; re: RegExp; into: AggregateBlock[] }[] = [
     {
       cls: 'TestModelRoundTrip',
-      re: /^ {4}def test_(.+)_round_trip\(self\):$/,
+      re: /^ {4}def test_(.+)_round_trip\((?:self\):)?$/,
       into: result.roundTrip,
     },
     {
       cls: 'TestDiscriminatorDispatch',
-      re: /^ {4}def test_(.+)_dispatches_known_variant\(self\):$/,
+      re: /^ {4}def test_(.+)_dispatches_known_variant\((?:self\):)?$/,
       into: result.discriminator,
     },
   ];
