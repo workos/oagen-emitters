@@ -491,7 +491,8 @@ describe('android/resources', () => {
     const content = generateResources([service], { ...ctx, resolvedOperations })[0].content;
     expect(content).toContain('public suspend fun authenticateWithCode(');
     expect(content).toContain('public suspend fun getProfileAndToken(');
-    expect(content).toContain('payload.set("client_id", transport.configuration.clientId)');
+    // One per method: the wrapper and the plain method infer in separate loops.
+    expect(content.split('payload.set("client_id", transport.configuration.clientId)')).toHaveLength(3);
     expect(content).not.toContain('client_secret');
     expect(content).not.toContain('apiKey');
   });

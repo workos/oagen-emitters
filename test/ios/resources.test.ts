@@ -182,7 +182,8 @@ describe('ios/resources', () => {
     const content = generateResources(publicSpec.services, publicCtx)[0].content;
     expect(content).toContain('public func authenticateWithCode(');
     expect(content).toContain('public func getProfileAndToken(');
-    expect(content).toContain('body.set("client_id", transport.configuration.clientID)');
+    // One per method: the wrapper and the plain method infer in separate loops.
+    expect(content.split('body.set("client_id", transport.configuration.clientID)')).toHaveLength(3);
     expect(content).not.toContain('client_secret');
     expect(content).not.toContain('apiKey');
   });
