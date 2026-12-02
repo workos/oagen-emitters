@@ -81,6 +81,112 @@ const ctx: EmitterContext = {
 };
 
 describe('ios/resources', () => {
+  it('reads credentials only through inferFromClient, so a public-client surface renders no API key', () => {
+    // `oagen generate --public-client` narrows the hints: `client_secret` is
+    // gone from every `inferFromClient` and from the body models. The emitter
+    // must have no other path to the API key — a wrapper and a plain method
+    // that infer only `client_id` render only the client ID.
+    const publicSpec: ApiSpec = {
+      ...spec,
+      services: [
+        {
+          name: 'UserManagement',
+          operations: [
+            {
+              name: 'authenticate',
+              httpMethod: 'post',
+              path: '/user_management/authenticate',
+              pathParams: [],
+              queryParams: [],
+              headerParams: [],
+              requestBody: {
+                kind: 'union',
+                variants: [{ kind: 'model', name: 'AuthorizationCodeSessionAuthenticateRequest' }],
+              },
+              response: { kind: 'model', name: 'Organization' },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+            {
+              name: 'get_profile_and_token',
+              httpMethod: 'post',
+              path: '/sso/token',
+              pathParams: [],
+              queryParams: [],
+              headerParams: [],
+              requestBody: { kind: 'model', name: 'TokenQuery' },
+              response: { kind: 'model', name: 'Organization' },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+          ],
+        },
+      ],
+      models: [
+        ...spec.models,
+        {
+          name: 'AuthorizationCodeSessionAuthenticateRequest',
+          fields: [
+            { name: 'grant_type', type: { kind: 'primitive', type: 'string' }, required: true },
+            { name: 'client_id', type: { kind: 'primitive', type: 'string' }, required: true },
+            { name: 'code', type: { kind: 'primitive', type: 'string' }, required: true },
+            { name: 'code_verifier', type: { kind: 'primitive', type: 'string' }, required: false },
+          ],
+        },
+        {
+          name: 'TokenQuery',
+          fields: [
+            { name: 'grant_type', type: { kind: 'primitive', type: 'string' }, required: true },
+            { name: 'client_id', type: { kind: 'primitive', type: 'string' }, required: true },
+            { name: 'code', type: { kind: 'primitive', type: 'string' }, required: true },
+          ],
+        },
+      ],
+    };
+    const service = publicSpec.services[0];
+    const publicCtx: EmitterContext = {
+      ...ctx,
+      spec: publicSpec,
+      resolvedOperations: [
+        {
+          operation: service.operations[0],
+          service,
+          methodName: 'authenticate',
+          mountOn: 'UserManagement',
+          defaults: {},
+          inferFromClient: [],
+          urlBuilder: false,
+          wrappers: [
+            {
+              name: 'authenticate_with_code',
+              targetVariant: 'AuthorizationCodeSessionAuthenticateRequest',
+              defaults: { grant_type: 'authorization_code' },
+              inferFromClient: ['client_id'],
+              exposedParams: ['code', 'code_verifier'],
+              optionalParams: ['code_verifier'],
+              responseModelName: 'Organization',
+            },
+          ],
+        },
+        {
+          operation: service.operations[1],
+          service,
+          methodName: 'get_profile_and_token',
+          mountOn: 'UserManagement',
+          defaults: { grant_type: 'authorization_code' },
+          inferFromClient: ['client_id'],
+          urlBuilder: false,
+        },
+      ],
+    };
+    const content = generateResources(publicSpec.services, publicCtx)[0].content;
+    expect(content).toContain('public func authenticateWithCode(');
+    expect(content).toContain('public func getProfileAndToken(');
+    expect(content).toContain('body.set("client_id", transport.configuration.clientID)');
+    expect(content).not.toContain('client_secret');
+    expect(content).not.toContain('apiKey');
+  });
+
   it('generates a resource struct per mount group', () => {
     const files = generateResources(spec.services, ctx);
     expect(files).toHaveLength(1);
