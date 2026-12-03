@@ -6,6 +6,8 @@ import {
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
   unwrapListModel,
+  catchAllField,
+  isCatchAllField,
 } from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import { conformExample, type ExampleConformer } from '../shared/fixture-examples.js';
@@ -163,6 +165,13 @@ export function generateModelFixture(
   });
 
   for (const field of deduplicatedFields) {
+    // The catch-all map names no wire key: its one sample entry sits at the
+    // top level, under a key no named field claims, as the API writes it.
+    if (isCatchAllField(model, field)) {
+      const valueType = (field.type as { valueType: TypeRef }).valueType;
+      fixture[catchAllFixtureKey(model)!] = generateFieldValue(valueType, 'value', model.name, modelMap, enumMap);
+      continue;
+    }
     // Use the original field name as the wire key (matches from_dict access patterns)
     const wireName = field.name;
     if (field.example !== undefined) {
@@ -180,6 +189,21 @@ export function generateModelFixture(
   }
 
   return fixture;
+}
+
+/**
+ * The key the fixture writes the catch-all map's sample entry under: `key`,
+ * or `extra_key`, `extra_key_2`, … when a named field already claims each
+ * earlier one. Undefined for a model with no catch-all field.
+ */
+export function catchAllFixtureKey(model: Model): string | undefined {
+  const catchAll = catchAllField(model);
+  if (!catchAll) return undefined;
+  const named = new Set(model.fields.filter((f) => f !== catchAll).map((f) => f.name));
+  if (!named.has('key')) return 'key';
+  let key = 'extra_key';
+  for (let n = 2; named.has(key); n++) key = `extra_key_${n}`;
+  return key;
 }
 
 /** The first `[value, variantModelName]` of a discriminated union's mapping, if any. */

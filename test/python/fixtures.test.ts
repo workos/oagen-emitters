@@ -136,3 +136,31 @@ describe('python/fixtures: self-referential examples', () => {
     expect(fixture.child).toEqual({ label: 'leaf', child: null });
   });
 });
+
+describe('python/fixtures: catch-all map field', () => {
+  const map = (valueType: TypeRef): TypeRef => ({ kind: 'map', valueType });
+  const catchAll = (valueType: TypeRef) =>
+    field('additionalProperties', map(valueType), {
+      required: false,
+      description: 'Additional properties not captured by named fields',
+    });
+
+  it('writes the sample entry of a map-only model at the top level, never under additionalProperties', () => {
+    const keyMap: Model = { name: 'AccountMap', fields: [catchAll(model('Account'))] };
+    const fixture = generateModelFixture(keyMap, modelMap(keyMap), enumMap);
+    expect(Object.keys(fixture)).toEqual(['key']);
+    expect(fixture.key).toEqual(generateModelFixture(account, modelMap(), enumMap));
+  });
+
+  it('spreads the entry beside the named fields, under a key no named field claims', () => {
+    const mixed: Model = { name: 'Mixed', fields: [field('key', str), catchAll(str)] };
+    const fixture = generateModelFixture(mixed, modelMap(mixed), enumMap);
+    expect(fixture).toEqual({ key: 'test_key', extra_key: 'test_value' });
+    const crowded: Model = { name: 'Crowded', fields: [field('key', str), field('extra_key', str), catchAll(str)] };
+    expect(generateModelFixture(crowded, modelMap(crowded), enumMap)).toEqual({
+      key: 'test_key',
+      extra_key: 'test_extra_key',
+      extra_key_2: 'test_value',
+    });
+  });
+});
