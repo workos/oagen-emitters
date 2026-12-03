@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.25.14](https://github.com/workos/oagen-emitters/compare/v0.25.13...v0.25.14) (2026-12-03)
+
+
+### Bug Fixes
+
+* **python:** do not load a fixture for a model that has none ([#333](https://github.com/workos/oagen-emitters/issues/333)) ([92133ee](https://github.com/workos/oagen-emitters/commit/92133eebec40c385fa8115434f07b75d144c0afb))
+* **python:** read a model's additionalProperties map as the entries of the object ([#335](https://github.com/workos/oagen-emitters/issues/335)) ([89293a6](https://github.com/workos/oagen-emitters/commit/89293a60fc40c660086f87505a44d65433f36ded))
+
 ## [0.25.13](https://github.com/workos/oagen-emitters/compare/v0.25.12...v0.25.13) (2026-11-30)
 
 
