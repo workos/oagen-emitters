@@ -655,3 +655,95 @@ describe('generateTests union response fixtures', () => {
     }
   });
 });
+
+describe('generateTests catch-all map field', () => {
+  // oagen pushes a component's `additionalProperties` map as its last field;
+  // a map-only response model carries nothing else.
+  const catchAll = (valueType: Model['fields'][number]['type']): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const models: Model[] = [
+    {
+      name: 'VaultKey',
+      fields: [
+        { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'ready', type: { kind: 'primitive', type: 'boolean' }, required: true },
+      ],
+    },
+    { name: 'VaultKeyMetadataResponse', fields: [catchAll({ kind: 'model', name: 'VaultKey' })] },
+    {
+      name: 'VaultLabels',
+      fields: [
+        { name: 'name', type: { kind: 'primitive', type: 'string' }, required: false },
+        catchAll({ kind: 'primitive', type: 'string' }),
+      ],
+    },
+  ];
+  const services: Service[] = [
+    {
+      name: 'Vault',
+      operations: [
+        {
+          name: 'keyMetadata',
+          httpMethod: 'put',
+          path: '/vault/v1/keys/metadata',
+          pathParams: [],
+          queryParams: [],
+          headerParams: [],
+          response: { kind: 'model', name: 'VaultKeyMetadataResponse' },
+          errors: [],
+          injectIdempotencyKey: false,
+        },
+        {
+          name: 'getLabels',
+          httpMethod: 'get',
+          path: '/vault/v1/labels',
+          pathParams: [],
+          queryParams: [],
+          headerParams: [],
+          response: { kind: 'model', name: 'VaultLabels' },
+          errors: [],
+          injectIdempotencyKey: false,
+        },
+      ],
+    },
+  ];
+  const mapSpec: ApiSpec = { ...spec, services, models };
+  const files = generateTests(mapSpec, { ...ctx, spec: mapSpec });
+  const content = files.find((f) => f.path === 'tests/test_vault.py')!.content;
+  const roundTrip = files.find((f) => f.path === 'tests/test_vault_models_round_trip.py')!.content;
+
+  it('writes the fixture of a map-only model with its entry at the top level and loads it in the response test', () => {
+    const fixture = files.find((f) => f.path === 'tests/fixtures/vault_key_metadata_response.json')!;
+    expect(JSON.parse(fixture.content)).toEqual({ key: { id: '01234', ready: true } });
+    const metadataTests = content.split('def test_key_metadata(').slice(1);
+    expect(metadataTests).toHaveLength(2);
+    for (const body of metadataTests) {
+      // The response setup is the first statement; ruff may wrap it over three lines.
+      expect(body.split('\n').slice(1, 4).join('\n')).toContain('load_fixture("vault_key_metadata_response.json")');
+    }
+    expect(content).toContain('isinstance(result, VaultKeyMetadataResponse)');
+    expect(content).not.toContain('result.additional_properties');
+  });
+
+  it('round-trips the map-only model through its fixture', () => {
+    expect(roundTrip).toContain('    def test_vault_key_metadata_response_round_trip(self):');
+    expect(roundTrip).toContain('load_fixture("vault_key_metadata_response.json")');
+    expect(roundTrip).toContain('    def test_vault_key_metadata_response_minimal_payload(self):\n        data = {}\n');
+  });
+
+  it('drops the catch-all entry by its fixture key when it checks that absent optional fields are omitted', () => {
+    expect(roundTrip).toContain(
+      '    def test_vault_labels_omits_absent_optional_non_nullable_fields(self):\n' +
+        '        data = {}\n' +
+        '        instance = VaultLabels.from_dict(data)\n' +
+        '        serialized = instance.to_dict()\n' +
+        '        assert "name" not in serialized\n' +
+        '        assert "key" not in serialized',
+    );
+    expect(roundTrip).not.toContain('"additionalProperties"');
+  });
+});

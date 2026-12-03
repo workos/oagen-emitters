@@ -21,9 +21,13 @@ import {
 } from './naming.js';
 import { resolveResourceClassName, bodyParamName } from './resources.js';
 import { buildServiceAccessPaths } from './client.js';
-import { generateFixtures, generateModelFixture, modelHasFixture } from './fixtures.js';
+import { generateFixtures, generateModelFixture, modelHasFixture, catchAllFixtureKey } from './fixtures.js';
 import { isListWrapperModel, isListMetadataModel } from './models.js';
-import { collectNonPaginatedResponseModelNames, collectReferencedListMetadataModels } from '../shared/model-utils.js';
+import {
+  collectNonPaginatedResponseModelNames,
+  collectReferencedListMetadataModels,
+  isCatchAllField,
+} from '../shared/model-utils.js';
 import {
   scopedMountGroups,
   buildResolvedLookup,
@@ -1659,6 +1663,15 @@ function buildMinimalModelPayload(model: Model, fixture: Record<string, unknown>
   return payload;
 }
 
+/**
+ * The fixture key a field's value sits under: the wire key, or, for the
+ * catch-all map (no wire key of its own), the key its sample entry is written
+ * under (`catchAllFixtureKey`).
+ */
+function fixtureKey(model: Model, field: Model['fields'][number]): string {
+  return isCatchAllField(model, field) ? catchAllFixtureKey(model)! : field.name;
+}
+
 function buildPayloadWithoutOptionalNonNullableFields(
   model: Model,
   fixture: Record<string, unknown>,
@@ -1666,7 +1679,7 @@ function buildPayloadWithoutOptionalNonNullableFields(
   const payload: Record<string, unknown> = { ...fixture };
   for (const field of model.fields) {
     if (!field.required && field.type.kind !== 'nullable') {
-      delete payload[field.name];
+      delete payload[fixtureKey(model, field)];
     }
   }
   return payload;
@@ -1908,7 +1921,7 @@ function buildDirRoundTripFile(
         body.push(`        instance = ${modelClass}.from_dict(data)`);
         body.push('        serialized = instance.to_dict()');
         for (const field of dedupFields.filter((field) => !field.required && field.type.kind !== 'nullable')) {
-          body.push(`        assert ${toPythonLiteral(field.name)} not in serialized`);
+          body.push(`        assert ${toPythonLiteral(fixtureKey(dedupModel, field))} not in serialized`);
         }
       }
 

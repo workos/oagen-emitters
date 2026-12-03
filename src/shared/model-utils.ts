@@ -133,6 +133,26 @@ export function resolvePaginatedItemModelName(name: string, models: readonly Mod
 }
 
 /** Strip one `nullable` layer off a type reference. */
+/**
+ * The catch-all map field a model carries its `additionalProperties` values
+ * in: the last field named `additionalProperties` whose type is a map. oagen's
+ * `extractModel` pushes it after the named properties, or alone for a
+ * component that declares none (a map of keys by key ID, say). It names no
+ * wire key: on the wire its entries are every key no named field claims.
+ */
+export function catchAllField(model: Pick<Model, 'fields'>): Model['fields'][number] | undefined {
+  for (let index = model.fields.length - 1; index >= 0; index--) {
+    const field = model.fields[index]!;
+    if (field.name === 'additionalProperties' && field.type.kind === 'map') return field;
+  }
+  return undefined;
+}
+
+/** Whether `field` is the catch-all map field of `model` (see `catchAllField`). */
+export function isCatchAllField(model: Pick<Model, 'fields'>, field: Model['fields'][number]): boolean {
+  return catchAllField(model) === field;
+}
+
 export function unwrapNullableRef(ref: TypeRef): TypeRef {
   return ref.kind === 'nullable' ? ref.inner : ref;
 }

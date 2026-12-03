@@ -1186,3 +1186,88 @@ describe('generateModels compat enum aliases', () => {
     expect(barrel!.content).not.toContain('legacy_connection_state_literal');
   });
 });
+
+describe('generateModels catch-all map field', () => {
+  const vaultKey: Model = {
+    name: 'VaultKey',
+    fields: [
+      { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+      { name: 'ready', type: { kind: 'primitive', type: 'boolean' }, required: true },
+    ],
+  };
+  // oagen's `extractModel` pushes the `additionalProperties` map last: alone
+  // for a component that declares no properties, beside them otherwise.
+  const catchAll = (valueType: Model['fields'][number]['type']): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const keyMap: Model = {
+    name: 'VaultKeyMetadataResponse',
+    description: 'The keys found for the key context, keyed by key ID.',
+    fields: [catchAll({ kind: 'model', name: 'VaultKey' })],
+  };
+  const mixed: Model = {
+    name: 'Mixed',
+    fields: [
+      { name: 'name', type: { kind: 'primitive', type: 'string' }, required: true },
+      { name: 'label', type: { kind: 'primitive', type: 'string' }, required: false },
+      catchAll({ kind: 'primitive', type: 'string' }),
+    ],
+  };
+  const models = [vaultKey, keyMap, mixed];
+  const spec: ApiSpec = { ...emptySpec, models };
+  const files = generateModels(models, { ...ctx, spec });
+  const content = (name: string) => files.find((f) => f.path.endsWith(`/models/${name}.py`))!.content;
+
+  it('holds the entries of a map-only model in `additional_properties`, read from and written to the top level', () => {
+    const py = content('vault_key_metadata_response');
+    expect(py).toContain('import dataclasses\nfrom dataclasses import dataclass\n');
+    expect(py).toContain('from .vault_key import VaultKey');
+    expect(py).toContain(
+      '    additional_properties: Dict[str, "VaultKey"] = dataclasses.field(default_factory=dict)\n' +
+        '    """The entries of the object, keyed as the API returns them."""',
+    );
+    expect(py).toContain(
+      '            return cls(\n' +
+        '                additional_properties={key: VaultKey.from_dict(cast(Dict[str, Any], value)) for key, value in data.items()},\n' +
+        '            )',
+    );
+    expect(py).toContain(
+      '        result: Dict[str, Any] = {}\n' +
+        '        for key, value in self.additional_properties.items():\n' +
+        '            result[key] = value.to_dict()\n' +
+        '        return result',
+    );
+    // The catch-all is no wire key.
+    expect(py).not.toContain('"additionalProperties"');
+    expect(py).not.toContain('Optional[');
+  });
+
+  it('keeps the named fields out of the catch-all and lets them win their own keys', () => {
+    const py = content('mixed');
+    expect(py).toContain('    name: str\n');
+    expect(py).toContain('    label: Optional[str] = None\n');
+    expect(py).toContain(
+      '    additional_properties: Dict[str, str] = dataclasses.field(default_factory=dict)\n' +
+        '    """The entries of the object that no named field holds, keyed as the API returns them."""',
+    );
+    expect(py).toContain(
+      '                name=data["name"],\n' +
+        '                label=data.get("label"),\n' +
+        '                additional_properties={key: value for key, value in data.items() if key not in {"name", "label"}},\n',
+    );
+    expect(py).toContain(
+      '        for key, value in self.additional_properties.items():\n' +
+        '            result[key] = value\n' +
+        '        result["name"] = self.name\n',
+    );
+  });
+
+  it('leaves a model with no catch-all as it was', () => {
+    const py = content('vault_key');
+    expect(py).not.toContain('import dataclasses\n');
+    expect(py).not.toContain('additional_properties');
+  });
+});

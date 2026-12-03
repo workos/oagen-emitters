@@ -282,6 +282,12 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     });
     const dedupModel = { ...model, fields: deduplicatedFields };
     const deps = collectFieldDependencies(dedupModel);
+    // The catch-all `additionalProperties` map (oagen pushes it last) is no
+    // wire key: it holds every entry no named field claims. It becomes the
+    // `additional_properties` attribute, read from and written to the top
+    // level of the payload around the named fields.
+    const catchAll = catchAllField(dedupModel);
+    const namedFields = deduplicatedFields.filter((f) => f !== catchAll);
 
     const lines: string[] = [];
 
@@ -292,13 +298,16 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     for (const field of deduplicatedFields) {
       collectTypingImports(field.type, typingImports);
     }
-    const hasOptional = deduplicatedFields.some((f) => isOptionalField(model.name, f, ctx));
+    const hasOptional = namedFields.some((f) => isOptionalField(model.name, f, ctx));
     if (hasOptional) typingImports.add('Optional');
     const usesDateTime = deduplicatedFields.some((f) => isDateTimeType(f.type));
     const usesEnum = deps.enums.size > 0;
 
     lines.push('from __future__ import annotations');
     lines.push('');
+    // `dataclasses.field` by module: a wire field named `field` would shadow
+    // a bare import inside the class body.
+    if (catchAll) lines.push('import dataclasses');
     lines.push('from dataclasses import dataclass');
     if (usesDateTime) {
       lines.push('from datetime import datetime');
@@ -370,8 +379,8 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     lines.push('');
 
     // Sort fields: required first, then optional
-    const requiredFields = deduplicatedFields.filter((f) => !isOptionalField(model.name, f, ctx));
-    const optionalFields = deduplicatedFields.filter((f) => isOptionalField(model.name, f, ctx));
+    const requiredFields = namedFields.filter((f) => !isOptionalField(model.name, f, ctx));
+    const optionalFields = namedFields.filter((f) => isOptionalField(model.name, f, ctx));
 
     // Rewrite discriminator model references to their Variant union type.
     // E.g. `"ConnectApplication"` → `"ConnectApplicationVariant"`
@@ -417,6 +426,17 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       }
     }
 
+    if (catchAll) {
+      const valueType = (catchAll.type as { valueType: any }).valueType;
+      const pyType = rewriteDiscriminatorType(`Dict[str, ${resolveModelFieldType(valueType)}]`);
+      lines.push(`    ${domainFieldName(catchAll)}: ${pyType} = dataclasses.field(default_factory=dict)`);
+      const text =
+        namedFields.length === 0
+          ? 'The entries of the object, keyed as the API returns them.'
+          : 'The entries of the object that no named field holds, keyed as the API returns them.';
+      lines.push(`    """${pythonDocstring(text)}"""`);
+    }
+
     // from_dict class method
     lines.push('');
     lines.push('    @classmethod');
@@ -456,6 +476,18 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       fieldAssignmentLines.push(`                ${pyFieldName}=${deserExpr},`);
     }
 
+    if (catchAll) {
+      // Every key no named field claims, each value deserialized as the map's
+      // values are.
+      const valueType = (catchAll.type as { valueType: any }).valueType;
+      const valueExpr = deserializeField(valueType, 'value', true, '_v_value');
+      const namedKeys = namedFields.map((f) => pythonStringLiteral(f.name));
+      const guard = namedKeys.length > 0 ? ` if key not in {${namedKeys.join(', ')}}` : '';
+      fieldAssignmentLines.push(
+        `                ${domainFieldName(catchAll)}={key: ${valueExpr} for key, value in data.items()${guard}},`,
+      );
+    }
+
     for (const preludeLine of preludeLines) lines.push(preludeLine);
     lines.push('            return cls(');
     for (const assignment of fieldAssignmentLines) lines.push(assignment);
@@ -468,6 +500,14 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     lines.push('    def to_dict(self) -> Dict[str, Any]:');
     lines.push('        """Serialize to a dictionary."""');
     lines.push('        result: Dict[str, Any] = {}');
+
+    if (catchAll) {
+      // The catch-all entries first, so a named field written after them wins
+      // its own key.
+      const valueType = (catchAll.type as { valueType: any }).valueType;
+      lines.push(`        for key, value in self.${domainFieldName(catchAll)}.items():`);
+      lines.push(`            result[key] = ${serializeField(valueType, 'value')}`);
+    }
 
     for (const field of [...requiredFields, ...optionalFields]) {
       // DOMAIN identifier (`self.<attr>`); the wire key below stays `field.name`.
@@ -1006,5 +1046,6 @@ import {
   isListWrapperModel,
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
+  catchAllField,
 } from '../shared/model-utils.js';
 export { isListMetadataModel, isListWrapperModel };
