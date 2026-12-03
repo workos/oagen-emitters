@@ -300,7 +300,12 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     }
     const hasOptional = namedFields.some((f) => isOptionalField(model.name, f, ctx));
     if (hasOptional) typingImports.add('Optional');
-    const usesDateTime = deduplicatedFields.some((f) => isDateTimeType(f.type));
+    // The catch-all's values are parsed and formatted as a named field's are,
+    // so a date-time map needs the helpers a named date-time field needs.
+    const catchAllValueType = catchAll ? (catchAll.type as { valueType: any }).valueType : undefined;
+    const usesDateTime =
+      namedFields.some((f) => isDateTimeType(f.type)) ||
+      (catchAllValueType ? isDateTimeType(catchAllValueType) : false);
     const usesEnum = deps.enums.size > 0;
 
     lines.push('from __future__ import annotations');
@@ -476,15 +481,15 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       fieldAssignmentLines.push(`                ${pyFieldName}=${deserExpr},`);
     }
 
-    if (catchAll) {
-      // Every key no named field claims, each value deserialized as the map's
-      // values are.
-      const valueType = (catchAll.type as { valueType: any }).valueType;
-      const valueExpr = deserializeField(valueType, 'value', true, '_v_value');
+    const catchAllCodec = catchAll ? catchAllValueCodec(catchAllValueType, domainFieldName(catchAll)) : undefined;
+    if (catchAll && catchAllCodec) {
+      // Every key no named field claims, each value read as the map's values
+      // are.
       const namedKeys = namedFields.map((f) => pythonStringLiteral(f.name));
       const guard = namedKeys.length > 0 ? ` if key not in {${namedKeys.join(', ')}}` : '';
+      preludeLines.push(...catchAllCodec.prelude);
       fieldAssignmentLines.push(
-        `                ${domainFieldName(catchAll)}={key: ${valueExpr} for key, value in data.items()${guard}},`,
+        `                ${domainFieldName(catchAll)}={key: ${catchAllCodec.read} for key, value in data.items()${guard}},`,
       );
     }
 
@@ -501,12 +506,11 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     lines.push('        """Serialize to a dictionary."""');
     lines.push('        result: Dict[str, Any] = {}');
 
-    if (catchAll) {
+    if (catchAll && catchAllCodec) {
       // The catch-all entries first, so a named field written after them wins
       // its own key.
-      const valueType = (catchAll.type as { valueType: any }).valueType;
       lines.push(`        for key, value in self.${domainFieldName(catchAll)}.items():`);
-      lines.push(`            result[key] = ${serializeField(valueType, 'value')}`);
+      lines.push(`            result[key] = ${catchAllCodec.write}`);
     }
 
     for (const field of [...requiredFields, ...optionalFields]) {
@@ -1001,6 +1005,49 @@ function deserializeField(ref: any, accessor: string, isRequired: boolean, walru
     default:
       return accessor;
   }
+}
+
+/**
+ * How one value of the catch-all map crosses the wire: `read` turns the
+ * wire value `value` into the attribute's value inside `from_dict`, `write`
+ * turns the attribute's value `value` back inside `to_dict`, and `prelude`
+ * is what `read` needs declared first. A discriminated union of models is
+ * dispatched by its discriminator, as a named field is
+ * (`renderDiscriminatedUnionPrelude`): an unknown value is a `KeyError`
+ * inside `from_dict`'s `try`, reported as a deserialize error. A nullable
+ * value keeps `None` both ways. A value the deserializer leaves as it is —
+ * an array of primitives, a nested map, a union with no dispatch — is
+ * written back as it is, so the two directions stay symmetric and
+ * `to_dict` never calls `.to_dict()` on a plain dict.
+ */
+function catchAllValueCodec(valueType: any, pyFieldName: string): { read: string; write: string; prelude: string[] } {
+  const nullable = valueType.kind === 'nullable';
+  const inner = nullable ? valueType.inner : valueType;
+  const prelude: string[] = [];
+  const mapping =
+    inner.kind === 'union' ? (inner.discriminator?.mapping as Record<string, string> | undefined) : undefined;
+  const entries = mapping ? Object.entries(mapping) : [];
+  if (inner.kind === 'union' && entries.length > 0) {
+    const mapVar = `_${pyFieldName}_disc_map`;
+    prelude.push(`            ${mapVar}: Dict[str, Any] = {`);
+    for (const [value, variantModelName] of entries) {
+      prelude.push(`                ${pythonStringLiteral(value)}: ${className(variantModelName)},`);
+    }
+    prelude.push('            }');
+    const discProp = pythonStringLiteral(inner.discriminator.property);
+    const dispatch = `${mapVar}[cast(str, value[${discProp}])].from_dict(cast(Dict[str, Any], value))`;
+    return nullable
+      ? {
+          read: `${dispatch} if value is not None else None`,
+          write: 'value.to_dict() if value is not None else None',
+          prelude,
+        }
+      : { read: dispatch, write: 'value.to_dict()', prelude };
+  }
+  const read = deserializeField(valueType, 'value', !nullable, '_v_value');
+  if (read === 'value') return { read, write: 'value', prelude };
+  const write = serializeField(inner, 'value');
+  return nullable ? { read, write: `${write} if value is not None else None`, prelude } : { read, write, prelude };
 }
 
 function serializeField(ref: any, accessor: string): string {

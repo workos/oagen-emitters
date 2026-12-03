@@ -193,14 +193,17 @@ export function generateModelFixture(
 
 /**
  * The key the fixture writes the catch-all map's sample entry under: `key`,
- * or `extra_key` when a named field already claims `key`. Undefined for a
- * model with no catch-all field.
+ * or `extra_key`, `extra_key_2`, … when a named field already claims each
+ * earlier one. Undefined for a model with no catch-all field.
  */
 export function catchAllFixtureKey(model: Model): string | undefined {
   const catchAll = catchAllField(model);
   if (!catchAll) return undefined;
   const named = new Set(model.fields.filter((f) => f !== catchAll).map((f) => f.name));
-  return named.has('key') ? 'extra_key' : 'key';
+  if (!named.has('key')) return 'key';
+  let key = 'extra_key';
+  for (let n = 2; named.has(key); n++) key = `extra_key_${n}`;
+  return key;
 }
 
 /** The first `[value, variantModelName]` of a discriminated union's mapping, if any. */

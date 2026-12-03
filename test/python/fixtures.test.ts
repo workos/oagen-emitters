@@ -156,5 +156,11 @@ describe('python/fixtures: catch-all map field', () => {
     const mixed: Model = { name: 'Mixed', fields: [field('key', str), catchAll(str)] };
     const fixture = generateModelFixture(mixed, modelMap(mixed), enumMap);
     expect(fixture).toEqual({ key: 'test_key', extra_key: 'test_value' });
+    const crowded: Model = { name: 'Crowded', fields: [field('key', str), field('extra_key', str), catchAll(str)] };
+    expect(generateModelFixture(crowded, modelMap(crowded), enumMap)).toEqual({
+      key: 'test_key',
+      extra_key: 'test_extra_key',
+      extra_key_2: 'test_value',
+    });
   });
 });

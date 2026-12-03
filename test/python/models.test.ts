@@ -1270,4 +1270,109 @@ describe('generateModels catch-all map field', () => {
     expect(py).not.toContain('import dataclasses\n');
     expect(py).not.toContain('additional_properties');
   });
+
+  describe('values that need more than from_dict and to_dict', () => {
+    const cat: Model = {
+      name: 'Cat',
+      fields: [{ name: 'kind', type: { kind: 'literal', value: 'cat' }, required: true }],
+    };
+    const dog: Model = {
+      name: 'Dog',
+      fields: [{ name: 'kind', type: { kind: 'literal', value: 'dog' }, required: true }],
+    };
+    const dateTime = { kind: 'primitive', type: 'string', format: 'date-time' } as const;
+    const valueModels: Model[] = [
+      vaultKey,
+      cat,
+      dog,
+      { name: 'StampMap', fields: [catchAll(dateTime)] },
+      { name: 'MaybeKeyMap', fields: [catchAll({ kind: 'nullable', inner: { kind: 'model', name: 'VaultKey' } })] },
+      {
+        name: 'PetMap',
+        fields: [
+          catchAll({
+            kind: 'union',
+            variants: [
+              { kind: 'model', name: 'Cat' },
+              { kind: 'model', name: 'Dog' },
+            ],
+            discriminator: { property: 'kind', mapping: { cat: 'Cat', dog: 'Dog' } },
+          }),
+        ],
+      },
+      // Two model variants and no discriminator; its values differ from
+      // PetMap's, or the placement pass would fold one model onto the other.
+      {
+        name: 'LooseMap',
+        fields: [
+          catchAll({
+            kind: 'union',
+            variants: [
+              { kind: 'model', name: 'VaultKey' },
+              { kind: 'model', name: 'Cat' },
+            ],
+          }),
+        ],
+      },
+      { name: 'StateMap', fields: [catchAll({ kind: 'enum', name: 'KeyState' })] },
+    ];
+    const valueSpec: ApiSpec = {
+      ...emptySpec,
+      models: valueModels,
+      enums: [{ name: 'KeyState', values: [{ name: 'ENABLED', value: 'enabled' }] }],
+    };
+    const valueFiles = generateModels(valueModels, { ...ctx, spec: valueSpec });
+    const py = (name: string) => valueFiles.find((f) => f.path.endsWith(`/models/${name}.py`))!.content;
+
+    it('imports the date-time helpers for a map of date-times', () => {
+      const stamps = py('stamp_map');
+      expect(stamps).toContain('from datetime import datetime\n');
+      expect(stamps).toContain('from workos._types import _format_datetime, _parse_datetime\n');
+      expect(stamps).toContain('additional_properties: Dict[str, datetime] = dataclasses.field(default_factory=dict)');
+      expect(stamps).toContain('additional_properties={key: _parse_datetime(value) for key, value in data.items()},');
+      expect(stamps).toContain('            result[key] = _format_datetime(value)\n');
+    });
+
+    it('keeps None both ways for nullable model values', () => {
+      const maybe = py('maybe_key_map');
+      expect(maybe).toContain(
+        'additional_properties: Dict[str, Optional["VaultKey"]] = dataclasses.field(default_factory=dict)',
+      );
+      expect(maybe).toContain(
+        'additional_properties={key: VaultKey.from_dict(cast(Dict[str, Any], _v_value)) if (_v_value := value) is not None else None for key, value in data.items()},',
+      );
+      expect(maybe).toContain('            result[key] = value.to_dict() if value is not None else None\n');
+    });
+
+    it('dispatches a discriminated union of models by its discriminator', () => {
+      const pets = py('pet_map');
+      expect(pets).toContain('from .cat import Cat\n');
+      expect(pets).toContain('from .dog import Dog\n');
+      expect(pets).toContain(
+        '        try:\n' +
+          '            _additional_properties_disc_map: Dict[str, Any] = {\n' +
+          '                "cat": Cat,\n' +
+          '                "dog": Dog,\n' +
+          '            }\n' +
+          '            return cls(\n' +
+          '                additional_properties={key: _additional_properties_disc_map[cast(str, value["kind"])].from_dict(cast(Dict[str, Any], value)) for key, value in data.items()},\n',
+      );
+      expect(pets).toContain('            result[key] = value.to_dict()\n');
+    });
+
+    it('passes a union with no dispatch through both ways', () => {
+      const loose = py('loose_map');
+      expect(loose).toContain('additional_properties={key: value for key, value in data.items()},');
+      expect(loose).toContain('            result[key] = value\n');
+      expect(loose).not.toContain('value.to_dict()');
+    });
+
+    it('reads and writes enum values as a named enum field does', () => {
+      const states = py('state_map');
+      expect(states).toContain('from enum import Enum\n');
+      expect(states).toContain('from .key_state import KeyState\n');
+      expect(states).toContain('additional_properties={key: KeyState(value) for key, value in data.items()},');
+      expect(states).toContain('            result[key] = value.value if isinstance(value, Enum) else value\n');
+    });
+  });
 });
