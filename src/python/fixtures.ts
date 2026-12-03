@@ -42,6 +42,19 @@ export const ID_PREFIXES: Record<string, string> = {
  * of fixtures is skipped entirely on a scoped run, and the per-service tests
  * only reference fixtures for their (in-scope) models.
  */
+/**
+ * Whether `generateFixtures` writes `tests/fixtures/<model>.json` for the
+ * model. A model with no fields gets no fixture: it is a discriminated-union
+ * dispatcher whose hand-maintained `@oagen-ignore` override has required
+ * fields an empty fixture would not satisfy, or a map-shaped schema
+ * (`additionalProperties` only) that deserializes from `{}`. Every generated
+ * test that loads a fixture checks this first, so the test writer and the
+ * fixture writer cannot drift apart (openapi-spec#314).
+ */
+export function modelHasFixture(model: Model): boolean {
+  return model.fields.length > 0;
+}
+
 export function generateFixtures(
   spec: {
     models: Model[];
@@ -73,10 +86,7 @@ export function generateFixtures(
   for (const model of spec.models) {
     if (isListMetadataModel(model) && !listMetadataNeeded.has(model.name)) continue;
     if (isListWrapperModel(model) && !nonPaginatedRefs.has(model.name)) continue;
-    // Skip models with no fields — these are typically discriminated unions
-    // with hand-maintained @oagen-ignore overrides; generated empty fixtures
-    // would not match the override's required fields.
-    if (model.fields.length === 0) continue;
+    if (!modelHasFixture(model)) continue;
     // Scoped run: skip a fixture for a brand-new out-of-scope model.
     if (!fixtureEmitted(`tests/fixtures/${fileName(model.name)}.json`, model.name)) continue;
 
@@ -96,7 +106,7 @@ export function generateFixtures(
         if (itemModel) {
           const unwrapped = unwrapListModel(itemModel, modelMap);
           if (unwrapped) itemModel = unwrapped;
-          if (itemModel.fields.length === 0) continue;
+          if (!modelHasFixture(itemModel)) continue;
           // Scoped run: a list fixture for a brand-new out-of-scope item model
           // would be referenced by no emitted test; gate it on the LIST
           // fixture's own path (not the base model fixture's).
