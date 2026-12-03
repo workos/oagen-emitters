@@ -564,3 +564,70 @@ describe('generateTests response fixtures', () => {
     }
   });
 });
+
+describe('generateTests union response fixtures', () => {
+  // A dispatcher with no fields gets no fixture; every response test falls
+  // back to the variant the discriminator resolves to (first mapping key).
+  const unionModels: Model[] = [
+    {
+      name: 'EventSchema',
+      fields: [],
+      discriminator: {
+        property: 'event',
+        mapping: { 'user.created': 'UserCreated', 'dsync.user.created': 'DsyncUserCreated' },
+      },
+    } as Model,
+    {
+      name: 'UserCreated',
+      fields: [
+        { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'event', type: { kind: 'literal', value: 'user.created' }, required: true },
+      ],
+    },
+    {
+      name: 'DsyncUserCreated',
+      fields: [
+        { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'event', type: { kind: 'literal', value: 'dsync.user.created' }, required: true },
+      ],
+    },
+  ];
+  const unionServices: Service[] = [
+    {
+      name: 'Events',
+      operations: [
+        {
+          name: 'getLatestEvent',
+          httpMethod: 'get',
+          path: '/events/latest',
+          pathParams: [],
+          queryParams: [{ name: 'after', type: { kind: 'primitive', type: 'string' }, required: false }],
+          headerParams: [],
+          response: { kind: 'model', name: 'EventSchema' },
+          errors: [],
+          injectIdempotencyKey: false,
+        },
+      ],
+    },
+  ];
+  const unionSpec: ApiSpec = { ...spec, services: unionServices, models: unionModels };
+  const files = generateTests(unionSpec, { ...ctx, spec: unionSpec });
+  const content = files.find((f) => f.path === 'tests/test_events.py')!.content;
+
+  it('loads one variant fixture in the response, query-encoding and request-options tests', () => {
+    expect(files.find((f) => f.path === 'tests/fixtures/event_schema.json')).toBeUndefined();
+    expect(content).not.toContain('event_schema.json');
+    expect(content).not.toContain('httpx_mock.add_response(json={})');
+    // Whichever variant the dispatcher resolves to, every test of the operation loads its fixture.
+    const variantFixture = content.match(/def test_get_latest_event\([\s\S]*?load_fixture\("([a-z_]+)\.json"\)/)![1];
+    const variantClass = { user_created: 'UserCreated', dsync_user_created: 'DsyncUserCreated' }[variantFixture];
+    expect(variantClass).toBeDefined();
+    expect(content).toContain(`isinstance(result, ${variantClass})`);
+    const tests = content.split(/\n    (?:async )?def /).slice(1);
+    for (const suffix of ['', '_encodes_query_params', '_with_request_options']) {
+      const matching = tests.filter((t) => t.startsWith(`test_get_latest_event${suffix}(`));
+      expect(matching).toHaveLength(2);
+      for (const t of matching) expect(t).toContain(`load_fixture("${variantFixture}.json")`);
+    }
+  });
+});

@@ -622,7 +622,7 @@ function generateServiceTest(
     } else if (isArrayResponse) {
       // Array response: returns List[Model]
       const modelClass = className(plan.responseModelName!);
-      const fixtureName = responseFixtureName(plan.responseModelName!, plan.responseModelName!, spec);
+      const fixtureName = responseFixtureName(plan.responseModelName!, spec);
       const args = buildTestArgs(op, spec, hiddenParams);
       lines.push(`    def test_${method}(self, workos, httpx_mock):`);
       if (fixtureName) {
@@ -643,21 +643,9 @@ function generateServiceTest(
       // For discriminated union responses, resolve to the concrete variant class
       const resolvedClass = resolvePaginatedItemClass(modelName, spec) ?? modelClass;
       // Pick assertable fields from the resolved variant, not the dispatcher
-      const resolvedModelName =
-        resolvedClass !== modelClass
-          ? (() => {
-              const responseModel = spec.models.find((m) => m.name === modelName);
-              const disc = (responseModel as any)?.discriminator as { mapping: Record<string, string> } | undefined;
-              if (disc) {
-                for (const variantName of Object.values(disc.mapping)) {
-                  if (className(variantName) === resolvedClass) return variantName;
-                }
-              }
-              return modelName;
-            })()
-          : modelName;
+      const resolvedModelName = resolveResponseModelName(modelName, spec);
 
-      const fixtureName = responseFixtureName(modelName, resolvedModelName, spec);
+      const fixtureName = responseFixtureName(modelName, spec);
       lines.push(`    def test_${method}(self, workos, httpx_mock):`);
       if (fixtureName) {
         lines.push(`        httpx_mock.add_response(`);
@@ -950,7 +938,7 @@ function generateServiceTest(
       lines.push('        assert result.startswith("http")');
     } else if (isAsyncArrayResponse) {
       const modelClass = className(plan.responseModelName!);
-      const fixtureName = responseFixtureName(plan.responseModelName!, plan.responseModelName!, spec);
+      const fixtureName = responseFixtureName(plan.responseModelName!, spec);
       pushAsyncTestDef(lines, `    async def test_${method}(self, async_workos, httpx_mock):`);
       if (fixtureName) {
         lines.push(`        httpx_mock.add_response(json=[load_fixture("${fixtureName}")])`);
@@ -969,21 +957,9 @@ function generateServiceTest(
 
       // For discriminated union responses, resolve to the concrete variant class
       const asyncResolvedClass = resolvePaginatedItemClass(modelName, spec) ?? modelClass;
-      const asyncResolvedModelName =
-        asyncResolvedClass !== modelClass
-          ? (() => {
-              const responseModel = spec.models.find((m) => m.name === modelName);
-              const disc = (responseModel as any)?.discriminator as { mapping: Record<string, string> } | undefined;
-              if (disc) {
-                for (const variantName of Object.values(disc.mapping)) {
-                  if (className(variantName) === asyncResolvedClass) return variantName;
-                }
-              }
-              return modelName;
-            })()
-          : modelName;
+      const asyncResolvedModelName = resolveResponseModelName(modelName, spec);
 
-      const fixtureName = responseFixtureName(modelName, asyncResolvedModelName, spec);
+      const fixtureName = responseFixtureName(modelName, spec);
       pushAsyncTestDef(lines, `    async def test_${method}(self, async_workos, httpx_mock):`);
       if (fixtureName) {
         lines.push(`        httpx_mock.add_response(json=load_fixture("${fixtureName}"))`);
@@ -1178,9 +1154,7 @@ function emitWrapperTests(
       const resolvedResponseClass = wrapper.responseModelName
         ? (resolvePaginatedItemClass(wrapper.responseModelName, spec) ?? className(wrapper.responseModelName))
         : null;
-      const fixtureName = wrapper.responseModelName
-        ? responseFixtureName(wrapper.responseModelName, wrapper.responseModelName, spec)
-        : null;
+      const fixtureName = wrapper.responseModelName ? responseFixtureName(wrapper.responseModelName, spec) : null;
 
       // Build test args for required wrapper params
       const argParts: string[] = [];
@@ -1234,18 +1208,36 @@ function emitWrapperTests(
 }
 
 /**
+ * The model a response test asserts on: the discriminated-union variant that
+ * `resolvePaginatedItemClass` dispatches the fixture to, else the model itself.
+ */
+function resolveResponseModelName(modelName: string, spec: ApiSpec): string {
+  const resolvedClass = resolvePaginatedItemClass(modelName, spec);
+  if (!resolvedClass || resolvedClass === className(modelName)) return modelName;
+  const model = spec.models.find((m) => m.name === modelName);
+  const disc = (model as any)?.discriminator as { mapping: Record<string, string> } | undefined;
+  if (disc) {
+    for (const variantName of Object.values(disc.mapping)) {
+      if (className(variantName) === resolvedClass) return variantName;
+    }
+  }
+  return modelName;
+}
+
+/**
  * The fixture a response test loads for `modelName`: the model's own when
- * `generateFixtures` writes one (see `modelHasFixture`), else the resolved
- * discriminated-union variant's (`resolvedModelName`), else null — the test
+ * `generateFixtures` writes one (see `modelHasFixture`), else the fixture of
+ * the discriminated-union variant the test resolves to, else null — the test
  * then answers `{}` and asserts only the response type. A model the spec does
  * not declare keeps its own fixture name, as before.
  */
-function responseFixtureName(modelName: string, resolvedModelName: string, spec: ApiSpec): string | null {
+function responseFixtureName(modelName: string, spec: ApiSpec): string | null {
   const model = spec.models.find((m) => m.name === modelName);
   if (!model || modelHasFixture(model)) return `${fileName(modelName)}.json`;
-  if (resolvedModelName !== modelName) {
-    const variant = spec.models.find((m) => m.name === resolvedModelName);
-    if (variant && modelHasFixture(variant)) return `${fileName(resolvedModelName)}.json`;
+  const variantName = resolveResponseModelName(modelName, spec);
+  if (variantName !== modelName) {
+    const variant = spec.models.find((m) => m.name === variantName);
+    if (variant && modelHasFixture(variant)) return `${fileName(variantName)}.json`;
   }
   return null;
 }
@@ -1480,18 +1472,13 @@ function buildQueryEncodingResponseSetup(
     return [buildDeleteSuccessResponseSetup(op)];
   }
   if (op.response.kind === 'array') {
-    const itemFixture =
-      op.response.items.kind === 'model'
-        ? responseFixtureName(op.response.items.name, op.response.items.name, spec)
-        : null;
+    const itemFixture = op.response.items.kind === 'model' ? responseFixtureName(op.response.items.name, spec) : null;
     if (itemFixture) {
       return [`httpx_mock.add_response(json=[load_fixture("${itemFixture}")])`];
     }
     return ['httpx_mock.add_response(json=[])'];
   }
-  const fixture = plan.responseModelName
-    ? responseFixtureName(plan.responseModelName, plan.responseModelName, spec)
-    : null;
+  const fixture = plan.responseModelName ? responseFixtureName(plan.responseModelName, spec) : null;
   if (fixture) {
     return [`httpx_mock.add_response(json=load_fixture("${fixture}"))`];
   }
