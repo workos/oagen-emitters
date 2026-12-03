@@ -607,6 +607,17 @@ describe('generateTests union response fixtures', () => {
           errors: [],
           injectIdempotencyKey: false,
         },
+        {
+          name: 'listLatestEvents',
+          httpMethod: 'get',
+          path: '/events/latest/all',
+          pathParams: [],
+          queryParams: [],
+          headerParams: [],
+          response: { kind: 'array', items: { kind: 'model', name: 'EventSchema' } },
+          errors: [],
+          injectIdempotencyKey: false,
+        },
       ],
     },
   ];
@@ -628,6 +639,19 @@ describe('generateTests union response fixtures', () => {
       const matching = tests.filter((t) => t.startsWith(`test_get_latest_event${suffix}(`));
       expect(matching).toHaveLength(2);
       for (const t of matching) expect(t).toContain(`load_fixture("${variantFixture}.json")`);
+    }
+  });
+
+  it('checks array items against the variant class the fixture deserializes to', () => {
+    expect(content).not.toContain('isinstance(result[0], EventSchema)');
+    const tests = content.split(/\n    (?:async )?def /).slice(1);
+    const matching = tests.filter((t) => t.startsWith('test_list_latest_events('));
+    expect(matching).toHaveLength(2);
+    for (const t of matching) {
+      const fixture = t.match(/json=\[load_fixture\("([a-z_]+)\.json"\)\]/)![1];
+      const variantClass = { user_created: 'UserCreated', dsync_user_created: 'DsyncUserCreated' }[fixture];
+      expect(variantClass).toBeDefined();
+      expect(t).toContain(`isinstance(result[0], ${variantClass})`);
     }
   });
 });

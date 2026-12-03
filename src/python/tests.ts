@@ -621,7 +621,8 @@ function generateServiceTest(
       lines.push('        assert result.startswith("http")');
     } else if (isArrayResponse) {
       // Array response: returns List[Model]
-      const modelClass = className(plan.responseModelName!);
+      // An array of a discriminated union deserializes each item to a variant.
+      const modelClass = resolvePaginatedItemClass(plan.responseModelName!, spec) ?? className(plan.responseModelName!);
       const fixtureName = responseFixtureName(plan.responseModelName!, spec);
       const args = buildTestArgs(op, spec, hiddenParams);
       lines.push(`    def test_${method}(self, workos, httpx_mock):`);
@@ -937,7 +938,8 @@ function generateServiceTest(
       lines.push('        assert isinstance(result, str)');
       lines.push('        assert result.startswith("http")');
     } else if (isAsyncArrayResponse) {
-      const modelClass = className(plan.responseModelName!);
+      // An array of a discriminated union deserializes each item to a variant.
+      const modelClass = resolvePaginatedItemClass(plan.responseModelName!, spec) ?? className(plan.responseModelName!);
       const fixtureName = responseFixtureName(plan.responseModelName!, spec);
       pushAsyncTestDef(lines, `    async def test_${method}(self, async_workos, httpx_mock):`);
       if (fixtureName) {
