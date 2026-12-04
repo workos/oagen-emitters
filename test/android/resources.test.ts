@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import type { EmitterContext, ApiSpec, Service, Model } from '@workos/oagen';
+import type { EmitterContext, ApiSpec, Service, Model, ResolvedOperation } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 import { generateResources } from '../../src/android/resources.js';
 
@@ -400,6 +400,101 @@ describe('android/resources', () => {
     // ...and the spec body beneath it. The spec's own short title is dropped as a
     // duplicate of the variant line.
     expect(content).toContain('Supports both OAuth and M2M application types.');
+  });
+
+  it('reads credentials only through inferFromClient, so a public-client surface renders no API key', () => {
+    // `oagen generate --public-client` narrows the hints: `client_secret` is
+    // gone from every `inferFromClient` and from the body models. The emitter
+    // must have no other path to the API key — a wrapper and a plain method
+    // that infer only `client_id` render only the client ID.
+    const tokenBody: Model = {
+      name: 'AuthorizationCodeSessionAuthenticateRequest',
+      fields: [
+        { name: 'grant_type', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'client_id', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'code', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'code_verifier', type: { kind: 'primitive', type: 'string' }, required: false },
+      ],
+    };
+    const ssoTokenBody: Model = {
+      name: 'TokenQuery',
+      fields: [
+        { name: 'grant_type', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'client_id', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'code', type: { kind: 'primitive', type: 'string' }, required: true },
+      ],
+    };
+    const service: Service = {
+      name: 'UserManagement',
+      operations: [
+        {
+          name: 'authenticate',
+          httpMethod: 'post',
+          path: '/user_management/authenticate',
+          pathParams: [],
+          queryParams: [],
+          headerParams: [],
+          requestBody: {
+            kind: 'union',
+            variants: [{ kind: 'model', name: 'AuthorizationCodeSessionAuthenticateRequest' }],
+          },
+          response: { kind: 'model', name: 'Organization' },
+          errors: [],
+          injectIdempotencyKey: false,
+        },
+        {
+          name: 'get_profile_and_token',
+          httpMethod: 'post',
+          path: '/sso/token',
+          pathParams: [],
+          queryParams: [],
+          headerParams: [],
+          requestBody: { kind: 'model', name: 'TokenQuery' },
+          response: { kind: 'model', name: 'Organization' },
+          errors: [],
+          injectIdempotencyKey: false,
+        },
+      ],
+    };
+    const ctx = makeCtx([service], [organizationModel, tokenBody, ssoTokenBody]);
+    const resolvedOperations: ResolvedOperation[] = [
+      {
+        operation: service.operations[0],
+        service,
+        methodName: 'authenticate',
+        mountOn: 'UserManagement',
+        defaults: {},
+        inferFromClient: [],
+        urlBuilder: false,
+        wrappers: [
+          {
+            name: 'authenticate_with_code',
+            targetVariant: 'AuthorizationCodeSessionAuthenticateRequest',
+            defaults: { grant_type: 'authorization_code' },
+            inferFromClient: ['client_id'],
+            exposedParams: ['code', 'code_verifier'],
+            optionalParams: ['code_verifier'],
+            responseModelName: 'Organization',
+          },
+        ],
+      },
+      {
+        operation: service.operations[1],
+        service,
+        methodName: 'get_profile_and_token',
+        mountOn: 'UserManagement',
+        defaults: { grant_type: 'authorization_code' },
+        inferFromClient: ['client_id'],
+        urlBuilder: false,
+      },
+    ];
+    const content = generateResources([service], { ...ctx, resolvedOperations })[0].content;
+    expect(content).toContain('public suspend fun authenticateWithCode(');
+    expect(content).toContain('public suspend fun getProfileAndToken(');
+    // One per method: the wrapper and the plain method infer in separate loops.
+    expect(content.split('payload.set("client_id", transport.configuration.clientId)')).toHaveLength(3);
+    expect(content).not.toContain('client_secret');
+    expect(content).not.toContain('apiKey');
   });
 
   it('renders an array query param as a repeated key', () => {

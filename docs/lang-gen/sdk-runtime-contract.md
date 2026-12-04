@@ -88,7 +88,19 @@ Anti-patterns:
 - Do not treat "returns the right class" as sufficient pagination coverage.
 - Do not claim per-request options support unless there is a test proving the runtime honors it.
 
-## 7. Review Expectations
+## 7. Public-Client Generation
+
+`oagen generate --public-client` writes the surface a client without an API key may call: the operations the spec marks `x-public-client: true`, with the request fields named in `publicClientOmitFields` (`client_secret`) removed from the bodies and from every `inferFromClient`. The engine narrows the spec and the resolved operations before the emitter runs, and sets `EmitterContext.publicClient`.
+
+For that to hold, every emitter must:
+
+- Read credentials only through `inferFromClient`. No generated method may reach the API key or write `client_secret` by any other path; with `client_id` alone inferred, the method sends `client_id` alone.
+- Emit only the operations, wrappers and models it is handed. The narrowed `resolvedOperations` and the pruned model list are the surface; nothing on disk, and no hard-coded operation, may be wired in beside them.
+- Keep credential assertions in generated tests to what the hand-maintained runtime sets. A test that asserts the API key value must still pass when the runtime holds an empty key.
+
+The hand-maintained runtime stays the consumer's: a public SDK still needs a configuration without a key and a transport that sends no `Authorization` header when there is none.
+
+## 8. Review Expectations
 
 When reviewing a generated SDK, explicitly verify:
 
