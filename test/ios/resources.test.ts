@@ -292,6 +292,7 @@ describe('ios/resources', () => {
               path: '/organizations',
               pathParams: [],
               queryParams: [
+                { name: 'before', type: { kind: 'primitive', type: 'string' }, required: false },
                 { name: 'after', type: { kind: 'primitive', type: 'string' }, required: false },
                 { name: 'limit', type: { kind: 'primitive', type: 'integer' }, required: false },
               ],
@@ -315,6 +316,10 @@ describe('ios/resources', () => {
     expect(content).toContain(') -> AutoPagingSequence<Organization> {');
     expect(content).toContain('AutoPagingSequence { cursor in');
     expect(content).toContain('after: cursor');
+    // The caller's `before` only applies to the first page; follow-up pages
+    // must not send it alongside the new `after` cursor.
+    expect(content).toContain('before: cursor == nil ? before : nil');
+    expect(content).not.toContain('before: before,');
     // The companion drops the cursor from its own signature.
     expect(content).not.toContain('public func listAutoPaging(\n        after:');
   });
