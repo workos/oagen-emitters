@@ -878,6 +878,98 @@ describe('rust/resources', () => {
     expect(f.content).toContain('page.list_metadata.before');
   });
 
+  it('drops the caller-supplied before cursor once auto-paging advances on after', () => {
+    const services: Service[] = [
+      {
+        name: 'Widgets',
+        operations: [
+          {
+            name: 'listWidgets',
+            httpMethod: 'get',
+            path: '/widgets',
+            pathParams: [],
+            queryParams: [
+              {
+                name: 'before',
+                type: { kind: 'primitive', type: 'string' },
+                required: false,
+              },
+              {
+                name: 'after',
+                type: { kind: 'primitive', type: 'string' },
+                required: false,
+              },
+              {
+                name: 'limit',
+                type: { kind: 'primitive', type: 'integer' },
+                required: false,
+              },
+            ],
+            headerParams: [],
+            response: { kind: 'model', name: 'WidgetList' },
+            errors: [],
+            injectIdempotencyKey: false,
+            pagination: {
+              strategy: 'cursor',
+              param: 'after',
+              itemType: { kind: 'model', name: 'WidgetList' },
+            },
+          },
+        ],
+      },
+    ];
+    const baseCtx = ctxWithResolved(services);
+    const ctx: EmitterContext = {
+      ...baseCtx,
+      spec: {
+        ...baseCtx.spec,
+        models: [
+          {
+            name: 'WidgetList',
+            fields: [
+              {
+                name: 'data',
+                type: {
+                  kind: 'array',
+                  items: { kind: 'model', name: 'Widget' },
+                },
+                required: true,
+              },
+              {
+                name: 'list_metadata',
+                type: { kind: 'model', name: 'WidgetListListMetadata' },
+                required: true,
+              },
+            ],
+          },
+          {
+            name: 'WidgetListListMetadata',
+            fields: [
+              {
+                name: 'before',
+                type: { kind: 'primitive', type: 'string' },
+                required: false,
+              },
+              {
+                name: 'after',
+                type: { kind: 'primitive', type: 'string' },
+                required: false,
+              },
+            ],
+          },
+          { name: 'Widget', fields: [] },
+        ],
+      },
+    };
+    const f = generateResources(services, ctx, new UnionRegistry()).find((x) => x.path === 'src/resources/widgets.rs')!;
+    // `before` only applies to the first page (`after` is None there); a
+    // follow-up page that replays it next to the new `after` cursor asks the
+    // API for a conflicting window.
+    expect(f.content).toContain(
+      '            if after.is_some() {\n                params.before = None;\n            }\n            params.after = after;',
+    );
+  });
+
   it('allows the deprecated sibling call inside deprecated delegating methods', () => {
     // `list_widgets` calls `list_widgets_with_options` and `list_widgets_auto_paging`
     // calls `list_widgets`. rustc lints those calls even inside a `#[deprecated]`
