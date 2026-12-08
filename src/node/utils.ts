@@ -20,6 +20,7 @@ import { getMountTarget, groupByMount, declaredParams } from '../shared/resolved
 import { assignModelsToServices, collectModelRefs, collectFieldDependencies } from '@workos/oagen';
 import { isNodeOwnedService } from './options.js';
 import { liveSurfaceHasExistingSdk, liveSurfaceHasFile } from './live-surface.js';
+import { dedupedCatchAllField } from '../shared/model-utils.js';
 
 /**
  * Compute a relative import path between two files within the generated SDK.
@@ -402,6 +403,17 @@ export {
   collectReferencedListMetadataModels,
   unwrapListModel,
 } from '../shared/model-utils.js';
+
+/**
+ * The catch-all `additionalProperties` map field the generated interfaces and
+ * serializers of `model` carry (oagen pushes it last), or undefined when the
+ * model has none. The interfaces keep the first field of each domain name. A
+ * real `additionalProperties` property beside the keyword takes the member,
+ * and the emitter leaves the catch-all out.
+ */
+export function emittedCatchAllField(model: Pick<Model, 'fields'>): Field | undefined {
+  return dedupedCatchAllField(model, (field) => fieldName(field.domainName ?? field.name));
+}
 
 function modelFingerprint(model: Model): string {
   const fields = model.fields.map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}`).sort();
