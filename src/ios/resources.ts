@@ -9,7 +9,12 @@ import type {
 } from '@workos/oagen';
 import { planOperation } from '@workos/oagen';
 import { parsePathTemplate } from '../shared/path-template.js';
-import { isEnumTypeRef, resolvePaginatedItemModelName, unwrapNullableRef } from '../shared/model-utils.js';
+import {
+  catchAllField,
+  isEnumTypeRef,
+  resolvePaginatedItemModelName,
+  unwrapNullableRef,
+} from '../shared/model-utils.js';
 import { scopedMountGroups, buildHiddenParams, getOpDefaults, getOpInferFromClient } from '../shared/resolved-ops.js';
 import {
   moduleName,
@@ -135,6 +140,13 @@ export interface RenderedParam {
   kind: 'path' | 'query' | 'body' | 'bodyRaw';
   deprecated?: boolean;
   description?: string;
+  /**
+   * True for the body parameter that carries the catch-all
+   * `additionalProperties` map of a request model. It names no wire key (`wire`
+   * keeps the IR field name for the smoke plan): its entries go at the top
+   * level of the body.
+   */
+  catchAll?: boolean;
 }
 
 /**
@@ -188,8 +200,11 @@ export function collectMethodParams(resolved: ResolvedOperation, ctx: EmitterCon
       kind: 'bodyRaw',
     });
   } else if (bodyFields) {
+    const catchAll = catchAllField({ fields: bodyFields });
     for (const f of bodyFields) {
-      if (hidden.has(f.name)) continue;
+      // The catch-all is no wire key, so a hidden parameter of its name does
+      // not hide it.
+      if (f !== catchAll && hidden.has(f.name)) continue;
       const type = fieldSwiftType(f.type, f.required);
       params.push({
         name: dedupe(propertyName(f.domainName ?? f.name)),
@@ -200,6 +215,7 @@ export function collectMethodParams(resolved: ResolvedOperation, ctx: EmitterCon
         kind: 'body',
         deprecated: f.deprecated,
         description: f.description,
+        ...(f === catchAll && { catchAll: true }),
       });
     }
   }
@@ -604,7 +620,16 @@ function renderBody(
   }
 
   lines.push('        var body = EncodableBody()');
+  // The entries of a catch-all map go at the top level of the body, first: the
+  // body encodes the last value set for a key, so a named field wins its own.
   for (const p of bodyParams) {
+    if (!p.catchAll) continue;
+    lines.push(`        for (key, value) in ${p.name}${p.optional ? ' ?? [:]' : ''} {`);
+    lines.push('            body.set(key, value)');
+    lines.push('        }');
+  }
+  for (const p of bodyParams) {
+    if (p.catchAll) continue;
     lines.push(`        body.set(${swiftStringLiteral(p.wire)}, ${p.name})`);
   }
   for (const key of defaultKeys) {
