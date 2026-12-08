@@ -115,7 +115,7 @@ describe('ios/models: catch-all map field', () => {
     );
   });
 
-  it('keeps the named fields out of the map and lets them win their own keys', () => {
+  it('keeps the named fields out of the map when it decodes', () => {
     const swift = modelFile('VaultLabels');
     expect(swift).toContain('    public let additionalProperties: [String: String]?\n');
     // Only the named fields are coding keys.
@@ -145,12 +145,20 @@ describe('ios/models: catch-all map field', () => {
         '    }',
       ].join('\n'),
     );
-    // The entries are written first, so a named field written after them wins.
+  });
+
+  it('never encodes an entry under the key of a named field, set or absent', () => {
+    // `encodeIfPresent` writes nothing for a named value of `nil`. Without the
+    // `where` clause, `VaultLabels(name: "n", additionalProperties: ["default": "x"])`
+    // would write `"default": "x"`, and the next decode would read it as the
+    // named `default` property. The clause skips each entry whose key is a
+    // coding key, so the order of the writes does not matter.
+    const swift = modelFile('VaultLabels');
     expect(swift).toContain(
       [
         '    public func encode(to encoder: Encoder) throws {',
         '        var entryContainer = encoder.container(keyedBy: DynamicCodingKey.self)',
-        '        for (key, value) in self.additionalProperties ?? [:] {',
+        '        for (key, value) in self.additionalProperties ?? [:] where CodingKeys(stringValue: key) == nil {',
         '            try entryContainer.encode(value, forKey: DynamicCodingKey(stringValue: key))',
         '        }',
         '        var container = encoder.container(keyedBy: CodingKeys.self)',
@@ -159,6 +167,14 @@ describe('ios/models: catch-all map field', () => {
         '        try container.encodeIfPresent(self.`default`, forKey: .`default`)',
         '    }',
       ].join('\n'),
+    );
+    // The same test keeps a named key out of the map on the way in.
+    expect(swift).toContain(
+      'for key in entryContainer.allKeys where CodingKeys(stringValue: key.stringValue) == nil {',
+    );
+    // A model that is only the map has no named key to keep out.
+    expect(modelFile('VaultKeyMetadataResponse')).toContain(
+      '        for (key, value) in self.additionalProperties ?? [:] {\n',
     );
   });
 
@@ -232,13 +248,15 @@ describe('ios/fixtures: catch-all map field', () => {
 });
 
 describe('ios/resources: catch-all map field of a request body', () => {
-  it('sets the entries at the top level of the body, ahead of the named fields', () => {
+  it('sets the entries at the top level of the body, never under the key of a named parameter', () => {
+    // `body.set` writes nothing for a parameter of `nil`, so the loop skips
+    // each entry whose key the method sets by name.
     const vault = generateResources(services, ctx).find((f) => f.path === 'Sources/WorkOS/Resources/Vault.swift')!;
     expect(vault.content).toContain('        additionalProperties: [String: String]? = nil,\n');
     expect(vault.content).toContain(
       [
         '        var body = EncodableBody()',
-        '        for (key, value) in additionalProperties ?? [:] {',
+        '        for (key, value) in additionalProperties ?? [:] where !["name", "display_label", "default"].contains(key) {',
         '            body.set(key, value)',
         '        }',
         '        body.set("name", name)',
@@ -247,6 +265,48 @@ describe('ios/resources: catch-all map field of a request body', () => {
       ].join('\n'),
     );
     expect(vault.content).not.toContain('body.set("additionalProperties"');
+  });
+
+  it('also keeps an entry out of a key that the method sets from a default or from the client', () => {
+    const resolved = [
+      {
+        operation: services[0].operations[1],
+        service: services[0],
+        methodName: 'updateLabels',
+        mountOn: 'Vault',
+        defaults: { grant_type: 'labels' },
+        inferFromClient: ['client_id'],
+        urlBuilder: false,
+      },
+    ];
+    const vault = generateResources(services, { ...ctx, resolvedOperations: resolved } as EmitterContext).find(
+      (f) => f.path === 'Sources/WorkOS/Resources/Vault.swift',
+    )!;
+    expect(vault.content).toContain(
+      'where !["name", "display_label", "default", "grant_type", "client_id"].contains(key) {',
+    );
+  });
+
+  it('needs no filter for a body that is only the map', () => {
+    const tags: Model = { name: 'VaultTags', fields: [catchAll(str)] };
+    const tagServices: Service[] = [
+      {
+        name: 'Vault',
+        operations: [
+          op({
+            name: 'updateTags',
+            path: '/vault/v1/tags',
+            requestBody: { kind: 'model', name: 'VaultTags' },
+            response: { kind: 'model', name: 'VaultTags' },
+          }),
+        ],
+      },
+    ];
+    const tagSpec: ApiSpec = { ...spec, services: tagServices, models: [tags] };
+    const vault = generateResources(tagServices, { ...ctx, spec: tagSpec }).find(
+      (f) => f.path === 'Sources/WorkOS/Resources/Vault.swift',
+    )!;
+    expect(vault.content).toContain('        for (key, value) in additionalProperties ?? [:] {\n');
   });
 });
 

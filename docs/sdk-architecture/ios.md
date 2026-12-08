@@ -211,9 +211,12 @@ Rules:
   `encode(to:)`. The named fields go through `CodingKeys` as the synthesized
   conformance does. Every other key is an entry of the map, read and written
   at the top level through the runtime's `DynamicCodingKey`
-  (`Internal/RequestBody.swift`). The entries are encoded first, so a named
-  field keeps its own key. A request body with a catch-all sets each entry on
-  the `EncodableBody` at the top level.
+  (`Internal/RequestBody.swift`). An entry never takes the key of a named
+  field: `encode(to:)` skips an entry whose key `CodingKeys` declares, because
+  `encodeIfPresent` writes nothing for a named value of `nil` and the entry
+  would read back as that field. A request body with a catch-all sets each
+  entry on the `EncodableBody` at the top level, and skips an entry whose key
+  the method sets by name.
 
 ---
 

@@ -620,11 +620,18 @@ function renderBody(
   }
 
   lines.push('        var body = EncodableBody()');
-  // The entries of a catch-all map go at the top level of the body, first: the
-  // body encodes the last value set for a key, so a named field wins its own.
+  // The entries of a catch-all map go at the top level of the body. An entry
+  // never takes a key that the method sets by name: `body.set` writes nothing
+  // for a named value of `nil`, so the order of the writes alone would let an
+  // entry stand under the key of an optional parameter that the caller left
+  // out. The loop skips such an entry.
+  const namedKeys = [
+    ...new Set([...bodyParams.filter((p) => !p.catchAll).map((p) => p.wire), ...defaultKeys, ...infer]),
+  ].map((key) => swiftStringLiteral(key));
+  const unclaimed = namedKeys.length > 0 ? ` where ![${namedKeys.join(', ')}].contains(key)` : '';
   for (const p of bodyParams) {
     if (!p.catchAll) continue;
-    lines.push(`        for (key, value) in ${p.name}${p.optional ? ' ?? [:]' : ''} {`);
+    lines.push(`        for (key, value) in ${p.name}${p.optional ? ' ?? [:]' : ''}${unclaimed} {`);
     lines.push('            body.set(key, value)');
     lines.push('        }');
   }

@@ -194,8 +194,14 @@ function codingKeyCase(f: RenderedField): string {
  * `decodeIfPresent`/`encodeIfPresent` for an optional one. The catch-all then
  * takes every key that `CodingKeys` does not declare, each value decoded as the
  * map's value type, through the runtime's `DynamicCodingKey`
- * (`Internal/RequestBody.swift`). `encode(to:)` writes the entries first, into
- * the same top-level object, so a named field wins its own key.
+ * (`Internal/RequestBody.swift`). `encode(to:)` writes the entries into the
+ * same top-level object as the named fields.
+ *
+ * An entry never takes a key that `CodingKeys` declares, in either direction.
+ * On the way out the order of the writes cannot give that: `encodeIfPresent`
+ * writes nothing for a named value of `nil`, so an entry under the key of that
+ * field would stay, and the next decode would read it as the named field. So
+ * `encode(to:)` skips such an entry.
  *
  * Property reads use `self.` and the local names are fixed, so a property named
  * `container` or `entries` cannot shadow them.
@@ -205,6 +211,7 @@ function renderCatchAllCoding(named: RenderedField[], catchAll: RenderedField): 
   const docName = toCamelCase(catchAll.field.domainName ?? catchAll.field.name);
   const hasNamed = named.length > 0;
   const unclaimed = hasNamed ? ' where CodingKeys(stringValue: key.stringValue) == nil' : '';
+  const unclaimedEntry = hasNamed ? ' where CodingKeys(stringValue: key) == nil' : '';
   const lines: string[] = [];
 
   lines.push('');
@@ -237,13 +244,15 @@ function renderCatchAllCoding(named: RenderedField[], catchAll: RenderedField): 
   lines.push('');
   if (hasNamed) {
     lines.push(`    /// Encodes the entries of \`${docName}\` at the top level, then the`);
-    lines.push('    /// named fields, so a named field keeps its own key.');
+    lines.push('    /// named fields. An entry never takes the key of a named field.');
   } else {
     lines.push(`    /// Encodes the entries of \`${docName}\` at the top level.`);
   }
   lines.push('    public func encode(to encoder: Encoder) throws {');
   lines.push('        var entryContainer = encoder.container(keyedBy: DynamicCodingKey.self)');
-  lines.push(`        for (key, value) in self.${catchAll.prop}${catchAll.optional ? ' ?? [:]' : ''} {`);
+  lines.push(
+    `        for (key, value) in self.${catchAll.prop}${catchAll.optional ? ' ?? [:]' : ''}${unclaimedEntry} {`,
+  );
   lines.push('            try entryContainer.encode(value, forKey: DynamicCodingKey(stringValue: key))');
   lines.push('        }');
   if (hasNamed) {
