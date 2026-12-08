@@ -358,3 +358,99 @@ describe('rust/models overlay file hints', () => {
     for (const mod of declared) expect(paths).toContain(`src/models/${mod}.rs`);
   });
 });
+
+describe('rust/models: catch-all map field', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  // oagen pushes the `additionalProperties` map last: alone for a component
+  // that declares no properties, beside them otherwise.
+  const catchAll = (valueType: Model['fields'][number]['type']): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const vaultKey: Model = { name: 'VaultKey', fields: [{ name: 'id', type: str, required: true }] };
+  const keyMap: Model = {
+    name: 'VaultKeyMetadataResponse',
+    description: 'The keys found for the key context, keyed by key ID.',
+    fields: [catchAll({ kind: 'model', name: 'VaultKey' })],
+  };
+  const mixed: Model = {
+    name: 'Mixed',
+    fields: [
+      { name: 'id', type: str, required: true },
+      { name: 'type', type: str, required: true },
+      { name: 'label', type: str, required: false },
+      catchAll(str),
+    ],
+  };
+  const files = generateModels([vaultKey, keyMap, mixed], ctx, new UnionRegistry());
+  const content = (module: string) => files.find((f) => f.path === `src/models/${module}.rs`)!.content;
+  const helper = [
+    '',
+    '/// Reads each key that no named field claims into the catch-all map. A value',
+    '/// that does not match the value type of the map is an error.',
+    "fn deserialize_catch_all<'de, D, T>(",
+    '    deserializer: D,',
+    ') -> Result<Option<std::collections::HashMap<String, T>>, D::Error>',
+    'where',
+    "    D: serde::Deserializer<'de>,",
+    "    T: Deserialize<'de>,",
+    '{',
+    '    std::collections::HashMap::deserialize(deserializer).map(Some)',
+    '}',
+    '',
+  ].join('\n');
+
+  it('flattens the map of a map-only model: no wire key, the same member name and type', () => {
+    const rs = content('vault_key_metadata_response');
+    expect(rs).toContain(
+      [
+        'pub struct VaultKeyMetadataResponse {',
+        '    /// Additional properties not captured by named fields',
+        '    #[serde(flatten, deserialize_with = "deserialize_catch_all")]',
+        '    #[serde(skip_serializing_if = "Option::is_none", default)]',
+        '    pub additional_properties: Option<std::collections::HashMap<String, VaultKey>>,',
+        '}',
+      ].join('\n'),
+    );
+    // The catch-all is no wire key.
+    expect(rs).not.toContain('additionalProperties');
+    expect(rs).not.toContain('rename');
+    // An entry of the wrong type is an error, not a silent `None`.
+    expect(rs.endsWith(helper)).toBe(true);
+  });
+
+  it('keeps the named fields of a mixed model as they are and flattens the map after them', () => {
+    const rs = content('mixed');
+    expect(rs).toContain(
+      [
+        'pub struct Mixed {',
+        '    pub id: String,',
+        '    #[serde(rename = "type")]',
+        '    pub type_: String,',
+        '    #[serde(skip_serializing_if = "Option::is_none", default)]',
+        '    pub label: Option<String>,',
+        '    /// Additional properties not captured by named fields',
+        '    #[serde(flatten, deserialize_with = "deserialize_catch_all")]',
+        '    #[serde(skip_serializing_if = "Option::is_none", default)]',
+        '    pub additional_properties: Option<std::collections::HashMap<String, String>>,',
+        '}',
+      ].join('\n'),
+    );
+    expect(rs.endsWith(helper)).toBe(true);
+    expect(rs.match(/fn deserialize_catch_all/g)).toHaveLength(1);
+  });
+
+  it('leaves a model with no catch-all map, and a property named `additionalProperties`, as they are', () => {
+    expect(content('vault_key')).not.toContain('deserialize_catch_all');
+    expect(content('vault_key')).not.toContain('flatten');
+
+    // A property the spec names `additionalProperties`, but not a map, is a
+    // named field with that wire key.
+    const named: Model = { name: 'Named', fields: [{ name: 'additionalProperties', type: str, required: true }] };
+    const rs = generateModels([named], ctx, new UnionRegistry()).find((f) => f.path === 'src/models/named.rs')!.content;
+    expect(rs).toContain('    #[serde(rename = "additionalProperties")]\n    pub additional_properties: String,');
+    expect(rs).not.toContain('flatten');
+  });
+});
