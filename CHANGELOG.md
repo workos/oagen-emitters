@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.26.0](https://github.com/workos/oagen-emitters/compare/v0.25.14...v0.26.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* use one acronym list with a style per language ([#339](https://github.com/workos/oagen-emitters/issues/339))
+
+### Features
+
+* use one acronym list with a style per language ([#339](https://github.com/workos/oagen-emitters/issues/339)) ([8800c91](https://github.com/workos/oagen-emitters/commit/8800c9135e377ce329f0f34b45a7dc5d48aa57e1))
+
+
+### Bug Fixes
+
+* **python:** use the mount target as the name of a mount group ([#338](https://github.com/workos/oagen-emitters/issues/338)) ([e8b9db8](https://github.com/workos/oagen-emitters/commit/e8b9db86d445dec6dd39d3005e9896d07691006f))
+* read client_secret through a client accessor ([#326](https://github.com/workos/oagen-emitters/issues/326)) ([0fc1d2e](https://github.com/workos/oagen-emitters/commit/0fc1d2e27075a5928729d9f4978c7fcb45ff6102))
+* **ruby:** drop before cursor when fetching follow-up pages ([#336](https://github.com/workos/oagen-emitters/issues/336)) ([44ba347](https://github.com/workos/oagen-emitters/commit/44ba3473773ec61fc2d43b0f62bb82ce9c191057))
+* **rust, ios:** send the correct cursor on each auto-paging request ([#337](https://github.com/workos/oagen-emitters/issues/337)) ([949753b](https://github.com/workos/oagen-emitters/commit/949753b5dcf709f19cabed80d7c485fbd45b75d2))
+
 ## [0.25.14](https://github.com/workos/oagen-emitters/compare/v0.25.13...v0.25.14) (2026-12-03)
 
 
