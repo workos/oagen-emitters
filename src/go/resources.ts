@@ -36,6 +36,7 @@ import { lowerFirstForDoc, fieldDocComment, avoidReservedTypeName } from '../sha
 import { generateWrapperMethods } from './wrappers.js';
 import { CLIENT_SECRET_LOCAL, assertNoClientSecretInQuery, clientSecretLines } from './client-secret.js';
 import { operationDoc } from '../shared/operation-doc.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 /**
  * Return path params sorted by their first occurrence in the URL template.
@@ -660,7 +661,10 @@ function generateMethod(
 ): string {
   const lines: string[] = [];
   const isPaginated = plan.isPaginated;
-  const isDelete = plan.isDelete;
+  // A DELETE operation that declares a response body returns that model, as
+  // the method of a GET does. The HTTP method itself comes from
+  // `op.httpMethod` at each request call.
+  const deleteWithoutResponse = isDeleteWithoutResponse(plan);
   const hasBody = plan.hasBody && op.requestBody;
   const hidden = buildHiddenParams(resolvedOp);
   const hasGroups = (op.parameterGroups?.length ?? 0) > 0;
@@ -703,7 +707,7 @@ function generateMethod(
   } else if (isPaginated && op.pagination) {
     const itemType = resolveIteratorItemType(op.pagination.itemType, _ctx);
     returnType = `*Iterator[${itemType}]`;
-  } else if (isDelete) {
+  } else if (deleteWithoutResponse) {
     returnType = 'error';
   } else if (plan.responseModelName) {
     const respType = className(plan.responseModelName);
@@ -778,7 +782,7 @@ function generateMethod(
       resolvedOp!,
       paramsType,
       isPaginated,
-      isDelete,
+      deleteWithoutResponse,
       isArrayResponse,
     );
   } else if (hasHidden && !isGet && hasBody) {
@@ -792,7 +796,7 @@ function generateMethod(
       resolvedOp!,
       paramsType,
       isPaginated,
-      isDelete,
+      deleteWithoutResponse,
       isArrayResponse,
       method,
     );
@@ -803,7 +807,7 @@ function generateMethod(
     lines.push(
       `\treturn newIterator[${itemType}](ctx, s.client, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${hasVisibleQueryParams ? 'params' : 'nil'}, ${cursorParam}, ${dataPath}, opts, ${paginationDefaultsLiteral(op)})`,
     );
-  } else if (isDelete) {
+  } else if (deleteWithoutResponse) {
     lines.push(
       `\t_, err := s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${hasVisibleQueryParams ? 'params' : 'nil'}, ${bodyArg}, nil, opts)`,
     );
@@ -877,7 +881,7 @@ function emitGetWithHiddenParams(
   resolvedOp: ResolvedOperation,
   paramsType: string | null,
   isPaginated: boolean,
-  isDelete: boolean,
+  deleteWithoutResponse: boolean,
   isArrayResponse: boolean,
 ): void {
   const hidden = buildHiddenParams(resolvedOp);
@@ -952,7 +956,7 @@ function emitGetWithHiddenParams(
     lines.push(
       `\treturn newIterator[${itemType}](ctx, s.client, "GET", ${pathExpr}, query, ${cursorParam}, ${dataPath}, opts, ${paginationDefaultsLiteral(op)})`,
     );
-  } else if (isDelete) {
+  } else if (deleteWithoutResponse) {
     lines.push(`\t_, err := s.client.request(ctx, "GET", ${pathExpr}, query, nil, nil, opts)`);
     lines.push('\treturn err');
   } else if (plan.responseModelName) {
@@ -1163,7 +1167,7 @@ function emitBodyWithHiddenParams(
   resolvedOp: ResolvedOperation,
   paramsType: string | null,
   _isPaginated: boolean,
-  isDelete: boolean,
+  deleteWithoutResponse: boolean,
   isArrayResponse: boolean,
   method: string,
 ): void {
@@ -1201,7 +1205,7 @@ function emitBodyWithHiddenParams(
   for (const inferred of getOpInferFromClient(resolvedOp)) {
     const goField = fieldName(inferred);
     if (inferred === 'client_secret') {
-      lines.push(...clientSecretLines(method, !isDelete && plan.responseModelName ? 'nil, err' : 'err'));
+      lines.push(...clientSecretLines(method, !deleteWithoutResponse && plan.responseModelName ? 'nil, err' : 'err'));
     }
     lines.push(`\tbody.${goField} = ${clientFieldExpression(inferred)}`);
   }
@@ -1232,7 +1236,7 @@ function emitBodyWithHiddenParams(
   const queryArg = hasVisibleQueryParams ? 'params' : 'nil';
 
   // Make the request
-  if (isDelete) {
+  if (deleteWithoutResponse) {
     lines.push(
       `\t_, err ${errAssign} s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${queryArg}, body, nil, opts)`,
     );

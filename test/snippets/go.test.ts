@@ -172,6 +172,31 @@ describe('snippets/go', () => {
     expect(content).not.toContain('_, err :=');
   });
 
+  it('takes the result and err of a delete operation that declares a response body', () => {
+    // `DELETE /vault/v1/keys/{id}` returns the date on which the key material
+    // is destroyed, so the SDK method returns (*DeleteVaultKeyResponse, error).
+    const content = runGo(
+      [
+        {
+          name: 'Vault',
+          operations: [
+            makeOp({
+              name: 'delete_key',
+              httpMethod: 'delete',
+              path: '/vault/v1/keys/{id}',
+              pathParams: [
+                { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true, example: 'key_123' },
+              ],
+              response: { kind: 'model', name: 'DeleteVaultKeyResponse' },
+            }),
+          ],
+        },
+      ],
+      [{ name: 'DeleteVaultKeyResponse', fields: [makeStringField('scheduled_deletion')] }],
+    );
+    expect(content).toContain('_, err := client.Vault().DeleteKey(context.Background(), "key_123")');
+  });
+
   it('renders model-typed body fields as typed struct literals with pointer helpers for optional fields', () => {
     const content = runGo(
       [
