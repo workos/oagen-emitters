@@ -12,7 +12,7 @@ import { resolve } from 'node:path';
 const DEFAULT_MODULE_PATH = 'github.com/workos/workos-go/v6';
 
 /** Resolve the Go module path from the output directory's go.mod, or use default. */
-function resolveModulePath(ctx: EmitterContext): string {
+export function resolveModulePath(ctx: EmitterContext): string {
   if (ctx.outputDir) {
     const goModPath = resolve(ctx.outputDir, 'go.mod');
     if (existsSync(goModPath)) {

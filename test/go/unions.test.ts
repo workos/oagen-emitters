@@ -1,6 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type { ApiSpec, EmitterContext, Model, TypeRef, UnionType } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { goEmitter } from '../../src/index.js';
 import {
   emittableModelPredicate,
@@ -231,9 +234,26 @@ describe('go/unions — emitted wrapper', () => {
 
   it('emits a typed accessor per variant', () => {
     const go = emit(modelsWith(flagValueUnion())).get('unions.go')!;
-    expect(go).toContain('func (u FlagValueUnion) AsBoolean() (*FlagValue, bool) {');
-    expect(go).toContain('func (u FlagValueUnion) AsString() (*StringFlagValue, bool) {');
-    expect(go).toContain('func (u FlagValueUnion) AsNumber() (*NumberFlagValue, bool) {');
+    expect(go).toContain('func (u *FlagValueUnion) AsBoolean() (*FlagValue, bool) {');
+    expect(go).toContain('func (u *FlagValueUnion) AsString() (*StringFlagValue, bool) {');
+    expect(go).toContain('func (u *FlagValueUnion) AsNumber() (*NumberFlagValue, bool) {');
+  });
+
+  it('makes every accessor safe on a nil union', () => {
+    // A union field is a pointer: it is nil when the API omits the field or
+    // the caller holds a zero value. A value receiver panics there.
+    const go = emit(modelsWith(flagValueUnion())).get('unions.go')!;
+    expect(go).not.toMatch(/func \(u FlagValueUnion\) As/);
+    expect(go).toContain(
+      [
+        'func (u *FlagValueUnion) AsString() (*StringFlagValue, bool) {',
+        '\tif u == nil {',
+        '\t\treturn nil, false',
+        '\t}',
+        '\treturn u.String, u.String != nil',
+        '}',
+      ].join('\n'),
+    );
   });
 
   it('dispatches UnmarshalJSON on the discriminator', () => {
@@ -247,6 +267,15 @@ describe('go/unions — emitted wrapper', () => {
     expect(go).toContain('case FlagValueUnionValueTypeNumber:\n\t\tvar v NumberFlagValue');
   });
 
+  it('keeps the raw payload only for an unrecognized discriminator', () => {
+    // A retained copy of a known variant would be replayed as stale data after
+    // the caller changes or clears the typed field.
+    const go = emit(modelsWith(flagValueUnion())).get('unions.go')!;
+    expect(go).toContain('\t*u = FlagValueUnion{ValueType: discriminator.Value}\n');
+    expect(go).toContain('\tdefault:\n\t\tu.raw = append(json.RawMessage(nil), data...)\n\t}');
+    expect(go.match(/u\.raw = /g)).toHaveLength(1);
+  });
+
   it('emits a MarshalJSON that encodes the selected variant', () => {
     const go = emit(modelsWith(flagValueUnion())).get('unions.go')!;
     expect(go).toContain('func (u FlagValueUnion) MarshalJSON() ([]byte, error) {');
@@ -254,6 +283,27 @@ describe('go/unions — emitted wrapper', () => {
     // An unrecognized discriminator replays the original payload rather than
     // silently dropping it.
     expect(go).toContain('if len(u.raw) > 0 {');
+  });
+
+  it('encodes the variant that is set when the discriminator does not select it', () => {
+    // `FlagValueUnion{String: &v}` has no discriminator. Without this fallback
+    // it encodes as `null`, and a variant swapped in after a decode is ignored.
+    const go = emit(modelsWith(flagValueUnion())).get('unions.go')!;
+    const fallback = [
+      '\tif u.Boolean != nil {',
+      '\t\treturn json.Marshal(u.Boolean)',
+      '\t}',
+      '\tif u.String != nil {',
+      '\t\treturn json.Marshal(u.String)',
+      '\t}',
+      '\tif u.Number != nil {',
+      '\t\treturn json.Marshal(u.Number)',
+      '\t}',
+    ].join('\n');
+    expect(go).toContain(fallback);
+    // The typed switch comes first, and the raw replay comes last.
+    expect(go.indexOf('switch u.ValueType {')).toBeLessThan(go.indexOf(fallback));
+    expect(go.indexOf(fallback)).toBeLessThan(go.indexOf('if len(u.raw) > 0 {'));
   });
 
   it('imports encoding/json exactly once', () => {
@@ -267,7 +317,7 @@ describe('go/unions — emitted wrapper', () => {
     expect(go).toContain('type SettingTargetUnion struct {');
     expect(go).toContain('Organization *SettingTarget `json:"-"`');
     expect(go).toContain('SettingTargetUnionTypeOrganization SettingTargetUnionType = "organization"');
-    expect(go).toContain('func (u SettingTargetUnion) AsOrganization() (*SettingTarget, bool) {');
+    expect(go).toContain('func (u *SettingTargetUnion) AsOrganization() (*SettingTarget, bool) {');
     expect(go).toContain('func (u *SettingTargetUnion) UnmarshalJSON(data []byte) error {');
   });
 
@@ -396,8 +446,8 @@ describe('go/unions — golden output', () => {
       	// Number is set when ValueType is FlagValueUnionValueTypeNumber.
       	Number *NumberFlagValue \`json:"-"\`
 
-      	// raw retains the payload as received so an unrecognized discriminator
-      	// value survives an unmarshal/marshal round trip instead of being dropped.
+      	// raw retains the payload of an unrecognized discriminator value, so that
+      	// it survives an unmarshal/marshal round trip instead of being dropped.
       	raw json.RawMessage
       }
 
@@ -414,17 +464,29 @@ describe('go/unions — golden output', () => {
       )
 
       // AsBoolean returns the FlagValue variant and reports whether it is set.
-      func (u FlagValueUnion) AsBoolean() (*FlagValue, bool) {
+      // It is safe to call on a nil FlagValueUnion.
+      func (u *FlagValueUnion) AsBoolean() (*FlagValue, bool) {
+      	if u == nil {
+      		return nil, false
+      	}
       	return u.Boolean, u.Boolean != nil
       }
 
       // AsString returns the StringFlagValue variant and reports whether it is set.
-      func (u FlagValueUnion) AsString() (*StringFlagValue, bool) {
+      // It is safe to call on a nil FlagValueUnion.
+      func (u *FlagValueUnion) AsString() (*StringFlagValue, bool) {
+      	if u == nil {
+      		return nil, false
+      	}
       	return u.String, u.String != nil
       }
 
       // AsNumber returns the NumberFlagValue variant and reports whether it is set.
-      func (u FlagValueUnion) AsNumber() (*NumberFlagValue, bool) {
+      // It is safe to call on a nil FlagValueUnion.
+      func (u *FlagValueUnion) AsNumber() (*NumberFlagValue, bool) {
+      	if u == nil {
+      		return nil, false
+      	}
       	return u.Number, u.Number != nil
       }
 
@@ -439,7 +501,7 @@ describe('go/unions — golden output', () => {
       		return err
       	}
 
-      	*u = FlagValueUnion{ValueType: discriminator.Value, raw: append(json.RawMessage(nil), data...)}
+      	*u = FlagValueUnion{ValueType: discriminator.Value}
 
       	switch discriminator.Value {
       	case FlagValueUnionValueTypeBoolean:
@@ -460,12 +522,15 @@ describe('go/unions — golden output', () => {
       			return err
       		}
       		u.Number = &v
+      	default:
+      		u.raw = append(json.RawMessage(nil), data...)
       	}
 
       	return nil
       }
 
-      // MarshalJSON encodes the variant selected by ValueType.
+      // MarshalJSON encodes the variant that is set. ValueType selects the variant
+      // when more than one is set.
       func (u FlagValueUnion) MarshalJSON() ([]byte, error) {
       	switch u.ValueType {
       	case FlagValueUnionValueTypeBoolean:
@@ -482,8 +547,18 @@ describe('go/unions — golden output', () => {
       		}
       	}
 
-      	// No variant set: replay the original payload when we have one, so a
-      	// value produced by UnmarshalJSON always round trips.
+      	// ValueType is empty or names a variant that is not set: encode the one that is.
+      	if u.Boolean != nil {
+      		return json.Marshal(u.Boolean)
+      	}
+      	if u.String != nil {
+      		return json.Marshal(u.String)
+      	}
+      	if u.Number != nil {
+      		return json.Marshal(u.Number)
+      	}
+
+      	// No variant is set: replay the payload of an unrecognized discriminator.
       	if len(u.raw) > 0 {
       		return u.raw, nil
       	}
@@ -510,8 +585,8 @@ describe('go/unions — golden output', () => {
       	// Organization is set when Type is SettingTargetUnionTypeOrganization.
       	Organization *SettingTarget \`json:"-"\`
 
-      	// raw retains the payload as received so an unrecognized discriminator
-      	// value survives an unmarshal/marshal round trip instead of being dropped.
+      	// raw retains the payload of an unrecognized discriminator value, so that
+      	// it survives an unmarshal/marshal round trip instead of being dropped.
       	raw json.RawMessage
       }
 
@@ -524,7 +599,11 @@ describe('go/unions — golden output', () => {
       )
 
       // AsOrganization returns the SettingTarget variant and reports whether it is set.
-      func (u SettingTargetUnion) AsOrganization() (*SettingTarget, bool) {
+      // It is safe to call on a nil SettingTargetUnion.
+      func (u *SettingTargetUnion) AsOrganization() (*SettingTarget, bool) {
+      	if u == nil {
+      		return nil, false
+      	}
       	return u.Organization, u.Organization != nil
       }
 
@@ -539,7 +618,7 @@ describe('go/unions — golden output', () => {
       		return err
       	}
 
-      	*u = SettingTargetUnion{Type: discriminator.Value, raw: append(json.RawMessage(nil), data...)}
+      	*u = SettingTargetUnion{Type: discriminator.Value}
 
       	switch discriminator.Value {
       	case SettingTargetUnionTypeOrganization:
@@ -548,12 +627,15 @@ describe('go/unions — golden output', () => {
       			return err
       		}
       		u.Organization = &v
+      	default:
+      		u.raw = append(json.RawMessage(nil), data...)
       	}
 
       	return nil
       }
 
-      // MarshalJSON encodes the variant selected by Type.
+      // MarshalJSON encodes the variant that is set. Type selects the variant
+      // when more than one is set.
       func (u SettingTargetUnion) MarshalJSON() ([]byte, error) {
       	switch u.Type {
       	case SettingTargetUnionTypeOrganization:
@@ -562,8 +644,12 @@ describe('go/unions — golden output', () => {
       		}
       	}
 
-      	// No variant set: replay the original payload when we have one, so a
-      	// value produced by UnmarshalJSON always round trips.
+      	// Type is empty or names a variant that is not set: encode the one that is.
+      	if u.Organization != nil {
+      		return json.Marshal(u.Organization)
+      	}
+
+      	// No variant is set: replay the payload of an unrecognized discriminator.
       	if len(u.raw) > 0 {
       		return u.raw, nil
       	}
@@ -574,5 +660,363 @@ describe('go/unions — golden output', () => {
       }
       "
     `);
+  });
+});
+
+/**
+ * The owner of a key, stated twice under different names: once on the key, and
+ * once on the event that reports the key. The two unions have the same
+ * discriminator and the same variant fields.
+ */
+function ownerUnion(prefix: string): UnionType {
+  return {
+    kind: 'union',
+    compositionKind: 'oneOf',
+    discriminator: {
+      property: 'type',
+      mapping: { organization: `${prefix}Owner`, user: `User${prefix}Owner` },
+    },
+    variants: [
+      { kind: 'model', name: `${prefix}Owner` },
+      { kind: 'model', name: `User${prefix}Owner` },
+    ],
+  };
+}
+
+function ownerVariants(prefix: string): Model[] {
+  return [
+    {
+      name: `${prefix}Owner`,
+      fields: [
+        { name: 'type', type: { kind: 'literal', value: 'organization' }, required: true },
+        { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+      ],
+    },
+    {
+      name: `User${prefix}Owner`,
+      fields: [
+        { name: 'type', type: { kind: 'literal', value: 'user' }, required: true },
+        { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: true },
+      ],
+    },
+  ];
+}
+
+/** `Key.owner` and `KeyCreatedData.owner`: one union, two names. */
+function keyModels(): Model[] {
+  return [
+    { name: 'Key', fields: [{ name: 'owner', type: ownerUnion('Key'), required: true }] },
+    { name: 'KeyCreatedData', fields: [{ name: 'owner', type: ownerUnion('KeyCreatedData'), required: true }] },
+    ...ownerVariants('Key'),
+    ...ownerVariants('KeyCreatedData'),
+  ];
+}
+
+describe('go/unions — a union the spec states more than once', () => {
+  it('declares the repeat as an alias of the first wrapper', () => {
+    // Without the alias the two wrappers hold the same structs (models.go
+    // makes the variants aliases of each other) but cannot be assigned to
+    // each other.
+    const files = emit(keyModels());
+    const go = files.get('unions.go')!;
+    expect(go).toContain('type KeyOwnerUnion struct {');
+    expect(go).toContain(
+      '// KeyCreatedDataOwnerUnion is an alias for KeyOwnerUnion.\ntype KeyCreatedDataOwnerUnion = KeyOwnerUnion\n',
+    );
+    // One struct, one discriminator type, one set of methods.
+    expect(go.match(/^type \w+Union struct \{$/gm)).toHaveLength(1);
+    expect(go.match(/^type \w+UnionType string$/gm)).toHaveLength(1);
+    expect(go.match(/UnmarshalJSON\(data \[\]byte\) error \{$/gm)).toHaveLength(1);
+    // Each field keeps the name of its own union.
+    const models = files.get('models.go')!;
+    expect(models).toContain('Owner *KeyOwnerUnion `json:"owner"`');
+    expect(models).toContain('Owner *KeyCreatedDataOwnerUnion `json:"owner"`');
+  });
+
+  it('keeps two unions apart when a variant has different fields', () => {
+    const models = keyModels().map((m) =>
+      m.name === 'UserKeyCreatedDataOwner'
+        ? {
+            ...m,
+            fields: [...m.fields, { name: 'email', type: { kind: 'primitive', type: 'string' }, required: true }],
+          }
+        : m,
+    ) as Model[];
+    const go = emit(models).get('unions.go')!;
+    expect(go).toContain('type KeyOwnerUnion struct {');
+    expect(go).toContain('type KeyCreatedDataOwnerUnion struct {');
+    expect(go).not.toContain('is an alias for');
+  });
+});
+
+describe('go/unions — generated test', () => {
+  /** Run models and tests with one context, as a generation run does. */
+  function emitWithTests(models: Model[]): Map<string, string> {
+    const ctx = contextFor(models);
+    goEmitter.generateModels(models, ctx);
+    return new Map(goEmitter.generateTests(ctx.spec, ctx).map((f) => [f.path, f.content]));
+  }
+
+  it('writes a test for each wrapper into unions_test.go', () => {
+    const test = emitWithTests(modelsWith(flagValueUnion())).get('unions_test.go')!;
+    expect(test.startsWith('package workos_test\n')).toBe(true);
+    expect(test).toContain('"github.com/workos/workos-go/v6"');
+    expect(test).toContain('func TestFlagValueUnion(t *testing.T) {');
+    // Each discriminator value decodes into its own variant, and no other.
+    expect(test).toContain('json.Unmarshal([]byte("{\\"value_type\\":\\"string\\"}"), &u)');
+    expect(test).toContain('require.Equal(t, workos.FlagValueUnionValueTypeString, u.ValueType)');
+    expect(test).toContain('variant, ok := u.AsString()');
+    // A variant without the discriminator must not encode as null.
+    expect(test).toContain('json.Marshal(workos.FlagValueUnion{String: &workos.StringFlagValue{}})');
+    expect(test).toContain('require.NotEqual(t, "null", string(encoded))');
+    // An unrecognized discriminator keeps its payload.
+    expect(test).toContain('payload := "{\\"value_type\\":\\"unknown_variant\\",\\"extra\\":true}"');
+    expect(test).toContain('require.JSONEq(t, payload, string(encoded))');
+    // An accessor on a nil union must not panic.
+    expect(test).toContain('var u *workos.FlagValueUnion');
+  });
+
+  it('writes no test for an alias wrapper', () => {
+    const test = emitWithTests(keyModels()).get('unions_test.go')!;
+    expect(test).toContain('func TestKeyOwnerUnion(t *testing.T) {');
+    expect(test).not.toContain('KeyCreatedDataOwnerUnion');
+  });
+
+  it('writes no unions_test.go when the spec has no wrapper', () => {
+    const files = emitWithTests([
+      { name: 'Organization', fields: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }] },
+    ]);
+    expect(files.has('unions_test.go')).toBe(false);
+  });
+
+  it('writes no unions_test.go from the wrappers of another run', () => {
+    // generateTests without generateModels for the same context: the registry
+    // still holds the previous run's wrappers, and they belong to another spec.
+    emitWithTests(modelsWith(flagValueUnion()));
+    const other = contextFor([]);
+    const files = new Map(goEmitter.generateTests(other.spec, other).map((f) => [f.path, f.content]));
+    expect(files.has('unions_test.go')).toBe(false);
+  });
+});
+
+describe('go/unions — scoped runs', () => {
+  let outputDir: string;
+  beforeEach(() => {
+    outputDir = mkdtempSync(join(tmpdir(), 'oagen-go-unions-'));
+  });
+  afterEach(() => {
+    rmSync(outputDir, { recursive: true, force: true });
+  });
+
+  /** A scoped run that reaches only the given models. */
+  function scopedEmit(models: Model[], inScope: string[]): Map<string, string> {
+    const ctx = contextFor(models, {
+      outputDir,
+      scopedServices: new Set(['Keys']),
+      scopedModelNames: new Set(inScope),
+    });
+    const files = new Map(goEmitter.generateModels(models, ctx).map((f) => [f.path, f.content]));
+    for (const f of goEmitter.generateTests(ctx.spec, ctx)) files.set(f.path, f.content);
+    return files;
+  }
+
+  /** models.go as the emitter wrote it before the wrapper existed. */
+  const PRIOR_MODELS = [
+    'package workos',
+    '',
+    '// Key represents a key.',
+    'type Key struct {',
+    '\tOwner *KeyOwner `json:"owner"`',
+    '}',
+    '',
+    '// KeyCreatedData represents a key created data.',
+    'type KeyCreatedData struct {',
+    '\tOwner *KeyCreatedDataOwner `json:"owner"`',
+    '}',
+    '',
+    '// KeyCreatedDataOwner represents a key created data owner.',
+    'type KeyCreatedDataOwner struct {',
+    '\tType string `json:"type"`',
+    '\tID string `json:"id"`',
+    '\tOrganizationID *string `json:"organization_id,omitempty"`',
+    '}',
+    '',
+    '// KeyOwner is an alias for KeyCreatedDataOwner.',
+    'type KeyOwner = KeyCreatedDataOwner',
+    '',
+    '// UserKeyCreatedDataOwner represents a user key created data owner.',
+    'type UserKeyCreatedDataOwner struct {',
+    '\tType string `json:"type"`',
+    '\tID string `json:"id"`',
+    '\tOrganizationID string `json:"organization_id"`',
+    '}',
+    '',
+    '// UserKeyOwner is an alias for UserKeyCreatedDataOwner.',
+    'type UserKeyOwner = UserKeyCreatedDataOwner',
+    '',
+  ].join('\n');
+
+  /** The struct block of one type in a generated models.go. */
+  function structOf(models: string, name: string): string {
+    const match = models.match(new RegExp(`type ${name} struct \\{[^}]*\\}`));
+    return match ? match[0] : '';
+  }
+
+  it('keeps the merged first variant for a frozen model that still names it', () => {
+    // Only the key is in scope. The event model is frozen with
+    // `Owner *KeyCreatedDataOwner`, the merged struct. A wrapper for the
+    // event's union would write that struct without `OrganizationID`, and the
+    // frozen event would lose the field for a user-owned key.
+    writeFileSync(join(outputDir, 'models.go'), PRIOR_MODELS);
+    const files = scopedEmit(keyModels(), ['Key', 'KeyOwner', 'UserKeyOwner']);
+
+    const models = files.get('models.go')!;
+    expect(structOf(models, 'KeyCreatedData')).toContain('Owner *KeyCreatedDataOwner `json:"owner"`');
+    expect(structOf(models, 'KeyCreatedDataOwner')).toContain(
+      'OrganizationID *string `json:"organization_id,omitempty"`',
+    );
+
+    // The key is rewritten, so its union takes the wrapper in this run.
+    expect(structOf(models, 'Key')).toContain('Owner *KeyOwnerUnion `json:"owner"`');
+    const go = files.get('unions.go')!;
+    expect(go).toContain('type KeyOwnerUnion struct {');
+    expect(go).not.toContain('KeyCreatedDataOwnerUnion');
+    expect(files.get('unions_test.go')).toContain('func TestKeyOwnerUnion(t *testing.T) {');
+  });
+
+  it('keeps the merged first variant for a frozen model that names it through an alias', () => {
+    // The reverse selection: only the event is in scope. The key is frozen
+    // with `Owner *KeyOwner`, and on disk `KeyOwner` is an alias for
+    // `KeyCreatedDataOwner`, the merged struct. A wrapper for the event's
+    // union would write that struct without `OrganizationID`, and the frozen
+    // key would lose the field through the alias.
+    writeFileSync(join(outputDir, 'models.go'), PRIOR_MODELS);
+    const files = scopedEmit(keyModels(), ['KeyCreatedData', 'KeyCreatedDataOwner', 'UserKeyCreatedDataOwner']);
+
+    expect(files.has('unions.go')).toBe(false);
+    const models = files.get('models.go')!;
+    expect(structOf(models, 'Key')).toContain('Owner *KeyOwner `json:"owner"`');
+    expect(models).toContain('type KeyOwner = KeyCreatedDataOwner');
+    expect(structOf(models, 'KeyCreatedData')).toContain('Owner *KeyCreatedDataOwner `json:"owner"`');
+    expect(structOf(models, 'KeyCreatedDataOwner')).toContain(
+      'OrganizationID *string `json:"organization_id,omitempty"`',
+    );
+  });
+
+  it('adopts no wrapper while a frozen model shares the union with a model in scope', () => {
+    // `KeyList` is frozen and names `KeyOwner` as the merged struct.
+    const models: Model[] = [
+      { name: 'Key', fields: [{ name: 'owner', type: ownerUnion('Key'), required: true }] },
+      { name: 'KeyList', fields: [{ name: 'owner', type: ownerUnion('Key'), required: true }] },
+      ...ownerVariants('Key'),
+    ];
+    writeFileSync(
+      join(outputDir, 'models.go'),
+      [
+        'package workos',
+        '',
+        '// Key represents a key.',
+        'type Key struct {',
+        '\tOwner *KeyOwner `json:"owner"`',
+        '}',
+        '',
+        '// KeyList represents a key list.',
+        'type KeyList struct {',
+        '\tOwner *KeyOwner `json:"owner"`',
+        '}',
+        '',
+        '// KeyOwner represents a key owner.',
+        'type KeyOwner struct {',
+        '\tType string `json:"type"`',
+        '\tID string `json:"id"`',
+        '\tOrganizationID *string `json:"organization_id,omitempty"`',
+        '}',
+        '',
+        '// UserKeyOwner represents a user key owner.',
+        'type UserKeyOwner struct {',
+        '\tType string `json:"type"`',
+        '\tID string `json:"id"`',
+        '\tOrganizationID string `json:"organization_id"`',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    const files = scopedEmit(models, ['Key', 'KeyOwner', 'UserKeyOwner']);
+
+    expect(files.has('unions.go')).toBe(false);
+    expect(files.has('unions_test.go')).toBe(false);
+    const go = files.get('models.go')!;
+    expect(structOf(go, 'Key')).toContain('Owner *KeyOwner `json:"owner"`');
+    expect(structOf(go, 'KeyOwner')).toContain('OrganizationID *string `json:"organization_id,omitempty"`');
+  });
+
+  it('keeps a wrapper that is on disk, and its text, when no selected service reaches it', () => {
+    // After a full run every model names the wrapper. A later scoped run for
+    // another service must not take the wrapper away, and must not rewrite it.
+    writeFileSync(
+      join(outputDir, 'models.go'),
+      PRIOR_MODELS.replace('Owner *KeyOwner `json', 'Owner *KeyOwnerUnion `json').replace(
+        'Owner *KeyCreatedDataOwner `json',
+        'Owner *KeyCreatedDataOwnerUnion `json',
+      ),
+    );
+    const priorUnions = emit(keyModels())
+      .get('unions.go')!
+      .replace(
+        '// KeyOwnerUnion is a discriminated union:',
+        '// KeyOwnerUnion is a discriminated union (text from the prior run):',
+      );
+    writeFileSync(join(outputDir, 'unions.go'), priorUnions);
+    writeFileSync(
+      join(outputDir, 'unions_test.go'),
+      [
+        'package workos_test',
+        '',
+        'func TestKeyOwnerUnion(t *testing.T) {',
+        '\t// test from the prior run',
+        '}',
+        '',
+      ].join('\n'),
+    );
+
+    const files = scopedEmit(keyModels(), []);
+    const go = files.get('unions.go')!;
+    expect(go).toContain('// KeyOwnerUnion is a discriminated union (text from the prior run):');
+    expect(go).toContain('type KeyCreatedDataOwnerUnion = KeyOwnerUnion');
+    expect(go.match(/^type KeyOwnerUnion struct \{$/gm)).toHaveLength(1);
+    expect(files.get('unions_test.go')).toContain('\t// test from the prior run');
+  });
+
+  it('carries over a wrapper that the spec no longer produces', () => {
+    // A frozen model can still name it.
+    writeFileSync(join(outputDir, 'models.go'), PRIOR_MODELS);
+    writeFileSync(
+      join(outputDir, 'unions.go'),
+      [
+        'package workos',
+        '',
+        'import "encoding/json"',
+        '',
+        '// RetiredUnion is a discriminated union: exactly one variant pointer is set,',
+        '// and Type says which. Use the As* accessors to read a variant safely.',
+        'type RetiredUnion struct {',
+        '\traw json.RawMessage',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    const go = scopedEmit(keyModels(), ['Key', 'KeyOwner', 'UserKeyOwner']).get('unions.go')!;
+    expect(go).toContain('type RetiredUnion struct {\n\traw json.RawMessage\n}');
+    expect(go).toContain('type KeyOwnerUnion struct {');
+    expect(go.match(/^import "encoding\/json"$/gm)).toHaveLength(1);
+  });
+
+  it('writes every wrapper in the full run that follows', () => {
+    const files = emit(keyModels());
+    expect(files.get('models.go')).toContain('Owner *KeyCreatedDataOwnerUnion `json:"owner"`');
+    expect(files.get('unions.go')).toContain('type KeyCreatedDataOwnerUnion = KeyOwnerUnion');
+    // No wrapped union is merged, so no variant carries another variant's field.
+    expect(structOf(files.get('models.go')!, 'KeyOwner')).not.toContain('OrganizationID');
   });
 });
