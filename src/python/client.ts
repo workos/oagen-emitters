@@ -95,6 +95,12 @@ export function buildServiceAccessPaths(services: Service[], ctx: EmitterContext
     if (targetPath) paths.set(service.name, targetPath);
   }
 
+  // Add each mount target under its own name. A lookup by `mountOn` uses the
+  // target name, and it is possible that no IR service has that name.
+  for (const [target, path] of targetPaths) {
+    if (!paths.has(target)) paths.set(target, path);
+  }
+
   return paths;
 }
 

@@ -398,6 +398,11 @@ describe('ruby/resources', () => {
     expect(content).toContain('after: cursor');
     // Must NOT pass before: cursor in the recursive call
     expect(content).not.toMatch(/before: cursor/);
+    // Follow-up pages must drop the caller's before cursor: sending it next to
+    // the new after cursor asks the API for a conflicting window.
+    const fetchNext = content.match(/fetch_next = ->\(cursor\) \{[\s\S]*?\n\s*\}/)![0];
+    expect(fetchNext).toContain('before: nil');
+    expect(fetchNext).not.toContain('before: before');
     // Should use ListStruct.from_response
     expect(content).toContain('ListStruct.from_response(');
   });
@@ -497,6 +502,10 @@ describe('ruby/resources', () => {
     expect(content).toContain('ListStruct.from_response(');
     // Should NOT be treating response as bare array
     expect(content).not.toContain('(parsed || []).map');
+    // Follow-up pages drop the caller's before cursor here too.
+    const fetchNext = content.match(/fetch_next = ->\(cursor\) \{[\s\S]*?\n\s*\}/)![0];
+    expect(fetchNext).toContain('before: nil');
+    expect(fetchNext).not.toContain('before: before');
 
     // The RBI must agree with the runtime: a ListStruct, not T::Array.
     const rbi = generateRbiFiles(spec, makeCtx(spec)).find((f) => f.path === 'rbi/workos/user_management.rbi')!.content;

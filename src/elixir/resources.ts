@@ -35,6 +35,7 @@ import { parsePathTemplate } from '../shared/path-template.js';
 import { getSyntheticEnums, resolvePaginationItemType } from '../shared/model-utils.js';
 import { resolveWrapperParams, formatWrapperDescription } from '../shared/wrapper-utils.js';
 import { operationDoc } from '../shared/operation-doc.js';
+import { reverseCursorParam } from '../shared/pagination.js';
 
 /**
  * Generate one resource module per mount group. Functions take the client as
@@ -165,8 +166,6 @@ function clientFieldExpr(field: string): string {
   switch (field) {
     case 'client_id':
       return 'client.client_id';
-    case 'client_secret':
-      return 'client.api_key';
     default:
       return `client.${functionName(field)}`;
   }
@@ -177,8 +176,21 @@ function clientFieldExpr(field: string): string {
  * Defaults always win (the whole point of a wrapper is pinning them); inferred
  * fields fill in only when the caller did not pass them. Empty when the
  * operation has no hidden params.
+ *
+ * `client_secret` is never read off the client struct here. The hand-written
+ * `Client.put_client_secret/3` fills it: with the API key, with nothing for a
+ * client that has none and may leave the field out, or by raising for a
+ * client that cannot make the call at all.
+ *
+ * @param fname Elixir function name, used by `put_client_secret/3` in its
+ *   error message.
  */
-function injectionLines(ns: string, defaults: Record<string, string | number | boolean>, inferred: string[]): string[] {
+function injectionLines(
+  ns: string,
+  defaults: Record<string, string | number | boolean>,
+  inferred: string[],
+  fname: string,
+): string[] {
   const defaultKeys = Object.keys(defaults);
   if (defaultKeys.length === 0 && inferred.length === 0) return [];
   const lines: string[] = [];
@@ -187,7 +199,11 @@ function injectionLines(ns: string, defaults: Record<string, string | number | b
   const entries = defaultKeys.map((k) => `"${escapeString(k)}" => ${elixirLiteral(defaults[k])}`).join(', ');
   lines.push(`      |> ${ns}.Client.merge_defaults(%{${entries}})`);
   for (const field of inferred) {
-    lines.push(`      |> ${ns}.Client.put_inferred("${escapeString(field)}", ${clientFieldExpr(field)})`);
+    if (field === 'client_secret') {
+      lines.push(`      |> ${ns}.Client.put_client_secret(client, "${escapeString(fname)}")`);
+    } else {
+      lines.push(`      |> ${ns}.Client.put_inferred("${escapeString(field)}", ${clientFieldExpr(field)})`);
+    }
   }
   lines.push('');
   return lines;
@@ -251,7 +267,7 @@ function renderMethod(resolved: ResolvedOperation, fname: string, ctx: EmitterCo
   const pathParams = pathParamInfos(op);
   const defaults = getOpDefaults(resolved);
   const inferred = getOpInferFromClient(resolved);
-  const injection = injectionLines(ns, defaults, inferred);
+  const injection = injectionLines(ns, defaults, inferred, fname);
   const hasParams = methodTakesParams(resolved);
   const isQueryMethod = ['get', 'delete', 'head'].includes(op.httpMethod);
 
@@ -330,13 +346,19 @@ function renderMethod(resolved: ResolvedOperation, fname: string, ctx: EmitterCo
     const itemCaster = casterFun(pageItemType ?? op.pagination.itemType, ctx, names) ?? '&Function.identity/1';
     const cursorParam = op.pagination.param;
     const recallArgs = ['client', ...pathParams.map((p) => p.variable)];
+    // `Page.next_params/3` sets the new cursor and keeps all other keys, with
+    // string keys in the result. The reverse cursor of the caller applies to
+    // the first page only, so the follow-up call removes it.
+    const nextParams = `${ns}.Page.next_params(params, "${escapeString(cursorParam)}", cursor)`;
+    const reverseCursor = reverseCursorParam(op);
+    const followUpParams = reverseCursor ? `Map.delete(${nextParams}, "${escapeString(reverseCursor)}")` : nextParams;
     lines.push(`    with {:ok, body} <- ${requestCall} do`);
     lines.push('      fetch_next = fn cursor ->');
     lines.push(`        ${fname}(`);
     for (const arg of recallArgs) {
       lines.push(`          ${arg},`);
     }
-    lines.push(`          ${ns}.Page.next_params(params, "${escapeString(cursorParam)}", cursor),`);
+    lines.push(`          ${followUpParams},`);
     lines.push('          opts');
     lines.push('        )');
     lines.push('      end');
@@ -369,7 +391,7 @@ function renderUrlBuilder(resolved: ResolvedOperation, fname: string, ctx: Emitt
   const pathParams = pathParamInfos(op);
   const defaults = getOpDefaults(resolved);
   const inferred = getOpInferFromClient(resolved);
-  const injection = injectionLines(ns, defaults, inferred);
+  const injection = injectionLines(ns, defaults, inferred, fname);
   const hidden = buildHiddenParams(resolved);
   const visibleQueryParams = op.queryParams.filter((p) => !hidden.has(p.name));
 
@@ -430,7 +452,7 @@ function renderWrapper(
   const wrapperParams = resolveWrapperParams(wrapper, ctx);
   const required = wrapperParams.filter((p) => !p.isOptional);
   const optional = wrapperParams.filter((p) => p.isOptional);
-  const injection = injectionLines(ns, wrapper.defaults, wrapper.inferFromClient);
+  const injection = injectionLines(ns, wrapper.defaults, wrapper.inferFromClient, wname);
 
   const responseRef: TypeRef =
     wrapper.responseModelName && names.modelNames.has(wrapper.responseModelName)

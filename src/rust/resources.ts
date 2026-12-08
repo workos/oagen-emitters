@@ -1048,6 +1048,15 @@ function renderUrlBuilderMethod(
       sig.push(`        overlay.insert(${JSON.stringify(k)}.to_string(), serde_json::json!(${JSON.stringify(v)}));`);
     }
     for (const k of inferred) {
+      if (k === 'client_secret') {
+        sig.push(`        let client_secret = ${clientSecretExpression(method)};`);
+        sig.push('        if let Some(client_secret) = client_secret {');
+        sig.push(
+          `            overlay.insert(${JSON.stringify(k)}.to_string(), serde_json::Value::String(client_secret.to_string()));`,
+        );
+        sig.push('        }');
+        continue;
+      }
       sig.push(
         `        overlay.insert(${JSON.stringify(k)}.to_string(), serde_json::Value::String(${clientFieldExpression(k)}.to_string()));`,
       );
@@ -1135,6 +1144,10 @@ function renderAutoPagingMethod(
 
   const cursorField = fieldName(cursorParam);
   const dataAccessor = fieldName(dataPath);
+  // A caller-supplied opposite cursor (`before` when paging on `after`) only
+  // applies to the first page; replaying it next to the new cursor asks the
+  // API for a conflicting window.
+  const oppositeCursor = oppositeCursorParam(op, resolved, cursorParam);
 
   // Path args are taken by owned `String` so the returned stream borrows
   // nothing but `&self`.
@@ -1153,7 +1166,14 @@ function renderAutoPagingMethod(
   sig.push('    ///     .try_collect()');
   sig.push('    ///     .await?;');
   sig.push('    /// ```');
+  // The closure assigns the cursor fields of the params struct. rustc lints an
+  // assignment to a `#[deprecated]` field, and `cargo clippy -D warnings` then
+  // fails the SDK build.
+  const assignsDeprecatedField = [cursorParam, oppositeCursor].some(
+    (name) => name !== null && op.queryParams.some((p) => p.name === name && p.deprecated),
+  );
   if (op.deprecated) sig.push(...deprecatedDelegatorAttrs(op));
+  else if (assignsDeprecatedField) sig.push('    #[allow(deprecated)]');
 
   const argsAll = ['&self', ...pathArgList, `params: ${paramsType}`];
   const optsSig = `    pub fn ${method}_auto_paging(${argsAll.join(', ')}) -> impl futures_util::Stream<Item = Result<${itemType}, Error>> + '_ {`;
@@ -1171,7 +1191,12 @@ function renderAutoPagingMethod(
   sig.push('        crate::pagination::auto_paginate_pages(move |after| {');
   for (const n of pathArgNames) sig.push(`            let ${n} = ${n}.clone();`);
   sig.push('            let mut params = params.clone();');
-  sig.push(`            params.${cursorField} = after;`);
+  // The runtime gives `None` on the first call. The params of the caller go
+  // out unchanged then, so a cursor that the caller set selects the first page.
+  sig.push('            if after.is_some() {');
+  if (oppositeCursor) sig.push(`                params.${fieldName(oppositeCursor)} = None;`);
+  sig.push(`                params.${cursorField} = after;`);
+  sig.push('            }');
   sig.push('            async move {');
   const callArgs = [...pathArgNames.map((n) => `&${n}`), 'params'].join(', ');
   sig.push(`                let page = self.${method}(${callArgs}).await?;`);
@@ -1181,6 +1206,22 @@ function renderAutoPagingMethod(
   sig.push('    }');
 
   return sig.join('\n');
+}
+
+/**
+ * The optional query param that pages in the opposite direction of `cursorParam`
+ * (`before` for `after` and vice versa), or null when the operation has none.
+ */
+function oppositeCursorParam(op: Operation, resolved: ResolvedOperation, cursorParam: string): string | null {
+  const opposite = cursorParam === 'after' ? 'before' : cursorParam === 'before' ? 'after' : null;
+  if (!opposite) return null;
+  // Same exclusions as `planParamsStruct`: hidden or grouped params have no field.
+  if (Object.keys(resolved.defaults ?? {}).includes(opposite)) return null;
+  if ((resolved.inferFromClient ?? []).includes(opposite)) return null;
+  for (const group of op.parameterGroups ?? []) {
+    if (group.variants.some((v) => v.parameters.some((p) => p.name === opposite))) return null;
+  }
+  return op.queryParams.some((p) => p.name === opposite && !p.required) ? opposite : null;
 }
 
 /** One field of a wrapper method's params struct. */
@@ -1392,7 +1433,9 @@ function renderWrapperMethod(
   // only when non-empty — a client configured without an API key (e.g. a
   // public client running a PKCE flow) must omit `client_secret` entirely
   // rather than send `""`, which the API rejects. Mirrors the Go emitter's
-  // `omitempty` on inferred fields.
+  // `omitempty` on inferred fields. `client_secret` comes from the client's
+  // accessor, whose `None` is that omission and whose error ends the call
+  // before a request is made.
   const inferredFields = wrapper.inferFromClient ?? [];
   sig.push(`        let ${inferredFields.length > 0 ? 'mut ' : ''}body = serde_json::json!({`);
   for (const [k, v] of Object.entries(wrapper.defaults ?? {})) {
@@ -1403,6 +1446,13 @@ function renderWrapperMethod(
   }
   sig.push('        });');
   for (const k of inferredFields) {
+    if (k === 'client_secret') {
+      sig.push(`        let client_secret = ${clientSecretExpression(method)};`);
+      sig.push('        if let Some(client_secret) = client_secret {');
+      sig.push(`            body[${JSON.stringify(k)}] = serde_json::Value::String(client_secret.to_string());`);
+      sig.push('        }');
+      continue;
+    }
     const expr = clientFieldExpression(k);
     sig.push(`        if !${expr}.is_empty() {`);
     sig.push(`            body[${JSON.stringify(k)}] = serde_json::Value::String(${expr}.to_string());`);
@@ -1431,14 +1481,26 @@ function clientFieldExpression(field: string): string {
   switch (field) {
     case 'client_id':
       return 'self.client.client_id()';
-    case 'client_secret':
-      return 'self.client.api_key()';
     default:
       throw new Error(
         `Rust emitter: no client-config accessor for inferFromClient field "${field}". ` +
           'Add a case to clientFieldExpression.',
       );
   }
+}
+
+/**
+ * Rust expression for the `client_secret` an operation sends from client
+ * config: `Option<&str>` after `?`. Generated code never reads the client's
+ * API key for it directly. The hand-written
+ * `Client::client_secret(&self, method: &str) -> Result<Option<&str>, Error>`
+ * returns the API key, `None` for a client that has none and may leave the
+ * field out, or an error for a client that cannot make the call at all.
+ *
+ * @param method Rust method name, used by the accessor in its error message.
+ */
+function clientSecretExpression(method: string): string {
+  return `self.client.client_secret(${JSON.stringify(method)})?`;
 }
 
 /** Multi-line `///` doc comment from a free-form description. */

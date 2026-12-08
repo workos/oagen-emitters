@@ -138,6 +138,14 @@ export function resolveClassName(service: Service, ctx: EmitterContext): string 
   for (const r of ctx.resolvedOperations ?? []) {
     if (r.service.name === service.name) return r.mountOn;
   }
+  // A merged mount group has the name of its mount target, and it is possible
+  // that no IR service has that name. When the parser splits a tag by path
+  // segment, the target (`Pipes`) has only services with other names
+  // (`DataIntegrations`). Without this check, the overlay gives the group the
+  // class that the last release had for its first operation.
+  for (const r of ctx.resolvedOperations ?? []) {
+    if (r.mountOn === service.name) return r.mountOn;
+  }
   // Fallback to overlay, then IR name
   if (ctx.overlayLookup?.methodByOperation) {
     for (const op of service.operations) {

@@ -11,7 +11,9 @@ import type {
 import { planOperation } from '@workos/oagen';
 import {
   className,
+  clientSecretExpression,
   fieldName,
+  requestClientSecretExpression,
   bodyFieldKwargRenames,
   fileName,
   methodName,
@@ -324,13 +326,21 @@ function emitUrlBuilderMethod(args: {
   // Fields inferred from client config. Override params are already in the
   // hash when the caller passed them explicitly — only fill when absent.
   for (const fc of inferFromClient) {
-    const clientProp = fc === 'client_secret' ? 'api_key' : fc;
+    if (fc === 'client_secret') {
+      // Resolved once, and not at all when the caller passed a value.
+      const pad = clientOverrides.has(fc) ? '  ' : '';
+      if (clientOverrides.has(fc)) lines.push(`      unless params.key?(${rubyStringLit(fc)})`);
+      lines.push(`      ${pad}client_secret = ${clientSecretExpression(method)}`);
+      lines.push(`      ${pad}params[${rubyStringLit(fc)}] = client_secret unless client_secret.nil?`);
+      if (clientOverrides.has(fc)) lines.push('      end');
+      continue;
+    }
     if (clientOverrides.has(fc)) {
       lines.push(
-        `      params[${rubyStringLit(fc)}] = @client.${clientProp} if !params.key?(${rubyStringLit(fc)}) && !@client.${clientProp}.nil?`,
+        `      params[${rubyStringLit(fc)}] = @client.${fc} if !params.key?(${rubyStringLit(fc)}) && !@client.${fc}.nil?`,
       );
     } else {
-      lines.push(`      params[${rubyStringLit(fc)}] = @client.${clientProp} unless @client.${clientProp}.nil?`);
+      lines.push(`      params[${rubyStringLit(fc)}] = @client.${fc} unless @client.${fc}.nil?`);
     }
   }
 
@@ -600,9 +610,9 @@ function emitMethod(args: {
       bodyEntries.push(`${rubyStringLit(k)} => ${lit}`);
     }
     for (const fc of inferFromClient) {
-      const clientProp = fc === 'client_secret' ? 'api_key' : fc;
-      const optKey = fc === 'client_secret' ? 'api_key' : fc;
-      bodyEntries.push(`${rubyStringLit(fc)} => (request_options[:${optKey}] || @client.${clientProp})`);
+      const value =
+        fc === 'client_secret' ? requestClientSecretExpression(method) : `(request_options[:${fc}] || @client.${fc})`;
+      bodyEntries.push(`${rubyStringLit(fc)} => ${value}`);
     }
     // Track whether any literal entry can be nil — defaults/inferFromClient
     // resolve to non-nil values, so only optional body kwargs are nilable.
@@ -755,20 +765,23 @@ function emitResponseHandling(
         : null;
 
     const cursorLocal = safeParamName('after');
+    const reverseCursorLocal = safeParamName('before');
     const hasCursorInSignature = forwardableParams.includes(cursorLocal);
 
     const out: string[] = [];
 
     if (hasCursorInSignature) {
       // Build a fetch_next lambda that accepts a cursor string and replays
-      // the current call with the new cursor.
+      // the current call with the new cursor. The caller's `before` cursor is
+      // dropped on follow-up pages: re-sending it next to the new `after`
+      // cursor asks the API for a conflicting window.
       out.push(`fetch_next = ->(cursor) {`);
       out.push(`  ${currentMethod}(`);
       const allForwards = [...forwardableParams, 'request_options'];
       for (let i = 0; i < allForwards.length; i++) {
         const param = allForwards[i];
         const sep = i === allForwards.length - 1 ? '' : ',';
-        const value = param === cursorLocal ? 'cursor' : param;
+        const value = param === cursorLocal ? 'cursor' : param === reverseCursorLocal ? 'nil' : param;
         out.push(`    ${param}: ${value}${sep}`);
       }
       out.push(`  )`);
@@ -811,6 +824,7 @@ function emitResponseHandling(
     const itemCls = items.kind === 'model' && modelNames.has(items.name) ? `WorkOS::${className(items.name)}` : null;
 
     const cursorLocal = safeParamName('after');
+    const reverseCursorLocal = safeParamName('before');
     const hasCursorInSignature = forwardableParams.includes(cursorLocal);
 
     const out: string[] = [];
@@ -822,7 +836,7 @@ function emitResponseHandling(
       for (let i = 0; i < allForwards.length; i++) {
         const param = allForwards[i];
         const sep = i === allForwards.length - 1 ? '' : ',';
-        const value = param === cursorLocal ? 'cursor' : param;
+        const value = param === cursorLocal ? 'cursor' : param === reverseCursorLocal ? 'nil' : param;
         out.push(`    ${param}: ${value}${sep}`);
       }
       out.push(`  )`);
