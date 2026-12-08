@@ -966,8 +966,11 @@ describe('rust/resources', () => {
     // follow-up page that replays it next to the new `after` cursor asks the
     // API for a conflicting window.
     expect(f.content).toContain(
-      '            if after.is_some() {\n                params.before = None;\n            }\n            params.after = after;',
+      '            if after.is_some() {\n                params.before = None;\n                params.after = after;\n            }',
     );
+    // The first call gets `None`. An assignment outside the guard would erase
+    // the `after` that the caller set, and the stream would start at the top.
+    expect(f.content).not.toContain('\n            params.after = after;');
     // No cursor field is deprecated, so the method needs no lint attribute.
     expect(f.content).not.toContain('#[allow(deprecated)]\n    pub fn list_widgets_auto_paging(');
   });
@@ -1262,6 +1265,48 @@ describe('rust/resources', () => {
     // Page<T> carries `data` + `list_metadata.after`, so auto-paging works too.
     expect(f.content).toContain('list_memberships_auto_paging');
     expect(f.content).toContain('Ok((page.data, page.list_metadata.after))');
+  });
+
+  it('keeps the caller-supplied cursor on the first auto-paging request', () => {
+    // The runtime calls the closure with `None` first. An unconditional
+    // `params.after = after` erased the `after` that the caller set, so the
+    // stream started at the top of the list.
+    const services: Service[] = [
+      {
+        name: 'Memberships',
+        operations: [
+          {
+            name: 'listMemberships',
+            httpMethod: 'get',
+            path: '/memberships',
+            pathParams: [],
+            queryParams: [{ name: 'after', type: { kind: 'primitive', type: 'string' }, required: false }],
+            headerParams: [],
+            response: { kind: 'array', items: { kind: 'model', name: 'Membership' } },
+            errors: [],
+            injectIdempotencyKey: false,
+            pagination: {
+              strategy: 'cursor',
+              param: 'after',
+              dataPath: 'data',
+              itemType: { kind: 'model', name: 'Membership' },
+            },
+          },
+        ],
+      },
+    ];
+    const baseCtx = ctxWithResolved(services);
+    const ctx: EmitterContext = {
+      ...baseCtx,
+      spec: { ...baseCtx.spec, models: [{ name: 'Membership', fields: [] }] },
+    };
+    const f = generateResources(services, ctx, new UnionRegistry()).find(
+      (x) => x.path === 'src/resources/memberships.rs',
+    )!;
+    // The operation has no `before`, so the guard holds the cursor alone.
+    expect(f.content).toContain(
+      '            let mut params = params.clone();\n            if after.is_some() {\n                params.after = after;\n            }\n            async move {',
+    );
   });
 
   it('keeps Vec<T> for true bare-array responses without an envelope', () => {

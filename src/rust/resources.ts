@@ -1181,12 +1181,12 @@ function renderAutoPagingMethod(
   sig.push('        crate::pagination::auto_paginate_pages(move |after| {');
   for (const n of pathArgNames) sig.push(`            let ${n} = ${n}.clone();`);
   sig.push('            let mut params = params.clone();');
-  if (oppositeCursor) {
-    sig.push('            if after.is_some() {');
-    sig.push(`                params.${fieldName(oppositeCursor)} = None;`);
-    sig.push('            }');
-  }
-  sig.push(`            params.${cursorField} = after;`);
+  // The runtime gives `None` on the first call. The params of the caller go
+  // out unchanged then, so a cursor that the caller set selects the first page.
+  sig.push('            if after.is_some() {');
+  if (oppositeCursor) sig.push(`                params.${fieldName(oppositeCursor)} = None;`);
+  sig.push(`                params.${cursorField} = after;`);
+  sig.push('            }');
   sig.push('            async move {');
   const callArgs = [...pathArgNames.map((n) => `&${n}`), 'params'].join(', ');
   sig.push(`                let page = self.${method}(${callArgs}).await?;`);
