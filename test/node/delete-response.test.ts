@@ -273,6 +273,22 @@ describe('node: a DELETE operation that declares no response body', () => {
     expect(resource).not.toContain('deleteWithResponse');
   });
 
+  it('passes the query record itself, as `WorkOS.delete(path, query)` takes it', () => {
+    // `{ query: ... }` is the form of the other verbs. `WorkOS.delete()` has
+    // the record as its second parameter, so that form does not type-check.
+    const op: Operation = { ...deleteObjectOp, response: { kind: 'primitive', type: 'unknown' } };
+
+    expect(method(generateResource(op), 'deleteObject')).toBe(
+      [
+        '  async deleteObject(options: DeleteObjectOptions): Promise<void> {',
+        '    const { id } = options;',
+        '    await this.workos.delete(`/vault/v1/kv/${encodeURIComponent(id)}`, { ...(options.versionCheck !== undefined && { version_check: options.versionCheck }) });',
+        '  }',
+        '',
+      ].join('\n'),
+    );
+  });
+
   it('returns nothing from a method with a request body', () => {
     expect(method(generateResource(purgeSecretsOp), 'purgeSecrets')).toBe(
       [

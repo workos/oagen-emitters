@@ -1870,9 +1870,9 @@ function renderOptionsObjectMethod(
     getOpInferFromClient(resolvedOp).length > 0;
   const queryExpr = hasQuery ? renderQueryExprWithOptions(visibleQueryParams, optionParam.optional, resolvedOp) : null;
   const queryOptionsArg = queryExpr ? `, { query: ${queryExpr} }` : '';
-  // `WorkOS.deleteWithResponse(path, query)` takes the query record itself.
-  // Each other verb takes an options object that holds the record under
-  // `query`.
+  // `WorkOS.delete(path, query)` and `WorkOS.deleteWithResponse(path, query)`
+  // take the query record itself. Each other verb takes an options object
+  // that holds the record under `query`.
   const deleteQueryArg = queryExpr ? `, ${queryExpr}` : '';
 
   if (plan.isPaginated && op.pagination && op.httpMethod === 'get') {
@@ -1936,7 +1936,7 @@ function renderOptionsObjectMethod(
   if (isDeleteWithoutResponse(plan) && !plan.hasBody) {
     lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): Promise<void> {`);
     renderOptionsObjectDestructure(lines, pathBindings);
-    lines.push(`    await this.workos.delete(${pathStr}${queryOptionsArg});`);
+    lines.push(`    await this.workos.delete(${pathStr}${deleteQueryArg});`);
     lines.push('  }');
     return true;
   }
