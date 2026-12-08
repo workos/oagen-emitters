@@ -191,7 +191,7 @@ describe('dotnet catch-all map field: Newtonsoft.Json converter', () => {
         '            var entries = new Dictionary<string, VaultKey>();',
         '            foreach (var property in new List<JProperty>(jObject.Properties()))',
         '            {',
-        '                var named = contract.Properties.GetClosestMatchProperty(property.Name);',
+        '                var named = contract.Properties.GetProperty(property.Name, StringComparison.Ordinal);',
         '                if (named != null && !named.Ignored)',
         '                {',
         '                    continue;',

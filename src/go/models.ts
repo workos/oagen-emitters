@@ -283,7 +283,14 @@ const CATCH_ALL_METHOD = /^func \(m \*?\w+\) (?:Unmarshal|Marshal)JSON\(/m;
  * map. `UnmarshalJSON` puts every key that no named field claims into the map,
  * each value decoded to the type of the map's values. `MarshalJSON` writes the
  * entries at the top level, beside the named fields. An entry never takes the
- * key of a named field, in either direction.
+ * key of a named field, in either direction. That holds when the named field
+ * is set and when it is not: the list of named keys does not depend on the
+ * values.
+ *
+ * A named field claims its own key and no other. `encoding/json` matches the
+ * key of a struct field without regard to case, so `UnmarshalJSON` first
+ * moves the keys of the named fields into an object of their own. A key that
+ * differs from a named key by case is thus an entry, as it is on the wire.
  *
  * The named fields go through the default encoding of a local type with the
  * same fields and no methods, so a method never calls itself. A string
@@ -321,22 +328,33 @@ function renderCatchAllMethods(structName: string, catchAll: Field, namedFields:
   }
 
   l.push(`// UnmarshalJSON reads the named fields, and every other key of the object`);
-  l.push(`// into ${field}.`);
+  l.push(`// into ${field}. A named field reads only the key that is its own.`);
   l.push(`func (m *${structName}) UnmarshalJSON(data []byte) error {`);
   l.push('\tif string(data) == "null" {');
   l.push('\t\treturn nil');
-  l.push('\t}');
-  l.push(`\ttype named ${structName}`);
-  l.push('\tfields := named(*m)');
-  l.push('\tif err := json.Unmarshal(data, &fields); err != nil {');
-  l.push('\t\treturn err');
   l.push('\t}');
   l.push('\tvar entries map[string]json.RawMessage');
   l.push('\tif err := json.Unmarshal(data, &entries); err != nil {');
   l.push('\t\treturn err');
   l.push('\t}');
+  l.push('\t// encoding/json also gives a struct field a key that differs from its own');
+  l.push('\t// by case. Such a key is an entry, so the named fields read an object that');
+  l.push('\t// has only their own keys.');
+  l.push('\town := make(map[string]json.RawMessage)');
   l.push(`\tfor _, key := range []string{${namedKeys}} {`);
-  l.push('\t\tdelete(entries, key)');
+  l.push('\t\tif raw, ok := entries[key]; ok {');
+  l.push('\t\t\town[key] = raw');
+  l.push('\t\t\tdelete(entries, key)');
+  l.push('\t\t}');
+  l.push('\t}');
+  l.push('\townData, err := json.Marshal(own)');
+  l.push('\tif err != nil {');
+  l.push('\t\treturn err');
+  l.push('\t}');
+  l.push(`\ttype named ${structName}`);
+  l.push('\tfields := named(*m)');
+  l.push('\tif err := json.Unmarshal(ownData, &fields); err != nil {');
+  l.push('\t\treturn err');
   l.push('\t}');
   l.push(`\tfields.${field} = make(map[string]${valueType}, len(entries))`);
   l.push('\tfor key, raw := range entries {');

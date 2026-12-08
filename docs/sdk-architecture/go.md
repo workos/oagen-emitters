@@ -118,6 +118,35 @@ Query parameters keep `url:"name,omitempty"`. `go-querystring` skips an empty
 slice with or without the option, and a query string of repeated keys cannot
 express an empty list.
 
+### Catch-all map
+
+A component can give its `additionalProperties` keyword a schema. oagen then
+gives the model a catch-all map as its last field. The map names no wire key:
+its entries are the keys of the object that no named field claims.
+
+The struct keeps the field (`AdditionalProperties map[string]T`) with the tag
+`json:"-"`, and gets two methods in `models.go` (`renderCatchAllMethods` in
+`src/go/models.ts`):
+
+- `UnmarshalJSON` puts each key that no named field claims into the map, and
+  decodes each value to the type of the map values.
+- `MarshalJSON` writes the named fields and the entries at the top level.
+
+The named fields go through the default encoding of a local type with the
+same fields and no methods (`type named T`), so a method never calls itself.
+
+- An entry never takes the wire key of a named field. That holds when the
+  field is set and when `omitempty` or `omitzero` leaves it out: the list of
+  named keys does not depend on the values.
+- A named field claims its own key and no other. `encoding/json` matches the
+  key of a struct field without regard to case, so `UnmarshalJSON` first moves
+  the keys of the named fields into an object of their own. A key that
+  differs from a named key by case is an entry.
+- A property that the document itself names `additionalProperties`, with no
+  keyword, is a normal field with that wire key.
+- A scoped run keeps the methods of a struct that it does not write again:
+  `parseFlatGoBlocks` reads the methods after a struct as part of its block.
+
 ## Discriminated Union Pattern
 
 Go has no sum types, so a discriminated `oneOf` on a model field becomes a

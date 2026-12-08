@@ -115,6 +115,11 @@ function namedKeyCases(named: NamedProperty[], indent: string): string[] {
  * the converter reads the entries, because extension data cannot hold values
  * of a declared type. `[JsonIgnore]` keeps the form and query encoder of the
  * SDK, which walks each property that has no such attribute, off this one.
+ *
+ * An entry with the wire key of a named property is left out, whether that
+ * property has a value or the serializer leaves it out (null, or a required
+ * enum at its default). The object thus never has a key twice, and never a
+ * key that reads back into another member.
  */
 export function renderExtensionDataProperty(model: CatchAllModel, name: string): string[] {
   const l: string[] = [];
@@ -161,12 +166,18 @@ export function renderExtensionDataProperty(model: CatchAllModel, name: string):
 /**
  * The Newtonsoft.Json converter of a model with a catch-all map. It reads
  * only (`CanWrite` is false; see `renderExtensionDataProperty` for the other
- * direction). A key that the contract of the serializer maps to a property
- * stays for `Populate`, which reads with the object contract, so the
- * converter does not run again. Each other key is an entry of the map, and
- * its value is read with the serializer in use. The object is loaded with
- * its date-shaped strings left as text, so each property reads the text the
- * payload has.
+ * direction). A key that is the name of a property in the contract of the
+ * serializer stays for `Populate`, which reads with the object contract, so
+ * the converter does not run again. Each other key is an entry of the map,
+ * and its value is read with the serializer in use. The object is loaded
+ * with its date-shaped strings left as text, so each property reads the text
+ * the payload has.
+ *
+ * A property claims its own key and no other. Newtonsoft.Json also gives a
+ * property a key that differs from its name by case (`GetClosestMatchProperty`).
+ * The converter looks the key up by its exact name, so such a key is an
+ * entry, as it is on the wire and as the property that writes the entries
+ * treats it.
  */
 export function renderNewtonsoftConverter(model: CatchAllModel): string {
   const { className, propertyName, valueType } = model;
@@ -229,7 +240,7 @@ export function renderNewtonsoftConverter(model: CatchAllModel): string {
   l.push(`            var entries = new Dictionary<string, ${valueType}>();`);
   l.push('            foreach (var property in new List<JProperty>(jObject.Properties()))');
   l.push('            {');
-  l.push('                var named = contract.Properties.GetClosestMatchProperty(property.Name);');
+  l.push('                var named = contract.Properties.GetProperty(property.Name, StringComparison.Ordinal);');
   l.push('                if (named != null && !named.Ignored)');
   l.push('                {');
   l.push('                    continue;');

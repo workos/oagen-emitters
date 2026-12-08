@@ -119,7 +119,9 @@ describe('go catch-all map field: models', () => {
     expect(modelsGo).toContain('func (m *VaultKeyBox) UnmarshalJSON(data []byte) error {');
     // A local type with the same fields and no methods: no method calls itself.
     expect(modelsGo).toContain('\ttype named VaultKeyBox\n\tfields := named(*m)');
-    expect(modelsGo).toContain('\tfor _, key := range []string{"name", "key"} {\n\t\tdelete(entries, key)\n\t}');
+    expect(modelsGo).toContain(
+      '\tfor _, key := range []string{"name", "key"} {\n\t\tif raw, ok := entries[key]; ok {\n\t\t\town[key] = raw\n\t\t\tdelete(entries, key)\n\t\t}\n\t}',
+    );
     expect(modelsGo).toContain('\t\tvar value *VaultKey\n\t\tif err := json.Unmarshal(raw, &value); err != nil {');
     expect(modelsGo).toContain('\t*m = VaultKeyBox(fields)');
     expect(modelsGo).toContain('func (m VaultKeyBox) MarshalJSON() ([]byte, error) {');
