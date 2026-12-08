@@ -134,16 +134,35 @@ export function resolvePaginatedItemModelName(name: string, models: readonly Mod
 
 /** Strip one `nullable` layer off a type reference. */
 /**
+ * The doc text that the parser of oagen gives the catch-all map field, and
+ * no other field. It is `CATCH_ALL_FIELD_DESCRIPTION` in `@workos/oagen`
+ * (`src/ir/body-field.ts`), which the package does not export yet.
+ */
+export const CATCH_ALL_FIELD_DESCRIPTION = 'Additional properties not captured by named fields';
+
+/**
  * The catch-all map field a model carries its `additionalProperties` values
- * in: the last field named `additionalProperties` whose type is a map. oagen's
- * `extractModel` pushes it after the named properties, or alone for a
- * component that declares none (a map of keys by key ID, say). It names no
- * wire key: on the wire its entries are every key no named field claims.
+ * in. oagen's `extractModel` pushes it after the named properties, or alone
+ * for a component that declares none (a map of keys by key ID, say). It names
+ * no wire key: on the wire its entries are every key no named field claims.
+ *
+ * The field has the name `additionalProperties`, a map type, and the doc text
+ * `CATCH_ALL_FIELD_DESCRIPTION`. A document can also declare a property with
+ * that name and a map type. Such a property is a field as each other: its
+ * wire key is `additionalProperties`. Only the doc text tells the two apart,
+ * as in `isCatchAllField` of oagen, so a model can have the two: the
+ * property, and after it the field of the keyword.
  */
 export function catchAllField(model: Pick<Model, 'fields'>): Model['fields'][number] | undefined {
   for (let index = model.fields.length - 1; index >= 0; index--) {
     const field = model.fields[index]!;
-    if (field.name === 'additionalProperties' && field.type.kind === 'map') return field;
+    if (
+      field.name === 'additionalProperties' &&
+      field.type.kind === 'map' &&
+      field.description === CATCH_ALL_FIELD_DESCRIPTION
+    ) {
+      return field;
+    }
   }
   return undefined;
 }

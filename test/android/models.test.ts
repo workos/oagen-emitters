@@ -8,6 +8,7 @@ import {
   stringModel,
   withBaseline,
 } from '../shared/constructor-baseline-fixture.js';
+import { CATCH_ALL_FIELD_DESCRIPTION } from '../../src/shared/model-utils.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -268,6 +269,7 @@ describe('android/models', () => {
             name: 'additionalProperties',
             type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
             required: false,
+            description: CATCH_ALL_FIELD_DESCRIPTION,
           },
         ],
       };

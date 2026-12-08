@@ -454,3 +454,33 @@ describe('rust/models: catch-all map field', () => {
     expect(rs).not.toContain('flatten');
   });
 });
+
+describe('rust/models: a declared map property named additionalProperties', () => {
+  // The document declares the property itself, and has no
+  // `additionalProperties` keyword. The wire body is
+  // `{"additionalProperties": {"region": "us"}}`, so the property keeps its
+  // wire key and the model has no catch-all map.
+  const labels: Model = {
+    name: 'Labels',
+    fields: [
+      {
+        name: 'additionalProperties',
+        type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+        required: false,
+      },
+    ],
+  };
+  const content = generateModels([labels], ctx, new UnionRegistry()).find(
+    (f) => f.path === 'src/models/labels.rs',
+  )!.content;
+
+  it('keeps the wire key of the property', () => {
+    expect(content).toContain('#[serde(rename = "additionalProperties")]');
+    expect(content).toContain('pub additional_properties:');
+  });
+
+  it('does not flatten the property', () => {
+    expect(content).not.toContain('flatten');
+    expect(content).not.toContain('deserialize_catch_all');
+  });
+});

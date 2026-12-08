@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Model, Operation } from '@workos/oagen';
 import {
+  CATCH_ALL_FIELD_DESCRIPTION,
   catchAllField,
   catchAllFixtureKey,
   collectReferencedListMetadataModels,
@@ -152,6 +153,43 @@ describe('catchAllFixtureKey', () => {
     const model = { fields: [named('additionalProperties')] };
     expect(catchAllField(model)).toBeUndefined();
     expect(catchAllFixtureKey(model)).toBeUndefined();
+  });
+});
+
+describe('catchAllField', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  const map = { kind: 'map', valueType: str } as const;
+  const id: Model['fields'][number] = { name: 'id', type: str, required: true };
+  // The field that the parser makes from the `additionalProperties` keyword.
+  const keyword: Model['fields'][number] = {
+    name: 'additionalProperties',
+    type: map,
+    required: false,
+    description: CATCH_ALL_FIELD_DESCRIPTION,
+  };
+  // A property that the document itself names `additionalProperties`. Its
+  // wire key is `additionalProperties`, as the key of each other property.
+  const declared = (description?: string): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: map,
+    required: false,
+    ...(description !== undefined && { description }),
+  });
+
+  it('is the field of the keyword', () => {
+    expect(catchAllField({ fields: [id, keyword] })).toBe(keyword);
+    expect(catchAllField({ fields: [keyword] })).toBe(keyword);
+  });
+
+  it('is not a declared map property with that name', () => {
+    expect(catchAllField({ fields: [id, declared()] })).toBeUndefined();
+    expect(catchAllField({ fields: [id, declared('Labels of the region.')] })).toBeUndefined();
+    expect(catchAllFixtureKey({ fields: [id, declared()] })).toBeUndefined();
+  });
+
+  it('is the field of the keyword when the model also declares the property', () => {
+    const property = declared('Labels of the region.');
+    expect(catchAllField({ fields: [id, property, keyword] })).toBe(keyword);
   });
 });
 

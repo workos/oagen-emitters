@@ -10,6 +10,7 @@ import {
   stringModel,
   withBaseline,
 } from '../shared/constructor-baseline-fixture.js';
+import { CATCH_ALL_FIELD_DESCRIPTION } from '../../src/shared/model-utils.js';
 
 const hasPhp = spawnSync('php', ['--version'], { timeout: 5000 }).status === 0;
 
@@ -784,6 +785,7 @@ describe('generateModels constructor order', () => {
           name: 'additionalProperties',
           type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
           required: false,
+          description: CATCH_ALL_FIELD_DESCRIPTION,
         },
       ],
     };
