@@ -137,6 +137,16 @@ function renderModel(model: Model, ctx: EmitterContext, baseNames: CastNames): s
   lines.push('        }');
   lines.push('');
 
+  // The wire keys of the named fields, for a model that has a catch-all map
+  // beside them. `from_map/1` and `to_map/1` both drop these keys from the
+  // entries, so one list serves the two.
+  const hasNamedKeys = catchAll !== undefined && named.length > 0;
+  if (hasNamedKeys) {
+    lines.push('  # The wire keys of the named fields. No entry of the catch-all map takes one.');
+    lines.push(`  @named_keys [${named.map((f) => `"${escapeString(f.name)}"`).join(', ')}]`);
+    lines.push('');
+  }
+
   lines.push('  @doc false');
   lines.push('  @spec from_map(map()) :: t()');
   lines.push('  def from_map(map) when is_map(map) do');
@@ -144,7 +154,7 @@ function renderModel(model: Model, ctx: EmitterContext, baseNames: CastNames): s
   for (const field of fields) {
     const expr =
       field === catchAll
-        ? catchAllCastExpr(field, named, ctx, names)
+        ? catchAllCastExpr(field, hasNamedKeys, ctx, names)
         : castExpr(field.type, `map["${escapeString(field.name)}"]`, ctx, names);
     lines.push(`      ${fieldName(field.name)}: ${expr},`);
   }
@@ -169,12 +179,12 @@ function renderModel(model: Model, ctx: EmitterContext, baseNames: CastNames): s
   if (!catchAll) {
     lines.push(...namedDump.map((line) => `    ${line}`));
   } else if (named.length === 0) {
-    lines.push(`    ${catchAllDumpExpr(catchAll, ctx, names)}`);
+    lines.push(`    ${catchAllDumpExpr(catchAll, hasNamedKeys, ctx, names)}`);
   } else {
-    // The entries first: `Map.merge/2` keeps the second map's value for a key
-    // both hold, so a named field wins its own key.
+    // The entries hold no named key (see `catchAllDumpExpr`), so the two maps
+    // share no key and `Map.merge/2` only joins them.
     lines.push('    Map.merge(');
-    lines.push(`      ${catchAllDumpExpr(catchAll, ctx, names)},`);
+    lines.push(`      ${catchAllDumpExpr(catchAll, hasNamedKeys, ctx, names)},`);
     lines.push(...namedDump.map((line) => `      ${line}`));
     lines.push('    )');
   }
@@ -191,10 +201,9 @@ function renderModel(model: Model, ctx: EmitterContext, baseNames: CastNames): s
  * unexpected shape passes through and does not raise: a key that the API adds
  * later must not break the struct.
  */
-function catchAllCastExpr(catchAll: Field, named: Field[], ctx: EmitterContext, names: CastNames): string {
+function catchAllCastExpr(catchAll: Field, hasNamedKeys: boolean, ctx: EmitterContext, names: CastNames): string {
   const ns = nsPascal(ctx);
-  const namedKeys = named.map((f) => `"${escapeString(f.name)}"`);
-  const entries = namedKeys.length > 0 ? `Map.drop(map, [${namedKeys.join(', ')}])` : 'map';
+  const entries = hasNamedKeys ? 'Map.drop(map, @named_keys)' : 'map';
   const valueCast = castExpr(catchAllValueType(catchAll), 'value', ctx, names);
   return valueCast === 'value' ? entries : `${ns}.Cast.map_values(${entries}, fn value -> ${valueCast} end)`;
 }
@@ -203,10 +212,16 @@ function catchAllCastExpr(catchAll: Field, named: Field[], ctx: EmitterContext, 
  * Expression for the catch-all entries inside `to_map/1`. It dumps each value
  * as `to_map/1` dumps a named field of that type. A caller can build the
  * struct by hand and leave the key `nil`.
+ *
+ * An entry never takes the wire key of a named field. The merge order cannot
+ * give that: `Cast.drop_nils/1` removes a named field that is `nil`, so an
+ * entry under its key would stay, and `from_map/1` would read it back as the
+ * named field. So the expression drops the named keys from the entries.
  */
-function catchAllDumpExpr(catchAll: Field, ctx: EmitterContext, names: CastNames): string {
+function catchAllDumpExpr(catchAll: Field, hasNamedKeys: boolean, ctx: EmitterContext, names: CastNames): string {
   const ns = nsPascal(ctx);
-  const entries = `struct.${fieldName(catchAll.name)} || %{}`;
+  const map = `struct.${fieldName(catchAll.name)} || %{}`;
+  const entries = hasNamedKeys ? `Map.drop(${map}, @named_keys)` : map;
   const valueDump = dumpExpr(catchAllValueType(catchAll), 'value', ctx, names);
   return valueDump === 'value' ? entries : `${ns}.Cast.map_values(${entries}, fn value -> ${valueDump} end)`;
 }

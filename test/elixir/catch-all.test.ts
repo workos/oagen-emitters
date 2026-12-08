@@ -93,23 +93,33 @@ describe('elixir/models: catch-all map field', () => {
     expect(ex).not.toContain('"additionalProperties"');
   });
 
-  it('keeps the named fields out of the map and lets them win their own keys', () => {
+  it('keeps the named fields out of the map when it reads', () => {
     const ex = moduleFile('vault_labels');
+    // One list of the named wire keys serves `from_map/1` and `to_map/1`.
+    expect(ex).toContain('  @named_keys ["name", "label"]\n');
     expect(ex).toContain(
       [
         '    %__MODULE__{',
         '      name: map["name"],',
         '      label: map["label"],',
-        '      additional_properties: Map.drop(map, ["name", "label"])',
+        '      additional_properties: Map.drop(map, @named_keys)',
         '    }',
       ].join('\n'),
     );
-    // `Map.merge/2` keeps the second map's value for a key both hold.
+    expect(ex).not.toContain('"additionalProperties"');
+  });
+
+  it('never writes an entry under the key of a named field, set or absent', () => {
+    // `Cast.drop_nils/1` removes a named field that is `nil`. Without the
+    // `Map.drop/2`, `%VaultLabels{name: "n", additional_properties: %{"label" => "x"}}`
+    // would write `"label" => "x"`, and `from_map/1` would read it back as the
+    // named `label` field. With it the two maps share no key.
+    const ex = moduleFile('vault_labels');
     expect(ex).toContain(
       [
         '  def to_map(%__MODULE__{} = struct) do',
         '    Map.merge(',
-        '      struct.additional_properties || %{},',
+        '      Map.drop(struct.additional_properties || %{}, @named_keys),',
         '      Acme.Cast.drop_nils(%{',
         '        "name" => struct.name,',
         '        "label" => struct.label',
@@ -118,18 +128,23 @@ describe('elixir/models: catch-all map field', () => {
         '  end',
       ].join('\n'),
     );
-    expect(ex).not.toContain('"additionalProperties"');
+    // A model that is only the map has no named key to keep out.
+    const mapOnly = moduleFile('vault_key_metadata_response');
+    expect(mapOnly).not.toContain('@named_keys');
+    expect(mapOnly).not.toContain('Map.drop');
   });
 
   it('casts the values of the map beside named fields, leniently', () => {
     const ex = moduleFile('vault_keys_by_name');
+    expect(ex).toContain('  @named_keys ["key"]\n');
     expect(ex).toContain(
-      '      additional_properties: Acme.Cast.map_values(Map.drop(map, ["key"]), fn value -> Acme.Cast.nested(value, &Acme.VaultKey.from_map/1) end)',
+      '      additional_properties: Acme.Cast.map_values(Map.drop(map, @named_keys), fn value -> Acme.Cast.nested(value, &Acme.VaultKey.from_map/1) end)',
     );
+    // The named keys leave the entries before the values are dumped.
     expect(ex).toContain(
       [
         '    Map.merge(',
-        '      Acme.Cast.map_values(struct.additional_properties || %{}, fn value -> Acme.Cast.dump_struct(value, &Acme.VaultKey.to_map/1) end),',
+        '      Acme.Cast.map_values(Map.drop(struct.additional_properties || %{}, @named_keys), fn value -> Acme.Cast.dump_struct(value, &Acme.VaultKey.to_map/1) end),',
         '      Acme.Cast.drop_nils(%{',
         '        "key" => struct.key',
         '      })',
