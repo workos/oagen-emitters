@@ -374,3 +374,110 @@ describe('android/tests', () => {
     expect(generateTests(ctx.spec, ctx)[0].content).toBe(generateTests(ctx.spec, ctx)[0].content);
   });
 });
+
+describe('android/tests: catch-all map field', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  const catchAll = (valueType: Model['fields'][number]['type']): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const models: Model[] = [
+    { name: 'VaultKey', fields: [{ name: 'id', type: str, required: true }] },
+    { name: 'VaultKeyMap', fields: [catchAll({ kind: 'model', name: 'VaultKey' })] },
+    { name: 'Mixed', fields: [{ name: 'key', type: str, required: true }, catchAll(str)] },
+    { name: 'Tree', fields: [{ name: 'id', type: str, required: true }, catchAll({ kind: 'model', name: 'Tree' })] },
+  ];
+  const get = (name: string, path: string, model: string): Service['operations'][number] => ({
+    name,
+    httpMethod: 'get',
+    path,
+    pathParams: [],
+    queryParams: [],
+    headerParams: [],
+    response: { kind: 'model', name: model },
+    errors: [],
+    injectIdempotencyKey: false,
+  });
+  const vault: Service = {
+    name: 'Vault',
+    operations: [
+      get('list_keys', '/vault/keys', 'VaultKeyMap'),
+      get('get_mixed', '/vault/mixed', 'Mixed'),
+      get('get_tree', '/vault/tree', 'Tree'),
+    ],
+  };
+  const ctx = makeCtx([vault], models);
+  const files = generateTests(ctx.spec, ctx);
+  const file = (name: string) => files.find((f) => f.path.endsWith(`/${name}.kt`))!.content;
+
+  it('answers with the sample entry at the top level and asserts it is in the decoded map', () => {
+    const content = file('VaultTest');
+    expect(content).toContain('testClient(responding = "{\\"key\\":{\\"id\\":\\"01234\\"}}")');
+    expect(content).toContain('            assertEquals(setOf("key"), result.additionalProperties?.keys)');
+    // `key` is a named field of Mixed, so its entry takes the next free key.
+    expect(content).toContain('testClient(responding = "{\\"key\\":\\"test_key\\",\\"extra_key\\":\\"test_value\\"}")');
+    expect(content).toContain('            assertEquals("test_key", result.key)');
+    expect(content).toContain('            assertEquals(setOf("extra_key"), result.additionalProperties?.keys)');
+    expect(content).not.toContain('additionalProperties\\"');
+    // A fixture with no entry (`Tree` leads back to itself) gets no map assertion.
+    expect(content.match(/additionalProperties\?\.keys/g)).toHaveLength(2);
+  });
+
+  it('round-trips an entry and reads the JSON itself for the top-level key', () => {
+    const content = file('ModelRoundTripTest');
+    expect(content).toContain('import kotlin.test.assertFalse');
+    expect(content).toContain('import kotlin.test.assertTrue');
+    expect(content).toContain('import kotlinx.serialization.json.jsonObject');
+    expect(content).toContain(
+      [
+        '    fun `VaultKeyMap round-trips through JSON`() {',
+        '        val original = VaultKeyMap(additionalProperties = mapOf("key" to VaultKey(id = "test_id")))',
+        '',
+        '        val encoded = json.encodeToString(VaultKeyMap.serializer(), original)',
+        '        val decoded = json.decodeFromString(VaultKeyMap.serializer(), encoded)',
+        '',
+        '        assertEquals(original, decoded)',
+        '        val wire = json.parseToJsonElement(encoded).jsonObject',
+        '        assertTrue("key" in wire)',
+        '        assertFalse("additionalProperties" in wire)',
+        '    }',
+      ].join('\n'),
+    );
+    expect(content).toContain(
+      '        val original = Mixed(key = "test_key", additionalProperties = mapOf("extra_key" to "test_value"))',
+    );
+    expect(content).toContain('        assertTrue("extra_key" in wire)');
+    // A map inside the sample gets the value a read gives, so the sample is
+    // equal to its own round trip.
+    expect(content).toContain(
+      '        val original = Tree(id = "test_id", additionalProperties = mapOf("key" to Tree(id = "test_id", additionalProperties = emptyMap())))',
+    );
+  });
+
+  it('covers a model with a catch-all map beyond the 40-model limit of the suite', () => {
+    const plain: Model[] = Array.from({ length: 45 }, (_, i) => ({
+      name: `Plain${String(i).padStart(2, '0')}`,
+      fields: [{ name: 'id', type: str, required: true }],
+    }));
+    // Sorted after each `Plain` model.
+    const last: Model = { name: 'ZLastMap', fields: [catchAll(str)] };
+    const bigCtx = makeCtx([], [...plain, last]);
+    const content = generateTests(bigCtx.spec, bigCtx).find((f) => f.path.endsWith('/ModelRoundTripTest.kt'))!.content;
+    expect(content.match(/round-trips through JSON/g)).toHaveLength(41);
+    expect(content).toContain('fun `Plain39 round-trips through JSON`()');
+    expect(content).not.toContain('fun `Plain40 round-trips through JSON`()');
+    expect(content).toContain('fun `ZLastMap round-trips through JSON`()');
+  });
+
+  it('imports no wire assertion when no model has a catch-all map', () => {
+    const plainCtx = makeCtx([service], [organizationModel, createBody]);
+    const content = generateTests(plainCtx.spec, plainCtx).find((f) =>
+      f.path.endsWith('/ModelRoundTripTest.kt'),
+    )!.content;
+    expect(content).not.toContain('assertTrue');
+    expect(content).not.toContain('assertFalse');
+    expect(content).not.toContain('jsonObject');
+  });
+});
