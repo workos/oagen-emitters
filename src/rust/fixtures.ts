@@ -2,6 +2,7 @@ import type { ApiSpec, GeneratedFile, Model, Enum, TypeRef, EmitterContext } fro
 import { walkTypeRef } from '@workos/oagen';
 import { moduleName } from './naming.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
+import { catchAllField, catchAllFixtureKey, typeRefersToModel } from '../shared/model-utils.js';
 
 /**
  * Generate JSON test fixture files under `tests/fixtures/`. The Rust tests
@@ -69,7 +70,10 @@ export function generateModelFixture(
     return variantFixture;
   }
 
+  const catchAll = catchAllField(model);
   for (const field of model.fields) {
+    // The catch-all map is not a wire key. The code below adds its sample entry.
+    if (field === catchAll) continue;
     if (!field.required) continue;
     // Prefer the spec `example` value when it is shape-compatible with the
     // declared type. Falls back to the placeholder generator when no example
@@ -84,6 +88,15 @@ export function generateModelFixture(
   const firstDiscriminatorValue = firstMappedVariant(model)?.[0];
   if (model.discriminator && firstDiscriminatorValue !== undefined) {
     result[model.discriminator.property] = firstDiscriminatorValue;
+  }
+
+  // The catch-all map is not required, but a fixture with no entry does not
+  // show where the entries go. Write one sample entry at the top level, as the
+  // API does, under a key that no named field claims. Write no entry when the
+  // value type leads back to a model in progress: the recursion guard gives
+  // `{}` for that model, and `{}` does not hold its required fields.
+  if (catchAll && catchAll.type.kind === 'map' && !typeRefersToModel(catchAll.type.valueType, visiting)) {
+    result[catchAllFixtureKey(model)!] = exampleFor(catchAll.type.valueType, modelMap, enumMap, visiting, 'value');
   }
 
   visiting.delete(model.name);

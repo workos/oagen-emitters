@@ -15,6 +15,7 @@ import {
   isListMetadataModel,
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
+  dedupedCatchAllField,
 } from '../shared/model-utils.js';
 import {
   isModelInScope,
@@ -255,9 +256,40 @@ function isEventEnvelopeModel(model: Model): boolean {
   return fieldNames.has('id') && fieldNames.has('event') && fieldNames.has('created_at') && fieldNames.has('data');
 }
 
+/**
+ * The catch-all map field that the data class of `model` holds
+ * (`dedupedCatchAllField`), or undefined. `renderFields` keeps the first
+ * field of each property name. Thus a named field that has the property name
+ * of the map leaves the class with no catch-all property.
+ *
+ * The map is not a wire key. Jackson fills it with each key that no named
+ * property claims: `@JsonAnySetter` on the constructor parameter, which
+ * Jackson 2.18 and later read. Jackson writes its entries at the top level:
+ * `@JsonAnyGetter` on the getter.
+ *
+ * The map cannot hold one key: the name of the property itself. The Kotlin
+ * module gives each constructor parameter a JSON name. Thus Jackson reads a
+ * wire key `additionalProperties` as the full map, and then loses or refuses
+ * the other entries. `@JsonIgnoreProperties` on the class makes Jackson
+ * ignore that one key (`catchAllIgnoredKey`).
+ */
+export function dataClassCatchAll(model: Pick<Model, 'fields'>): Field | undefined {
+  return dedupedCatchAllField(model, domainPropertyName);
+}
+
+/**
+ * The one wire key that the catch-all map of a data class cannot hold. It is
+ * the JSON name that the Kotlin module gives the constructor parameter: the
+ * name of the property, with no backticks.
+ */
+function catchAllIgnoredKey(catchAll: Field): string {
+  return domainPropertyName(catchAll).replace(/`/g, '');
+}
+
 function emitDataClass(model: Model): GeneratedFile {
   const typeName = className(model.name);
-  const imports = collectImports(model.fields);
+  const catchAll = dataClassCatchAll(model);
+  const imports = collectImports(model.fields, catchAll);
   const implementsEvent = isEventEnvelopeModel(model);
   // WorkOSEvent sealed interface is generated in the same package — no import needed.
   const lines: string[] = [];
@@ -275,12 +307,13 @@ function emitDataClass(model: Model): GeneratedFile {
     lines.push('');
   } else {
     const implClause = implementsEvent ? ' : WorkOSEvent' : '';
+    if (catchAll) lines.push(`@JsonIgnoreProperties(${ktStringLiteral(catchAllIgnoredKey(catchAll))})`);
     lines.push(`data class ${typeName}(`);
 
     const ordered = constructorFieldOrder(model);
     // When implementing WorkOSEvent, matching fields need `override`.
     const overrideFields = implementsEvent ? new Set(['id', 'event', 'createdAt']) : new Set<string>();
-    const rendered = renderFields(ordered, overrideFields);
+    const rendered = renderFields(ordered, overrideFields, catchAll);
     for (let i = 0; i < rendered.length; i++) {
       const suffix = i === rendered.length - 1 ? '' : ',';
       lines.push(`${rendered[i]}${suffix}`);
@@ -458,7 +491,7 @@ export function constructorFieldOrder(model: Model): Field[] {
   });
 }
 
-function renderFields(fields: Field[], overrideFields: Set<string> = new Set()): string[] {
+function renderFields(fields: Field[], overrideFields: Set<string> = new Set(), catchAll?: Field): string[] {
   const seen = new Set<string>();
   const lines: string[] = [];
 
@@ -499,7 +532,15 @@ function renderFields(fields: Field[], overrideFields: Set<string> = new Set()):
     // Omit @JvmField so Kotlin generates proper getter methods (getId(),
     // isEmailVerified(), etc.) for Java callers — matching the accessor
     // convention used by Stripe, AWS SDK v2, and Twilio.
-    annotations.push(`@JsonProperty(${ktStringLiteral(field.name)})`);
+    if (rawField === catchAll) {
+      // No `@JsonProperty`: the map is not a wire key. The use-site targets
+      // are necessary. Without them, Kotlin selects the targets, and Jackson
+      // then fails on some payloads.
+      annotations.push('@param:JsonAnySetter');
+      annotations.push('@get:JsonAnyGetter');
+    } else {
+      annotations.push(`@JsonProperty(${ktStringLiteral(field.name)})`);
+    }
     if (field.deprecated) annotations.push(deprecatedAnnotation(field.description, 'field'));
 
     const paramParts: string[] = [];
@@ -555,10 +596,16 @@ function literalDefaultExpr(ref: TypeRef): string | null {
   return null;
 }
 
-function collectImports(fields: Field[]): Set<string> {
+function collectImports(fields: Field[], catchAll?: Field): Set<string> {
   const imports = new Set<string>();
   if (fields.length === 0) return imports;
-  imports.add('com.fasterxml.jackson.annotation.JsonProperty');
+  // A model that is only a catch-all map has no `@JsonProperty` to import.
+  if (fields.some((f) => f !== catchAll)) imports.add('com.fasterxml.jackson.annotation.JsonProperty');
+  if (catchAll) {
+    imports.add('com.fasterxml.jackson.annotation.JsonAnyGetter');
+    imports.add('com.fasterxml.jackson.annotation.JsonAnySetter');
+    imports.add('com.fasterxml.jackson.annotation.JsonIgnoreProperties');
+  }
   for (const rawField of fields) {
     const field = promoteFieldType(rawField);
     const mapped = mapTypeRef(field.type);

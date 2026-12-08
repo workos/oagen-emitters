@@ -720,3 +720,89 @@ describe('rust/tests', () => {
     });
   });
 });
+
+describe('rust/tests: catch-all map field', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  const catchAll = (valueType: ApiSpec['models'][number]['fields'][number]['type']) => ({
+    name: 'additionalProperties',
+    type: { kind: 'map' as const, valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const models: ApiSpec['models'] = [
+    { name: 'VaultKey', fields: [{ name: 'id', type: str, required: true }] },
+    { name: 'VaultKeyMap', fields: [catchAll({ kind: 'model', name: 'VaultKey' })] },
+    { name: 'Mixed', fields: [{ name: 'key', type: str, required: true }, catchAll(str)] },
+    // Reached only through a field of `Holder`.
+    { name: 'Nested', fields: [catchAll(str)] },
+    { name: 'Holder', fields: [{ name: 'nested', type: { kind: 'model', name: 'Nested' }, required: true }] },
+    { name: 'Tree', fields: [{ name: 'id', type: str, required: true }, catchAll({ kind: 'model', name: 'Tree' })] },
+  ];
+  const get = (name: string, path: string, model: string): Service['operations'][number] => ({
+    name,
+    httpMethod: 'get',
+    path,
+    pathParams: [],
+    queryParams: [],
+    headerParams: [],
+    response: { kind: 'model', name: model },
+    errors: [],
+    injectIdempotencyKey: false,
+  });
+  const services: Service[] = [
+    {
+      name: 'Vault',
+      operations: [
+        get('list_keys', '/vault/keys', 'VaultKeyMap'),
+        get('get_mixed', '/vault/mixed', 'Mixed'),
+        get('get_holder', '/vault/holder', 'Holder'),
+        get('get_tree', '/vault/tree', 'Tree'),
+        get('get_key', '/vault/key', 'VaultKey'),
+      ],
+    },
+  ];
+  const spec: ApiSpec = { ...baseSpec, services, models };
+  const content = getMountTestFile(generateTests(spec, ctxWithResolved(services, models)), 'vault');
+
+  it('serves the fixture of a map-only response, not `{}`', () => {
+    expect(content).toContain(
+      '.respond_with(ResponseTemplate::new(200).set_body_string(include_str!("fixtures/vault_key_map.json")))',
+    );
+  });
+
+  it('asserts the entry is in the map after the read and at the top level after the write', () => {
+    expect(content).toContain(
+      [
+        '#[test]',
+        'fn vault_key_map_catch_all_round_trip() {',
+        '    let fixture = include_str!("fixtures/vault_key_map.json");',
+        '    let model: workos::models::VaultKeyMap = serde_json::from_str(fixture).expect("parse fixture");',
+        '    let entries = model.additional_properties.as_ref().expect("the catch-all map");',
+        '    assert!(entries.contains_key("key"), "expected the fixture entry in the catch-all map");',
+        '    assert_eq!(entries.len(), 1, "expected no named field in the catch-all map");',
+        '    let written = serde_json::to_value(&model).expect("serialize model");',
+        '    assert!(written.get("key").is_some(), "expected the entry at the top level");',
+        '    assert!(written.get("additionalProperties").is_none(), "expected no wrapper key");',
+        '}',
+      ].join('\n'),
+    );
+  });
+
+  it('addresses the entry of a mixed model by the key no named field claims', () => {
+    expect(content).toContain('fn mixed_catch_all_round_trip() {');
+    expect(content).toContain('    assert!(entries.contains_key("extra_key"), ');
+    expect(content).toContain('    assert!(written.get("extra_key").is_some(), ');
+  });
+
+  it('covers a model that only a field of a response reaches', () => {
+    expect(content).toContain('fn nested_catch_all_round_trip() {');
+  });
+
+  it('emits no catch-all test for a model with no map, or with a fixture that has no entry', () => {
+    expect(content).not.toContain('fn vault_key_catch_all_round_trip');
+    expect(content).not.toContain('fn holder_catch_all_round_trip');
+    // The values of `Tree` lead back to `Tree`: the fixture has no entry to read.
+    expect(content).not.toContain('fn tree_catch_all_round_trip');
+    expect(content.match(/_catch_all_round_trip\(\)/g)).toHaveLength(3);
+  });
+});

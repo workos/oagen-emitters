@@ -200,6 +200,29 @@ export function isEnumTypeRef(ref: TypeRef): boolean {
 }
 
 /**
+ * Whether `type` names a model of `names`, at any depth of its own structure:
+ * the items of an array, the values of a map, the variants of a union. It
+ * does not look into the fields of a model. A fixture builder uses it to find
+ * a value that leads back to a model in progress.
+ */
+export function typeRefersToModel(type: TypeRef, names: ReadonlySet<string>): boolean {
+  switch (type.kind) {
+    case 'model':
+      return names.has(type.name);
+    case 'array':
+      return typeRefersToModel(type.items, names);
+    case 'map':
+      return typeRefersToModel(type.valueType, names);
+    case 'nullable':
+      return typeRefersToModel(type.inner, names);
+    case 'union':
+      return type.variants.some((variant) => typeRefersToModel(variant, names));
+    default:
+      return false;
+  }
+}
+
+/**
  * Detect whether a model is a list metadata model (e.g., ListMetadata).
  * These models typically have exactly `before` and `after` nullable string fields.
  */

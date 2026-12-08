@@ -323,3 +323,50 @@ describe('rust/fixtures', () => {
     expect(fixture.auth_method).toBe('oauth');
   });
 });
+
+describe('rust/fixtures: catch-all map field', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  const catchAll = (valueType: Model['fields'][number]['type']): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const account: Model = { name: 'Account', fields: [{ name: 'id', type: str, required: true }] };
+  const fixtureOf = (model: Model, ...others: Model[]) =>
+    generateModelFixture(model, new Map([model, account, ...others].map((m) => [m.name, m])), new Map(), new Set());
+
+  it('writes the sample entry of a map-only model at the top level, never under additionalProperties', () => {
+    const keyMap: Model = { name: 'AccountMap', fields: [catchAll({ kind: 'model', name: 'Account' })] };
+    expect(fixtureOf(keyMap)).toEqual({ key: { id: 'test_id' } });
+  });
+
+  it('writes the entry beside the required fields, under a key no named field claims', () => {
+    const mixed: Model = {
+      name: 'Mixed',
+      fields: [
+        { name: 'key', type: str, required: true },
+        { name: 'extra_key', type: str, required: false },
+        catchAll(str),
+      ],
+    };
+    // `extra_key` is not required, so it is not in the fixture, but it still claims its key.
+    expect(fixtureOf(mixed)).toEqual({ key: 'test_key', extra_key_2: 'test_value' });
+  });
+
+  it('writes no entry for a map whose values lead back to the model itself', () => {
+    const tree: Model = {
+      name: 'Tree',
+      fields: [{ name: 'id', type: str, required: true }, catchAll({ kind: 'model', name: 'Tree' })],
+    };
+    // The recursion guard gives `{}` for the inner Tree, which has no `id`.
+    expect(fixtureOf(tree)).toEqual({ id: 'test_id' });
+  });
+
+  it('emits the fixture file of a map-only model with the entry', () => {
+    const keyMap: Model = { name: 'AccountMap', fields: [catchAll({ kind: 'model', name: 'Account' })] };
+    const s = spec([account, keyMap]);
+    const file = generateFixtures(s, ctx(s)).find((f) => f.path === 'tests/fixtures/account_map.json')!;
+    expect(JSON.parse(file.content)).toEqual({ key: { id: 'test_id' } });
+  });
+});

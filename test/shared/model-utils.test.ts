@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { Model, Operation } from '@workos/oagen';
 import {
+  catchAllField,
+  catchAllFixtureKey,
   collectReferencedListMetadataModels,
   isListMetadataModel,
   isListWrapperModel,
   isPaginatedBareArray,
+  typeRefersToModel,
 } from '../../src/shared/model-utils.js';
 
 const listMetadataModel: Model = {
@@ -117,5 +120,56 @@ describe('isPaginatedBareArray', () => {
 
   it('is false for a paginated op whose response is a model', () => {
     expect(isPaginatedBareArray({ ...base, pagination, response: { kind: 'model', name: 'ThingList' } })).toBe(false);
+  });
+});
+
+describe('catchAllFixtureKey', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  const catchAll: Model['fields'][number] = {
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType: str },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  };
+  const named = (name: string): Model['fields'][number] => ({ name, type: str, required: true });
+
+  it('is `key` when no named field claims it', () => {
+    expect(catchAllFixtureKey({ fields: [catchAll] })).toBe('key');
+    expect(catchAllFixtureKey({ fields: [named('id'), catchAll] })).toBe('key');
+  });
+
+  it('moves to the next free key when a named field claims the earlier ones', () => {
+    expect(catchAllFixtureKey({ fields: [named('key'), catchAll] })).toBe('extra_key');
+    expect(catchAllFixtureKey({ fields: [named('key'), named('extra_key'), catchAll] })).toBe('extra_key_2');
+    expect(catchAllFixtureKey({ fields: [named('key'), named('extra_key'), named('extra_key_2'), catchAll] })).toBe(
+      'extra_key_3',
+    );
+  });
+
+  it('is undefined for a model with no catch-all map', () => {
+    expect(catchAllFixtureKey({ fields: [named('id')] })).toBeUndefined();
+    // A property the spec names `additionalProperties`, but not a map, is a named field.
+    const model = { fields: [named('additionalProperties')] };
+    expect(catchAllField(model)).toBeUndefined();
+    expect(catchAllFixtureKey(model)).toBeUndefined();
+  });
+});
+
+describe('typeRefersToModel', () => {
+  const names = new Set(['Tree']);
+  const tree = { kind: 'model', name: 'Tree' } as const;
+  const leaf = { kind: 'model', name: 'Leaf' } as const;
+
+  it('finds the model in an array, a map, a nullable and a union', () => {
+    expect(typeRefersToModel(tree, names)).toBe(true);
+    expect(typeRefersToModel({ kind: 'array', items: tree }, names)).toBe(true);
+    expect(typeRefersToModel({ kind: 'map', valueType: { kind: 'nullable', inner: tree } }, names)).toBe(true);
+    expect(typeRefersToModel({ kind: 'union', variants: [leaf, tree] }, names)).toBe(true);
+  });
+
+  it('is false for a type that names no model of the set', () => {
+    expect(typeRefersToModel(leaf, names)).toBe(false);
+    expect(typeRefersToModel({ kind: 'array', items: leaf }, names)).toBe(false);
+    expect(typeRefersToModel({ kind: 'primitive', type: 'string' }, names)).toBe(false);
   });
 });
