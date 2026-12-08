@@ -1156,7 +1156,14 @@ function renderAutoPagingMethod(
   sig.push('    ///     .try_collect()');
   sig.push('    ///     .await?;');
   sig.push('    /// ```');
+  // The closure assigns the cursor fields of the params struct. rustc lints an
+  // assignment to a `#[deprecated]` field, and `cargo clippy -D warnings` then
+  // fails the SDK build.
+  const assignsDeprecatedField = [cursorParam, oppositeCursor].some(
+    (name) => name !== null && op.queryParams.some((p) => p.name === name && p.deprecated),
+  );
   if (op.deprecated) sig.push(...deprecatedDelegatorAttrs(op));
+  else if (assignsDeprecatedField) sig.push('    #[allow(deprecated)]');
 
   const argsAll = ['&self', ...pathArgList, `params: ${paramsType}`];
   const optsSig = `    pub fn ${method}_auto_paging(${argsAll.join(', ')}) -> impl futures_util::Stream<Item = Result<${itemType}, Error>> + '_ {`;

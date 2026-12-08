@@ -968,6 +968,71 @@ describe('rust/resources', () => {
     expect(f.content).toContain(
       '            if after.is_some() {\n                params.before = None;\n            }\n            params.after = after;',
     );
+    // No cursor field is deprecated, so the method needs no lint attribute.
+    expect(f.content).not.toContain('#[allow(deprecated)]\n    pub fn list_widgets_auto_paging(');
+  });
+
+  it('allows the assignment to a deprecated cursor field in a method that is not deprecated', () => {
+    // `renderParamsStruct` marks the field `#[deprecated]`. rustc lints the
+    // `params.<field> = …` assignment in the closure, and the SDK's
+    // `cargo clippy -D warnings` fails the build on it.
+    const listWidgets = (deprecatedParam: 'before' | 'after'): Service[] => [
+      {
+        name: 'Widgets',
+        operations: [
+          {
+            name: 'listWidgets',
+            httpMethod: 'get',
+            path: '/widgets',
+            pathParams: [],
+            queryParams: (['before', 'after'] as const).map((name) => ({
+              name,
+              type: { kind: 'primitive', type: 'string' },
+              required: false,
+              ...(name === deprecatedParam ? { deprecated: true } : {}),
+            })),
+            headerParams: [],
+            response: { kind: 'model', name: 'WidgetList' },
+            errors: [],
+            injectIdempotencyKey: false,
+            pagination: { strategy: 'cursor', param: 'after', itemType: { kind: 'model', name: 'WidgetList' } },
+          },
+        ],
+      },
+    ];
+    for (const deprecatedParam of ['before', 'after'] as const) {
+      const services = listWidgets(deprecatedParam);
+      const baseCtx = ctxWithResolved(services);
+      const ctx: EmitterContext = {
+        ...baseCtx,
+        spec: {
+          ...baseCtx.spec,
+          models: [
+            {
+              name: 'WidgetList',
+              fields: [
+                { name: 'data', type: { kind: 'array', items: { kind: 'model', name: 'Widget' } }, required: true },
+                { name: 'list_metadata', type: { kind: 'model', name: 'WidgetListListMetadata' }, required: true },
+              ],
+            },
+            {
+              name: 'WidgetListListMetadata',
+              fields: [{ name: 'after', type: { kind: 'primitive', type: 'string' }, required: false }],
+            },
+            { name: 'Widget', fields: [] },
+          ],
+        },
+      };
+      const f = generateResources(services, ctx, new UnionRegistry()).find(
+        (x) => x.path === 'src/resources/widgets.rs',
+      )!;
+      expect(f.content).toMatch(
+        new RegExp(`    #\\[deprecated\\(note = "[^"\\n]*"\\)\\]\\n    pub ${deprecatedParam}: Option<String>,`),
+      );
+      // The method itself is not deprecated: it gets the lint attribute alone.
+      expect(f.content).toContain('    /// ```\n    #[allow(deprecated)]\n    pub fn list_widgets_auto_paging(');
+      expect(f.content).not.toMatch(/#\[deprecated[^\n]*\n(\s*#\[allow\(deprecated\)\]\n)?\s*pub (async )?fn /);
+    }
   });
 
   it('allows the deprecated sibling call inside deprecated delegating methods', () => {
