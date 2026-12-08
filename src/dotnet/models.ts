@@ -22,6 +22,18 @@ import {
   primeReservedTypeNames,
 } from './naming.js';
 import { deprecationMessage } from '../shared/deprecation.js';
+import {
+  type NamedProperty,
+  type CatchAllModel,
+  catchAllValueType,
+  discriminatedModelNames,
+  dotnetCatchAllField,
+  newtonsoftConverterName,
+  renderExtensionDataProperty,
+  renderNewtonsoftConverter,
+  renderStjConverter,
+  stjConverterName,
+} from './catch-all.js';
 
 // Import and re-export shared model detection utilities
 import {
@@ -29,6 +41,7 @@ import {
   isListMetadataModel,
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
+  catchAllField,
 } from '../shared/model-utils.js';
 import {
   isModelInScope,
@@ -125,6 +138,10 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
     }
   }
 
+  // A model that a discriminator dispatches keeps its catch-all map as a named
+  // property (see dotnetCatchAllField).
+  const discriminated = discriminatedModelNames(models);
+
   for (const model of models) {
     if (skipAsListWrapper(model) || skipAsListMetadata(model)) continue;
     if (requestBodyOnlyNames.has(model.name)) continue;
@@ -134,6 +151,21 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
     // Skip alias models — all references are already rewritten to the
     // canonical type by mapTypeRef, so the alias class would be dead code.
     if (isModelAlias(model.name)) continue;
+
+    // The catch-all `additionalProperties` map (oagen pushes it last) is no
+    // wire key: it holds every entry no named field claims. It stays a
+    // property with its name and type; two generated converters read its
+    // entries from the top level of the object and write them back there
+    // (see catch-all.ts).
+    const catchAll = dotnetCatchAllField(model, discriminated);
+    if (!catchAll && catchAllField(model) && discriminated.has(model.name)) {
+      console.warn(
+        `[oagen:dotnet] ${model.name} has an additionalProperties map and a discriminator; ` +
+          'the map stays a named property, which the API does not send.',
+      );
+    }
+    const namedProperties: NamedProperty[] = [];
+    let catchAllProperty: string | undefined;
 
     const lines: string[] = [];
     const fieldTypes = model.fields.map((f) => mapTypeRef(f.type));
@@ -158,6 +190,7 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
     // key (`oauth_tokens`), so they need the same explicit pin.
     const hasNonRoundTrippingName = model.fields.some((f) => !wireNameRoundTrips(domainFieldName(f), f.name));
     const needsJsonAttrs =
+      catchAll !== undefined ||
       hasClassNameCollision ||
       hasDomainRename ||
       hasNonRoundTrippingName ||
@@ -196,6 +229,11 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
     const baseName = discCtx?.variantToBase.get(model.name);
     const baseClassName = baseName ? modelClassName(baseName) : null;
     const baseFields = baseName ? baseFieldLookup.get(baseName) : undefined;
+
+    if (catchAll) {
+      lines.push(`    [Newtonsoft.Json.JsonConverter(typeof(${newtonsoftConverterName(csClassName)}))]`);
+      lines.push(`    [STJS.JsonConverter(typeof(${stjConverterName(csClassName)}))]`);
+    }
 
     if (baseClassName) {
       lines.push(`    public class ${csClassName} : ${baseClassName}`);
@@ -304,18 +342,33 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
       }
 
       const isRequiredEnum = field.required && isEnumRef(field.type) && constInit === null;
-      // WIRE key: always derives from `field.name`. Pin it explicitly when the
-      // C# property name (collision suffix or `domainName` override) no longer
-      // round-trips to the wire name via the SnakeCaseLower naming policy, or
-      // when the name itself can't be snake_cased back to the wire key
-      // (acronym casing such as `OAuthTokens` → `o_auth_tokens`).
-      lines.push(
-        ...emitJsonPropertyAttributes(field.name, {
-          isRequiredEnum,
-          explicitWireName: collidesWithClassName || hasDomainOverride,
+      if (field === catchAll) {
+        // No wire key: the converters read and write the entries.
+        catchAllProperty = csFieldName;
+        lines.push('        [JsonIgnore]');
+        lines.push('        [STJS.JsonIgnore]');
+      } else {
+        // WIRE key: always derives from `field.name`. Pin it explicitly when the
+        // C# property name (collision suffix or `domainName` override) no longer
+        // round-trips to the wire name via the SnakeCaseLower naming policy, or
+        // when the name itself can't be snake_cased back to the wire key
+        // (acronym casing such as `OAuthTokens` → `o_auth_tokens`).
+        lines.push(
+          ...emitJsonPropertyAttributes(field.name, {
+            isRequiredEnum,
+            explicitWireName: collidesWithClassName || hasDomainOverride,
+            csName: csFieldName,
+          }),
+        );
+        namedProperties.push({
+          wireName: field.name,
           csName: csFieldName,
-        }),
-      );
+          csType,
+          settable: setterModifier === '',
+          ignoreDefault: isRequiredEnum,
+          deprecated: field.deprecated === true,
+        });
+      }
       // Discriminated-union-typed field: attach the variant-dispatching converter
       // so Newtonsoft picks the right subtype on deserialization. The converter
       // name is keyed off the first IR variant model name (matches how
@@ -333,6 +386,26 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
       if (isDictionaryOfObject(csType) && !field.deprecated) {
         dictObjectFields.push({ csName: csFieldName, typeText: csType });
       }
+    }
+
+    // The model of the converters, when the class holds the catch-all map
+    // (the property loop can drop it: a class keeps one property per name).
+    let catchAllModel: CatchAllModel | undefined;
+    if (catchAll && catchAllProperty) {
+      const valueType = catchAllValueType(catchAll);
+      catchAllModel = {
+        namespace: ctx.namespacePascal,
+        className: csClassName,
+        propertyName: catchAllProperty,
+        valueType: mapTypeRef(valueType),
+        valueConverter: discriminatedUnionConverterName(valueType) ?? undefined,
+        named: namedProperties,
+      };
+      // A private property goes after the public ones and before the methods.
+      let extensionDataName = `${catchAllProperty}Entries`;
+      while (seenFieldNames.has(extensionDataName)) extensionDataName += 'Value';
+      lines.push('');
+      lines.push(...renderExtensionDataProperty(catchAllModel, extensionDataName));
     }
 
     for (const dict of dictObjectFields) {
@@ -395,6 +468,19 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
         content: lines.join('\n'),
         overwriteExisting: true,
       });
+      // The converters the class names in its attributes, written with it.
+      if (catchAllModel) {
+        files.push({
+          path: `Client/Utilities/${newtonsoftConverterName(csClassName)}.cs`,
+          content: renderNewtonsoftConverter(catchAllModel),
+          overwriteExisting: true,
+        });
+        files.push({
+          path: `Client/Utilities/${stjConverterName(csClassName)}.cs`,
+          content: renderStjConverter(catchAllModel),
+          overwriteExisting: true,
+        });
+      }
     }
   }
 

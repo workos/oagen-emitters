@@ -31,7 +31,13 @@ import {
   readPriorFile,
   reconcileScopedBlocks,
 } from '../shared/scoped-aggregate-merge.js';
-import { isListWrapperModel, buildListScaffoldingSkip, isPaginatedBareArray } from '../shared/model-utils.js';
+import {
+  isListWrapperModel,
+  buildListScaffoldingSkip,
+  isPaginatedBareArray,
+  catchAllField,
+  catchAllFixtureKey,
+} from '../shared/model-utils.js';
 import { classifyUnassignedModel } from './models.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { buildGroupOwnerMap, pickVariantParamType } from './parameter-groups.js';
@@ -326,6 +332,7 @@ function buildDirRoundTripFile(
 
   const path = `test/workos/test_${dirName.replace(/\//g, '_')}_model_round_trip.rb`;
   const scoped = isScopedRun(ctx);
+  const modelNames = new Set(ctx.spec.models.map((m) => m.name));
 
   const newBlocks: AggregateBlock[] = [];
   const emitted = new Set<string>();
@@ -350,6 +357,8 @@ function buildDirRoundTripFile(
     // Build a fixture hash with string keys and stub values for every field.
     const fixtureEntries: string[] = [];
     const assertions: string[] = [];
+    const catchAllAssertions: string[] = [];
+    const catchAll = catchAllField(model);
     const dedupFields = new Set<string>();
     for (const f of model.fields) {
       const wireName = f.name;
@@ -358,6 +367,28 @@ function buildDirRoundTripFile(
       const rubyFieldName = domainFieldName(f);
       if (dedupFields.has(rubyFieldName)) continue;
       dedupFields.add(rubyFieldName);
+      if (f === catchAll) {
+        // The catch-all map names no wire key: its sample entry sits at the
+        // top level of the fixture, under a key no named field claims. The
+        // model reads it into the map and `to_h` writes it back there.
+        const key = stringKeyLiteral(catchAllFixtureKey(model)!);
+        const valueType = (f.type as { valueType: TypeRef }).valueType;
+        const stub = roundTripStub(valueType, enumNames);
+        fixtureEntries.push(`    ${key} => ${stub},`);
+        catchAllAssertions.push(`    assert_equal [${key}], model.${rubyFieldName}.keys`);
+        if (valueType.kind === 'model' && modelNames.has(valueType.name)) {
+          catchAllAssertions.push(
+            `    assert_kind_of WorkOS::${className(valueType.name)}, model.${rubyFieldName}[${key}]`,
+          );
+        }
+        if (!model.fields.some((other) => other !== f && other.name === wireName)) {
+          catchAllAssertions.push(
+            `    refute json.key?(:${wireName}), "Expected to_h to write the entries of ${rubyFieldName} at the top level"`,
+          );
+        }
+        catchAllAssertions.push(`    assert_equal json, WorkOS::${className(model.name)}.new(json).to_h`);
+        continue;
+      }
       const stub = roundTripStub(f.type, enumNames);
       fixtureEntries.push(`    ${stringKeyLiteral(wireName)} => ${stub},`);
       // For primitive required fields we can assert the value round-trips.
@@ -397,6 +428,7 @@ function buildDirRoundTripFile(
       block.push(
         '    fixture.each_key { |k| assert json.key?(k.to_sym) || json.key?(k), "Expected to_h to include key #{k}" }',
       );
+      for (const a of catchAllAssertions) block.push(a);
     }
     block.push('  end');
 

@@ -11,6 +11,7 @@ import {
   isListWrapperModel,
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
+  catchAllField,
 } from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
@@ -66,8 +67,6 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     lines.push('    use JsonSerializableTrait;');
     lines.push('');
 
-    // Constructor with promoted properties
-    lines.push('    public function __construct(');
     const requiredFields = model.fields.filter((f) => f.required);
     const optionalFields = model.fields.filter((f) => !f.required);
     // Deduplicate fields that map to the same PHP name
@@ -79,6 +78,25 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       seenNames.add(phpName);
       return true;
     });
+    // The catch-all `additionalProperties` map (oagen pushes it last) is no
+    // wire key: it holds every entry no named field claims. It stays a
+    // constructor property, read from and written to the top level of the
+    // payload beside the named fields.
+    const catchAllCandidate = catchAllField(model);
+    const catchAll = catchAllCandidate && allFields.includes(catchAllCandidate) ? catchAllCandidate : undefined;
+    const namedFields = allFields.filter((f) => f !== catchAll);
+    const catchAllCodec = catchAll ? catchAllValueCodec(catchAll.type, ctx.namespacePascal) : undefined;
+    // The wire keys of the named fields, as the keys of a PHP array constant:
+    // what `array_diff_key` takes out of the payload to leave the entries.
+    const namedKeys = 'self::NAMED_KEYS';
+    if (catchAll && namedFields.length > 0) {
+      const keys = namedFields.map((f) => `${phpStringLiteral(f.name)} => true`).join(', ');
+      lines.push(
+        `    /** The wire keys of the named fields. Every other key is an entry of the ${domainFieldName(catchAll)} property. */`,
+      );
+      lines.push(`    private const NAMED_KEYS = [${keys}];`);
+      lines.push('');
+    }
 
     // The PHP extractor writes the promoted properties of a class in
     // constructor order, so the api-surface baseline states the constructor
@@ -95,6 +113,8 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       { name: domainFieldName, hasDefault: (f) => !f.required, defaultsLast: true },
     );
 
+    // Constructor with promoted properties
+    lines.push('    public function __construct(');
     for (let i = 0; i < constructor.fields.length; i++) {
       const field = constructor.fields[i];
       // DOMAIN identifier: the promoted constructor property name.
@@ -137,6 +157,13 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       // WIRE key: the JSON key read from `$data[...]` (stays `field.name`).
       const wireName = field.name;
       const comma = i < allFields.length - 1 ? ',' : ',';
+      if (field === catchAll) {
+        // Every key no named field claims, each value read as the map's
+        // values are.
+        const entries = namedFields.length > 0 ? `array_diff_key($data, ${namedKeys})` : '$data';
+        lines.push(`            ${phpName}: ${mapEntries(entries, catchAllCodec!.read, '            ')}${comma}`);
+        continue;
+      }
       const accessor = generateFromArrayAccessor(field.type, wireName, field.required);
 
       lines.push(`            ${phpName}: ${accessor}${comma}`);
@@ -156,19 +183,33 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       const serialized = generateToArrayValue(field.type, `$this->${phpName}`, !field.required, ctx.namespacePascal);
       return `            ${phpStringLiteral(wireName)} => ${serialized},`;
     };
-    const kept = allFields.filter((f) => !isOmittedWhenNull(f));
-    const omittable = allFields.filter(isOmittedWhenNull);
-    if (kept.length > 0 || omittable.length === 0) {
-      lines.push('        return [');
-      for (const field of kept) lines.push(entry(field));
+    const kept = namedFields.filter((f) => !isOmittedWhenNull(f));
+    const omittable = namedFields.filter(isOmittedWhenNull);
+    // The catch-all entries go at the top level, after the named fields. A
+    // named key is taken out of them, as `fromArray` does, so an entry never
+    // writes the key of a named field. `+` keeps the keys of the left side.
+    let entries = '';
+    if (catchAll) {
+      const property = `$this->${domainFieldName(catchAll)} ?? []`;
+      const source = namedFields.length > 0 ? `array_diff_key(${property}, ${namedKeys})` : property;
+      entries = mapEntries(source, catchAllCodec!.write, '        ');
     }
-    if (omittable.length === 0) {
-      lines.push('        ];');
+    if (catchAll && namedFields.length === 0) {
+      lines.push(`        return ${entries};`);
     } else {
-      // `+` keeps keys as written; spreading would renumber integer-like keys.
-      lines.push(kept.length > 0 ? '        ] + array_filter([' : '        return array_filter([');
-      for (const field of omittable) lines.push(entry(field));
-      lines.push('        ], fn ($v) => $v !== null);');
+      const tail = catchAll ? ` + ${entries};` : ';';
+      if (kept.length > 0 || omittable.length === 0) {
+        lines.push('        return [');
+        for (const field of kept) lines.push(entry(field));
+      }
+      if (omittable.length === 0) {
+        lines.push(`        ]${tail}`);
+      } else {
+        // `+` keeps keys as written; spreading would renumber integer-like keys.
+        lines.push(kept.length > 0 ? '        ] + array_filter([' : '        return array_filter([');
+        for (const field of omittable) lines.push(entry(field));
+        lines.push(`        ], fn ($v) => $v !== null)${tail}`);
+      }
     }
     lines.push('    }');
 
@@ -187,6 +228,39 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   }
 
   return files;
+}
+
+/**
+ * How one value of the catch-all map crosses the wire: `read` turns the wire
+ * value `$value` into the property's value inside `fromArray`, `write` turns
+ * the property's value `$value` back inside `toArray`. Each is `null` when the
+ * value crosses as it is. A nullable value keeps `null` both ways. A value
+ * the reader leaves as it is (an array of scalars, a nested map, a union with
+ * no dispatch) is written back as it is, so the two directions stay
+ * symmetric and `toArray` never calls `jsonSerialize()` on a plain array.
+ */
+function catchAllValueCodec(mapType: TypeRef, namespace: string): { read: string | null; write: string | null } {
+  const valueType = (mapType as { valueType: TypeRef }).valueType;
+  const nullable = valueType.kind === 'nullable';
+  const read = generateFromArrayValue(valueType, '$value');
+  if (read === '$value') return { read: null, write: null };
+  return {
+    read: nullable ? `$value !== null ? ${read} : null` : read,
+    write: generateToArrayValue(valueType, '$value', nullable, namespace),
+  };
+}
+
+/**
+ * The PHP expression for the entries `source` holds, each value passed through
+ * `valueExpr` (an expression over `$value`), or `source` itself when the values
+ * cross as they are. `array_map` over one array keeps its keys. `indent` is
+ * the indent of the line the expression starts on.
+ */
+function mapEntries(source: string, valueExpr: string | null, indent: string): string {
+  if (valueExpr === null) return source;
+  return [`array_map(`, `${indent}    fn ($value) => ${valueExpr},`, `${indent}    ${source},`, `${indent})`].join(
+    '\n',
+  );
 }
 
 /**

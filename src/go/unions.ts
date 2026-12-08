@@ -200,7 +200,13 @@ function scopedAdoption(models: Model[], ctx: EmitterContext): (name: string, ca
   const frozenFields: string[] = [];
   const aliasTarget = new Map<string, string>();
   for (const block of parseFlatGoBlocks(readPriorFile('models.go', ctx) ?? '').blocks) {
-    const code = block.text.split('\n').filter((line) => !line.trim().startsWith('//'));
+    const lines = block.text.split('\n').filter((line) => !line.trim().startsWith('//'));
+    // Only the declaration is read: a struct block also holds the methods the
+    // emitter declares on the struct (the JSON methods of a model with a
+    // catch-all map), after the brace that closes it. Their bodies name the
+    // struct, and are no aliases.
+    const closing = lines.indexOf('}');
+    const code = closing === -1 ? lines : lines.slice(0, closing);
     let isAlias = false;
     for (const line of code) {
       const alias = line.match(/^\s*(?:type\s+)?(\w+)\s*=\s*(\w+)\s*$/);

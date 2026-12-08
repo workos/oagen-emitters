@@ -773,6 +773,30 @@ describe('generateModels constructor order', () => {
     expect(constructorOf(emit(inserted, shipped('Token', ['id', 'a?', 'b?'])))).toEqual(['id', 'a?', 'b?', 'x?']);
   });
 
+  it('keeps the shipped position of the catch-all map', () => {
+    // The catch-all map is a promoted constructor parameter too. If a new
+    // property took its position, a positional call would bind the map to it.
+    const model: Model = {
+      ...inserted,
+      fields: [
+        ...inserted.fields,
+        {
+          name: 'additionalProperties',
+          type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+          required: false,
+        },
+      ],
+    };
+    expect(constructorOf(emit(model))).toEqual(['id', 'a?', 'x?', 'b?', 'additionalProperties?']);
+    expect(constructorOf(emit(model, shipped('Token', ['id', 'a?', 'b?', 'additionalProperties?'])))).toEqual([
+      'id',
+      'a?',
+      'b?',
+      'additionalProperties?',
+      'x?',
+    ]);
+  });
+
   it('reads constructorParams when the baseline states the constructor', () => {
     const stated = constructorSurface('php', 'Token', ['id', 'b?', 'a?']);
     expect(constructorOf(emit(inserted, stated))).toEqual(['id', 'b?', 'a?', 'x?']);

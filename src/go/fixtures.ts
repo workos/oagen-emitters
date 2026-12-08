@@ -5,6 +5,8 @@ import {
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
   unwrapListModel,
+  catchAllFixtureKey,
+  isCatchAllField,
 } from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import { conformExample } from '../shared/fixture-examples.js';
@@ -171,6 +173,13 @@ export function generateModelFixture(
   });
 
   for (const field of deduplicatedFields) {
+    // The catch-all map names no wire key: its one sample entry sits at the
+    // top level, under a key no named field claims, as the API writes it.
+    if (isCatchAllField(model, field)) {
+      const valueType = (field.type as { valueType: TypeRef }).valueType;
+      fixture[catchAllFixtureKey(model)!] = generateFieldValue(valueType, 'value', model.name, modelMap, enumMap);
+      continue;
+    }
     const wireName = field.name;
     if (field.example !== undefined) {
       fixture[wireName] = conformExample(field.type, field.example, {
