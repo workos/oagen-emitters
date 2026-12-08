@@ -747,3 +747,93 @@ describe('generateTests catch-all map field', () => {
     expect(roundTrip).not.toContain('"additionalProperties"');
   });
 });
+
+describe('generateTests for a mount target that has no IR service with its name', () => {
+  // The parser splits a tag by the first path segment of its operations. Then
+  // `Pipes` is only a mount target: its operations come from `Organizations`
+  // and `DataIntegrations`.
+  const listOp = (name: string, path: string): Service['operations'][number] => ({
+    name,
+    httpMethod: 'get',
+    path,
+    pathParams: path.includes('{organizationId}')
+      ? [{ name: 'organizationId', type: { kind: 'primitive', type: 'string' }, required: true }]
+      : [],
+    queryParams: [],
+    headerParams: [],
+    response: { kind: 'model', name: 'Organization' },
+    errors: [],
+    injectIdempotencyKey: false,
+  });
+
+  const organizations: Service = {
+    name: 'Organizations',
+    operations: [
+      listOp('getOrganizations', '/organizations'),
+      listOp(
+        'getOrganizationDataIntegrationConfigurations',
+        '/organizations/{organizationId}/data_integration_configurations',
+      ),
+    ],
+  };
+  const dataIntegrations: Service = {
+    name: 'DataIntegrations',
+    operations: [listOp('getDataIntegrations', '/data-integrations')],
+  };
+  const splitSpec: ApiSpec = { ...spec, services: [organizations, dataIntegrations] };
+
+  const splitCtx: EmitterContext = {
+    ...ctx,
+    spec: splitSpec,
+    resolvedOperations: [
+      {
+        operation: organizations.operations[0],
+        service: organizations,
+        methodName: 'get_organizations',
+        mountOn: 'Organizations',
+      },
+      {
+        operation: organizations.operations[1],
+        service: organizations,
+        methodName: 'get_organization_data_integration_configurations',
+        mountOn: 'Pipes',
+      },
+      {
+        operation: dataIntegrations.operations[0],
+        service: dataIntegrations,
+        methodName: 'get_data_integrations',
+        mountOn: 'Pipes',
+      },
+    ] as any,
+    // The last release had the first `Pipes` operation on a class that the
+    // spec does not have now.
+    overlayLookup: {
+      methodByOperation: new Map([
+        [
+          'GET /organizations/{organizationId}/data_integration_configurations',
+          {
+            className: 'PipesProvider',
+            methodName: 'get_organization_data_integration_configurations',
+            params: [],
+            returnType: 'Organization',
+          },
+        ],
+      ]),
+    } as unknown as EmitterContext['overlayLookup'],
+  };
+
+  const files = generateTests(splitSpec, splitCtx);
+
+  it('names the test file after the mount target, not after the class in the overlay', () => {
+    expect(files.find((f) => f.path === 'tests/test_pipes.py')).toBeDefined();
+    expect(files.find((f) => f.path === 'tests/test_pipes_provider.py')).toBeUndefined();
+  });
+
+  it('calls each operation through the accessor that the client has', () => {
+    const content = files.find((f) => f.path === 'tests/test_pipes.py')!.content;
+    expect(content).toContain('class TestPipes:');
+    expect(content).toContain('workos.pipes.get_organization_data_integration_configurations(');
+    expect(content).toContain('workos.pipes.get_data_integrations(');
+    expect(content).not.toContain('pipes_provider');
+  });
+});
