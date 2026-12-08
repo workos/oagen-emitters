@@ -49,6 +49,7 @@ import {
 import { pythonLiteral } from './wrappers.js';
 import { computeSchemaPlacement } from './shared-schemas.js';
 import { bearerOverrideScheme } from '../shared/security.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 /**
  * Resolve the Python class name to use for isinstance checks on paginated items.
@@ -526,7 +527,9 @@ function generateServiceTest(
     }
     emittedTestMethods.add(method);
 
-    const isDelete = plan.isDelete;
+    // A DELETE operation that declares a response body gets the test of a
+    // model response: it serves the fixture and asserts the result.
+    const deleteWithoutResponse = isDeleteWithoutResponse(plan);
     const isPaginated = plan.isPaginated;
     const isArrayResponse = op.response.kind === 'array' && op.response.items.kind === 'model';
 
@@ -605,7 +608,7 @@ function generateServiceTest(
           lines.push('        assert isinstance(page, SyncPage)');
         }
       }
-    } else if (isDelete) {
+    } else if (deleteWithoutResponse) {
       lines.push(`    def test_${method}(self, workos, httpx_mock):`);
       lines.push(`        ${buildDeleteSuccessResponseSetup(op)}`);
       const args = buildTestArgs(op, spec, hiddenParams);
@@ -854,7 +857,7 @@ function generateServiceTest(
     }
     asyncEmittedTestMethods.add(method);
 
-    const isDelete = plan.isDelete;
+    const deleteWithoutResponse = isDeleteWithoutResponse(plan);
     const isPaginated = plan.isPaginated;
     const isAsyncArrayResponse = op.response.kind === 'array' && op.response.items.kind === 'model';
     const asyncArgs = buildTestArgs(op, spec, asyncHiddenParams);
@@ -926,7 +929,7 @@ function generateServiceTest(
           lines.push('        assert isinstance(page, AsyncPage)');
         }
       }
-    } else if (isDelete) {
+    } else if (deleteWithoutResponse) {
       const deletePath = buildExpectedPath(op);
       pushAsyncTestDef(lines, `    async def test_${method}(self, async_workos, httpx_mock):`);
       lines.push(`        ${buildDeleteSuccessResponseSetup(op)}`);
@@ -1474,7 +1477,9 @@ function buildQueryEncodingResponseSetup(
   if (plan.isPaginated) {
     return ['httpx_mock.add_response(json={"data": [], "list_metadata": {}})'];
   }
-  if (plan.isDelete) {
+  // A DELETE operation that declares a response body needs that body: the
+  // method deserializes it, so the setup below serves the model's fixture.
+  if (isDeleteWithoutResponse(plan)) {
     return [buildDeleteSuccessResponseSetup(op)];
   }
   if (op.response.kind === 'array') {
