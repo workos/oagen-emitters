@@ -107,7 +107,9 @@ field is a pointer, where the two options agree, and keeps `omitempty`.
 
 `encoding/json` reads `omitzero` from Go 1.24. An older release ignores the
 option and encodes a nil slice as `null`, so the `go.mod` of the SDK must say
-`go 1.24` or later.
+`go 1.24` or later. The emitter reads the `go` directive of the `go.mod` in
+the output directory and refuses to generate below that version
+(`assertGoVersionReadsOmitzero` in `src/go/go-version.ts`).
 
 A required slice or map has no option, as before. The caller can already send
 an empty one as `[]` or `{}`; a nil one encodes as `null`.
