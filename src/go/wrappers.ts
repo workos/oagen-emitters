@@ -1,4 +1,4 @@
-import { goStringLiteral, goStructTag } from './strings.js';
+import { goStringLiteral, goStructTag, optionalJsonTag } from './strings.js';
 import type { EmitterContext, Field, ResolvedOperation, ResolvedWrapper } from '@workos/oagen';
 import {
   className as goClassName,
@@ -86,7 +86,7 @@ function emitWrapperBodyStruct(lines: string[], wrapper: ResolvedWrapper, wrappe
     const goField = goFieldName(paramName);
     const baseType = field ? resolveSimpleGoType(field.type) : 'string';
     const optType = baseType.startsWith('*') || baseType.startsWith('[]') ? baseType : `*${baseType}`;
-    lines.push(`\t${goField} ${optType} ${goStructTag({ json: paramName + ',omitempty' })}`);
+    lines.push(`\t${goField} ${optType} ${goStructTag({ json: optionalJsonTag(paramName, optType) })}`);
   }
 
   lines.push('}');
@@ -114,7 +114,7 @@ function emitWrapperParamsStruct(
       }
     }
     const goType = wrapperParamGoType(field, isOptional);
-    const jsonTag = isOptional ? paramName + ',omitempty' : paramName;
+    const jsonTag = isOptional ? optionalJsonTag(paramName, goType) : paramName;
     lines.push(`\t${goField} ${goType} ${goStructTag({ json: jsonTag })}`);
   }
 
@@ -200,8 +200,8 @@ function emitWrapperMethod(
     lines.push(`\tbody.${goField} = ${clientFieldExpression(inferred)}`);
   }
 
-  // Optional exposed params copy through as pointers — encoding/json +
-  // omitempty will drop nil fields on the wire.
+  // Optional exposed params copy through unchanged. The tag option drops a
+  // nil value on the wire and keeps an explicit empty list.
   for (const { paramName, isOptional } of wrapperParams) {
     if (!isOptional) continue;
     const goField = goFieldName(paramName);

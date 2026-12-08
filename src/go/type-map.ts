@@ -15,8 +15,9 @@ export function mapTypeRef(ref: TypeRef, asPointer = false): string {
     union: (_r, variants) => joinUnionVariants(_r, variants),
     nullable: (_ref, inner) => {
       // Slices, maps, and pointer types (models) don't get pointer-wrapped:
-      // nil slice/map + omitempty already handles absence, and double-pointers
-      // are confusing at the call site.
+      // a nil slice or map already means "absent" (the `omitzero` tag option
+      // leaves it out; see optionalJsonTag), an empty non-nil one means an
+      // explicit `[]` or `{}`, and double-pointers are confusing at the call site.
       if (inner.startsWith('*') || inner.startsWith('[]') || inner.startsWith('map[')) return inner;
       return `*${inner}`;
     },
