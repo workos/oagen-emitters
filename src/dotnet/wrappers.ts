@@ -106,7 +106,19 @@ function emitWrapperMethod(
 
   // Use the Service base-class helper so wrappers read as one-liners.
   const helper = httpMethodHelperName(op.httpMethod);
-  if (responseType) {
+  if (responseType && helper === 'DeleteAsync') {
+    // The hand-maintained Service has no generic DeleteAsync<T>, only a
+    // DeleteAsync that discards the response. A DELETE wrapper that returns a
+    // model builds the request itself, as resources.ts does.
+    lines.push('            var request = new WorkOSRequest');
+    lines.push('            {');
+    lines.push('                Method = HttpMethod.Delete,');
+    lines.push(`                Path = ${pathExpr},`);
+    lines.push('                Options = options,');
+    lines.push('                RequestOptions = requestOptions,');
+    lines.push('            };');
+    lines.push(`            return await this.Client.MakeAPIRequest<${responseType}>(request, cancellationToken);`);
+  } else if (responseType) {
     lines.push(
       `            return await this.${helper}<${responseType}>(${pathExpr}, options, requestOptions, cancellationToken);`,
     );

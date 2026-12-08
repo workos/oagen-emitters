@@ -51,6 +51,7 @@ import {
 import { buildPythonPathExpression } from './path-expression.js';
 import { computeSchemaPlacement } from './shared-schemas.js';
 import { bearerOverrideScheme } from '../shared/security.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 /**
  * Compute the Python parameter name for a body field, prefixing with `body_` if it
@@ -240,7 +241,8 @@ function emitMethodSignature(
   const clientOverrides = getUrlBuilderClientOverrides(op, resolvedOp);
   for (const field of clientOverrides) hiddenParams.delete(field);
   const isPaginated = plan.isPaginated;
-  const isDelete = plan.isDelete;
+  // A DELETE operation that declares a response body returns that model.
+  const deleteWithoutResponse = isDeleteWithoutResponse(plan);
   // Redirect endpoints never await, so emit as plain def even in async class
   const isRedirectOp = resolvedOp?.urlBuilder ?? false;
   const defKeyword = isAsync && !isRedirectOp ? 'async def' : 'def';
@@ -402,7 +404,7 @@ function emitMethodSignature(
   // Return type
   const pageType = isAsync ? 'AsyncPage' : 'SyncPage';
   let returnType: string;
-  if (isDelete) {
+  if (deleteWithoutResponse) {
     returnType = 'None';
   } else if (isRedirect) {
     returnType = 'str';
@@ -773,7 +775,10 @@ function emitMethodBody(
       lines.push('            request_options=request_options,');
       lines.push('        )');
     }
-  } else if (plan.isDelete) {
+  } else if (isDeleteWithoutResponse(plan)) {
+    // A DELETE operation that declares a response body is not written here:
+    // the branches below write it, and they return the model as they do for
+    // a GET or a POST.
     // Build body dict if the DELETE has a request body
     const deleteGroupedParams = collectGroupedParamNames(op);
     const deleteBodyFieldNames = new Set<string>();
