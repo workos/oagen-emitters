@@ -3,6 +3,7 @@ import { className, fieldName } from './naming.js';
 import { goStringLiteral, goStructTag } from './strings.js';
 import { isModelInScope, isScopedRun } from '../shared/resolved-ops.js';
 import { readPriorFile, parseFlatGoBlocks } from './flat-merge.js';
+import { skippedModelNames } from './skipped-models.js';
 
 /**
  * Go has no sum types, so a discriminated `oneOf` on a model field is emitted
@@ -99,6 +100,12 @@ export function isWrappableDiscriminatedUnion(ref: UnionType): boolean {
   // carry no discriminator and never reach here, but guard anyway.
   return ref.variants.every((v) => v.kind === 'model');
 }
+
+/** Methods every wrapper has. No field of the wrapper can take these names. */
+const WRAPPER_METHODS = ['MarshalJSON', 'UnmarshalJSON'];
+
+/** Unexported helper that `unions.go` declares once for all wrappers. */
+const MARSHAL_VARIANT = 'marshalUnionVariant';
 
 /** IR name of the union's first variant model. */
 function firstVariantName(ref: UnionType): string | null {
@@ -293,15 +300,25 @@ export function prepareGoUnions(
       );
       continue;
     }
-    const discriminatorType = `${base}${fieldName(union.discriminator!.property)}`;
-    if (declared.has(base) || declared.has(discriminatorType)) {
-      console.warn(`[oagen:go] discriminated union wrapper "${base}" collides with an existing type; skipping it.`);
+    // A field and a method of one struct cannot share a name.
+    if (WRAPPER_METHODS.includes(fieldName(union.discriminator!.property))) {
+      console.warn(`[oagen:go] the discriminator of "${base}" has the name of a wrapper method; skipping it.`);
       continue;
     }
     if (adopt && !adopt(base, candidate)) continue;
 
     const inScope = !scopedCtx || candidate.containers.some((c) => isModelInScope(c, scopedCtx));
-    registry.set(signature, buildUnion(base, union, emittableModel, inScope));
+    const built = buildUnion(base, union, emittableModel, inScope);
+    // Every package-level name the wrapper declares must be free: the wrapper,
+    // its discriminator type, and one constant per arm.
+    const clash = [built.name, built.discriminatorType, ...built.arms.map((arm) => arm.constName)].find((n) =>
+      declared.has(n),
+    );
+    if (clash) {
+      console.warn(`[oagen:go] discriminated union wrapper "${base}" would redeclare "${clash}"; skipping it.`);
+      continue;
+    }
+    registry.set(signature, built);
   }
 
   aliasIdenticalUnions([...registry.values()], models);
@@ -323,20 +340,22 @@ function buildUnion(
   // points outside the union can't smuggle in an unrelated type.
   const variantNames = new Set(union.variants.flatMap((v) => (v.kind === 'model' ? [v.name] : [])));
 
-  const taken = new Set<string>([discriminatorField]);
+  // Names the struct already uses: its discriminator field, its methods, and
+  // for each arm the field and the `As*` accessor. An arm field must avoid
+  // all of them (the value `as_foo` next to `foo` would otherwise make a field
+  // `AsFoo` beside the method `AsFoo`), and so must its own accessor.
+  const taken = new Set<string>([discriminatorField, ...WRAPPER_METHODS]);
   const arms: UnionArm[] = [];
   for (const [value, modelName] of Object.entries(disc.mapping)) {
     if (!variantNames.has(modelName)) continue;
     if (!emittableModel(modelName)) continue;
 
-    let field = className(value);
-    if (!field) continue;
-    if (taken.has(field)) {
-      let n = 2;
-      while (taken.has(`${field}${n}`)) n++;
-      field = `${field}${n}`;
-    }
+    const base = className(value);
+    if (!base) continue;
+    let field = base;
+    for (let n = 2; taken.has(field) || taken.has(`As${field}`); n++) field = `${base}${n}`;
     taken.add(field);
+    taken.add(`As${field}`);
 
     arms.push({
       value,
@@ -483,15 +502,15 @@ function renderUnion(u: GoUnion): string {
   l.push('}');
 
   l.push('');
-  l.push(`// MarshalJSON encodes the variant that is set. ${df} selects the variant`);
-  l.push('// when more than one is set.');
+  l.push(`// MarshalJSON encodes the variant that is set, and writes the discriminator`);
+  l.push(`// value of that variant. ${df} selects the variant when more than one is set.`);
   l.push(`func (u ${name}) MarshalJSON() ([]byte, error) {`);
   if (u.arms.length > 0) {
     l.push(`\tswitch u.${df} {`);
     for (const arm of u.arms) {
       l.push(`\tcase ${arm.constName}:`);
       l.push(`\t\tif u.${arm.field} != nil {`);
-      l.push(`\t\t\treturn json.Marshal(u.${arm.field})`);
+      l.push(`\t\t\treturn ${MARSHAL_VARIANT}(u.${arm.field}, ${property}, string(${arm.constName}))`);
       l.push('\t\t}');
     }
     l.push('\t}');
@@ -499,7 +518,7 @@ function renderUnion(u: GoUnion): string {
     l.push(`\t// ${df} is empty or names a variant that is not set: encode the one that is.`);
     for (const arm of u.arms) {
       l.push(`\tif u.${arm.field} != nil {`);
-      l.push(`\t\treturn json.Marshal(u.${arm.field})`);
+      l.push(`\t\treturn ${MARSHAL_VARIANT}(u.${arm.field}, ${property}, string(${arm.constName}))`);
       l.push('\t}');
     }
     l.push('');
@@ -526,12 +545,15 @@ function articleFor(name: string): string {
 export function emittableModelPredicate(models: Model[], ctx: EmitterContext): (modelName: string) => boolean {
   // Mirror models.ts: in a scoped run only models that are in scope (emitted
   // fresh) or already on disk (left untouched) exist after the run.
+  // A model that models.ts skips (a list envelope the pagination iterator
+  // replaces, for example) is never declared, in any run.
+  const skipped = skippedModelNames(models, ctx);
   if (!isScopedRun(ctx)) {
     const known = new Set(models.map((m) => m.name));
-    return (name) => known.has(name);
+    return (name) => known.has(name) && !skipped.has(name);
   }
   const prior = new Set(parseFlatGoBlocks(readPriorFile('models.go', ctx) ?? '').blocks.flatMap((b) => b.names));
-  return (name) => isModelInScope(name, ctx) || prior.has(className(name));
+  return (name) => (isModelInScope(name, ctx) && !skipped.has(name)) || prior.has(className(name));
 }
 
 /** A named run of lines in a generated file: one wrapper, or one wrapper test. */
@@ -583,13 +605,14 @@ function reconcileSections(
   relPath: string,
   start: RegExp,
   ctx: EmitterContext,
+  retired: ReadonlySet<string> = new Set<string>(),
 ): string[] {
   if (!isScopedRun(ctx)) return fresh.map((s) => s.text);
 
   const prior = parseSections(readPriorFile(relPath, ctx) ?? '', start);
   const priorByName = new Map(prior.map((s) => [s.name, s]));
   const out: string[] = [];
-  const written = new Set<string>();
+  const written = new Set<string>(retired);
   for (const section of fresh) {
     out.push(section.inScope ? section.text : (priorByName.get(section.name)?.text ?? section.text));
     written.add(section.name);
@@ -598,6 +621,16 @@ function reconcileSections(
     if (!written.has(section.name)) out.push(section.text);
   }
   return out;
+}
+
+/**
+ * Whether this run writes a wrapper from the current spec. A scoped run keeps
+ * the prior text of a wrapper that no selected service reaches.
+ */
+function writtenFromSpec(u: GoUnion, ctx: EmitterContext): boolean {
+  if (!isScopedRun(ctx) || u.inScope) return true;
+  const prior = parseSections(readPriorFile('unions.go', ctx) ?? '', UNION_SECTION_START);
+  return !prior.some((s) => s.name === u.name);
 }
 
 /**
@@ -617,6 +650,29 @@ export function generateUnions(unions: GoUnion[], ctx: EmitterContext): Generate
   lines.push(`package ${ctx.namespace}`);
   lines.push('');
   lines.push('import "encoding/json"');
+  lines.push('');
+  // A variant struct holds its discriminator in an ordinary string field, and
+  // a caller who builds the variant can leave it empty. The payload would then
+  // decode to no variant. So the wrapper writes the value of the arm it
+  // encodes. The fields stay raw JSON, so no number changes on the way.
+  lines.push(`// ${MARSHAL_VARIANT} encodes a union variant and sets its discriminator, so that`);
+  lines.push('// the payload decodes to the same variant.');
+  lines.push(`func ${MARSHAL_VARIANT}(variant interface{}, property, value string) ([]byte, error) {`);
+  lines.push('\tdata, err := json.Marshal(variant)');
+  lines.push('\tif err != nil {');
+  lines.push('\t\treturn nil, err');
+  lines.push('\t}');
+  lines.push('\tvar fields map[string]json.RawMessage');
+  lines.push('\tif err := json.Unmarshal(data, &fields); err != nil {');
+  lines.push('\t\treturn nil, err');
+  lines.push('\t}');
+  lines.push('\tdiscriminator, err := json.Marshal(value)');
+  lines.push('\tif err != nil {');
+  lines.push('\t\treturn nil, err');
+  lines.push('\t}');
+  lines.push('\tfields[property] = discriminator');
+  lines.push('\treturn json.Marshal(fields)');
+  lines.push('}');
   lines.push('');
   for (const section of sections) {
     lines.push(section);
@@ -671,10 +727,16 @@ function renderUnionTest(u: GoUnion, pkg: string): string {
     l.push('\t\trequire.True(t, ok)');
     l.push('\t})');
     l.push('');
+    // A caller builds the variant and sets no discriminator, on the wrapper or
+    // on the variant. The payload must still decode to this variant.
     l.push(`\tt.Run(${goStringLiteral(`encodes ${arm.value} without the discriminator`)}, func(t *testing.T) {`);
     l.push(`\t\tencoded, err := json.Marshal(${type}{${arm.field}: &${pkg}.${arm.goType}{}})`);
     l.push('\t\trequire.NoError(t, err)');
-    l.push('\t\trequire.NotEqual(t, "null", string(encoded))');
+    l.push(`\t\tvar decoded ${type}`);
+    l.push('\t\trequire.NoError(t, json.Unmarshal(encoded, &decoded))');
+    l.push(`\t\trequire.Equal(t, ${pkg}.${arm.constName}, decoded.${df})`);
+    l.push(`\t\t_, ok := decoded.As${arm.field}()`);
+    l.push('\t\trequire.True(t, ok)');
     l.push('\t})');
     l.push('');
   }
@@ -721,13 +783,19 @@ function renderUnionTest(u: GoUnion, pkg: string): string {
 export function generateUnionTests(ctx: EmitterContext, modulePath: string): GeneratedFile[] {
   if (registryOwner !== ctx) return [];
 
+  const unions = [...registry.values()];
+  // A wrapper that this run writes as an alias has no constants of its own
+  // any more, so a test it had on disk no longer compiles and must not be
+  // carried over. An alias that keeps its prior text keeps its prior test.
+  const retired = new Set(unions.filter((u) => u.aliasOf && writtenFromSpec(u, ctx)).map((u) => u.name));
   const sections = reconcileSections(
-    [...registry.values()]
+    unions
       .filter((u) => !u.aliasOf)
       .map((u) => ({ name: u.name, text: renderUnionTest(u, ctx.namespace), inScope: u.inScope })),
     'unions_test.go',
     TEST_SECTION_START,
     ctx,
+    retired,
   );
   if (sections.length === 0) return [];
 
