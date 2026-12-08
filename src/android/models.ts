@@ -1,5 +1,5 @@
 import type { Model, Field, EmitterContext, GeneratedFile } from '@workos/oagen';
-import { toCamelCase } from '@workos/oagen';
+import { toCamelCase } from '../shared/naming-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import {
   typeName,

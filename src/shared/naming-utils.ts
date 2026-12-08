@@ -1,44 +1,58 @@
+import { toCamelCase as oagenToCamelCase, toPascalCase as oagenToPascalCase } from '@workos/oagen';
+
 // ---------------------------------------------------------------------------
-// Shared acronym fixes
+// Acronym casing
 // ---------------------------------------------------------------------------
 
+const ACRONYMS = new Set(['CORS', 'MFA', 'OIDC', 'PKCE', 'RBAC']);
+
 /**
- * Base set of acronym corrections applied after PascalCase conversion.
- * These are domain-specific terms that `toPascalCase` produces as e.g.
- * "Sso" but should be rendered as "SSO" in every SDK language.
+ * The acronyms that each SDK writes in capitals, in addition to `ACRONYM_SET`
+ * of `@workos/oagen` (SSO, FGA, SAML, SCIM, JWT, HMAC, M2M and OAuth).
  *
- * Language emitters can extend this with additional entries (e.g. Go adds
- * API, URL, HTTP, JSON, etc. per Go naming conventions).
+ * This set is the only source for the acronyms of the WorkOS API. Do not add
+ * a replacement table to an emitter: a second source lets two SDKs give
+ * different names to one schema (oagen-emitters#207). A table for the
+ * convention of one language can stay in its emitter. The initialisms of Go
+ * (`API`, `URL`, `ID`) are an example.
+ *
+ * An entry applies to a full word only, thus `Corsair` stays `Corsair`. Each
+ * new entry renames public identifiers in all SDKs. Regenerate the SDKs and
+ * examine the differences before you add one.
  */
-export const BASE_ACRONYM_FIXES: readonly [RegExp, string][] = [
-  [/Workos/g, 'WorkOS'],
-  [/Sso/g, 'SSO'],
-  [/Mfa/g, 'MFA'],
-  [/Jwt/g, 'JWT'],
-  [/Cors/g, 'CORS'],
-  [/Saml/g, 'SAML'],
-  [/Scim/g, 'SCIM'],
-  [/Rbac/g, 'RBAC'],
-  [/Oauth/g, 'OAuth'],
-  [/Oidc/g, 'OIDC'],
-];
+export const SDK_ACRONYMS: ReadonlySet<string> = ACRONYMS;
 
 /**
- * Apply acronym corrections to a PascalCase string.
- * Uses the base set by default; pass extra entries for language-specific
- * conventions (e.g. Go's `[/Api(?=[A-Z]|$)/g, 'API']`).
+ * `WorkOS` has capitals in the middle of the word. An acronym set can only
+ * write a word fully in capitals, thus these two patterns do the conversion.
+ * The first pattern makes each function idempotent: without it, a second
+ * conversion splits `WorkOS` into `Work` and `OS` and gives `WorkOs`.
  */
-export function applyAcronymFixes(s: string, extra?: readonly [RegExp, string][]): string {
-  let result = s;
-  for (const [pattern, replacement] of BASE_ACRONYM_FIXES) {
-    result = result.replace(pattern, replacement);
-  }
-  if (extra) {
-    for (const [pattern, replacement] of extra) {
-      result = result.replace(pattern, replacement);
-    }
-  }
-  return result;
+const BRAND_INPUT = /WorkOS(?![a-z])/g;
+const BRAND_WORD = /Workos(?=[A-Z0-9]|$)/g;
+
+/**
+ * PascalCase with the acronyms of the SDKs: `authentication_mfa_failed` is
+ * `AuthenticationMFAFailed` and `workos_connect` is `WorkOSConnect`.
+ *
+ * Each emitter must use this function. `toPascalCase` of `@workos/oagen`
+ * does not know `SDK_ACRONYMS` (test/shared/acronym-casing.test.ts enforces
+ * this rule).
+ */
+export function toPascalCase(s: string): string {
+  return oagenToPascalCase(s.replace(BRAND_INPUT, 'Workos'), ACRONYMS).replace(BRAND_WORD, 'WorkOS');
+}
+
+/**
+ * camelCase with the acronyms of the SDKs: `create_cors_origin` is
+ * `createCORSOrigin`. The first word is always in lowercase, thus
+ * `mfa_factor` is `mfaFactor`.
+ *
+ * Each emitter must use this function and not `toCamelCase` of
+ * `@workos/oagen`.
+ */
+export function toCamelCase(s: string): string {
+  return oagenToCamelCase(s.replace(BRAND_INPUT, 'Workos'), ACRONYMS).replace(BRAND_WORD, 'WorkOS');
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 import type { EmitterContext, Field, ResolvedWrapper } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
+import { toPascalCase } from './naming-utils.js';
 import { enrichModelsFromSpec } from './model-utils.js';
 
 /**
@@ -62,9 +63,8 @@ export function resolveWrapperParams(wrapper: ResolvedWrapper, ctx: EmitterConte
  * Format a snake_case wrapper name into a human-readable description.
  * "authenticate_with_password" → "Authenticate with password"
  *
- * Each `_`-separated segment is recased through `toPascalCase`, so acronyms
- * inherit oagen's `ACRONYM_SET` — the same source of truth the emitted method
- * name uses. Lower-casing the raw segments instead produced a doc line that
+ * Each `_`-separated segment is recased through the shared `toPascalCase`, so
+ * acronyms come from the same source of truth the emitted method name uses. Lower-casing the raw segments instead produced a doc line that
  * contradicted the symbol directly below it ("Create oauth application" over
  * `createOAuthApplication`).
  *

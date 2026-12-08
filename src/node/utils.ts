@@ -1,5 +1,5 @@
 import type { Model, EmitterContext, Service, Operation, TypeRef, Field } from '@workos/oagen';
-import { toPascalCase } from '@workos/oagen';
+import { toPascalCase } from '../shared/naming-utils.js';
 export {
   collectModelRefs,
   collectEnumRefs,

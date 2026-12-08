@@ -89,16 +89,19 @@ Swift `camelCase`.
 
 ## Naming Conventions (`naming.ts`)
 
-| IR concept                   | Swift form                                            | Function       |
-| ---------------------------- | ----------------------------------------------------- | -------------- |
-| Model / Enum / Resource type | `PascalCase` (acronyms upper-cased via `ACRONYM_SET`) | `typeName`     |
-| File name                    | matches type name + `.swift`                          | `fileName`     |
-| Method name                  | `camelCase`                                           | `methodName`   |
-| Property / parameter         | `camelCase`, reserved words back-tick escaped         | `propertyName` |
-| Resource accessor property   | `camelCase` of mount group                            | `accessorName` |
+| IR concept                   | Swift form                                    | Function       |
+| ---------------------------- | --------------------------------------------- | -------------- |
+| Model / Enum / Resource type | `PascalCase` (shared acronyms in capitals)    | `typeName`     |
+| File name                    | matches type name + `.swift`                  | `fileName`     |
+| Method name                  | `camelCase`                                   | `methodName`   |
+| Property / parameter         | `camelCase`, reserved words back-tick escaped | `propertyName` |
+| Resource accessor property   | `camelCase` of mount group                    | `accessorName` |
 
-- **Acronyms:** reuse `toPascalCase`/`toCamelCase` from `@workos/oagen` (they
-  merge `ACRONYM_SET` = SSO, FGA, SAML, SCIM, JWT, HMAC, M2M).
+- **Acronyms:** use `toPascalCase`/`toCamelCase` from
+  `src/shared/naming-utils.ts`. They add `SDK_ACRONYMS` (CORS, MFA, OIDC, PKCE, RBAC)
+  and the `WorkOS` brand to the `ACRONYM_SET` of `@workos/oagen` (SSO, FGA,
+  SAML, SCIM, JWT, HMAC, M2M). Do not import the two functions from
+  `@workos/oagen`: that import skips `SDK_ACRONYMS`.
 - **Reserved words:** Swift keywords used as identifiers are wrapped in back-ticks
   (`` `default` ``, `` `protocol` ``, `` `self` ``, `` `Type` ``, `` `associatedtype` ``, …).
   Note `object` is _not_ reserved in Swift (unlike Kotlin) so no rename is needed —

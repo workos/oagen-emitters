@@ -1,7 +1,7 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName, getMountTarget } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, applyAcronymFixes } from '../shared/naming-utils.js';
+import { stripUrnPrefix, toPascalCase } from '../shared/naming-utils.js';
 import {
   buildExportedClassNameSet as buildExportedClassNameSetShared,
   resolveServiceTarget as resolveServiceTargetShared,
@@ -35,7 +35,7 @@ const RUBY_RESERVED_CLASS_NAMES = new Set([
 
 /** PascalCase class name with acronym preservation. */
 export function className(name: string): string {
-  let result = applyAcronymFixes(toPascalCase(stripUrnPrefix(name)));
+  let result = toPascalCase(stripUrnPrefix(name));
   if (RUBY_RESERVED_CLASS_NAMES.has(result)) {
     result += 'Model';
   }

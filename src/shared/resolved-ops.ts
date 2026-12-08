@@ -8,7 +8,8 @@ import type {
   ParameterGroup,
   TypeRef,
 } from '@workos/oagen';
-import { collectModelRefs, collectResponseHeaders, toPascalCase, walkTypeRef } from '@workos/oagen';
+import { collectModelRefs, collectResponseHeaders, walkTypeRef } from '@workos/oagen';
+import { toPascalCase } from './naming-utils.js';
 import { getSyntheticParent } from './model-utils.js';
 
 /**

@@ -34,6 +34,15 @@ accessed as `workos.Organization`, `workos.NewClient(...)`, etc.
 Go convention preserves full-caps for common acronyms: `ID`, `URL`, `SSO`, `API`, `HTTP`,
 `JWT`, `MFA`, `CORS`, `SAML`, `SCIM`, `RBAC`, `OAuth`, `OIDC`, `UUID`, `JSON`, `HTML`.
 
+The acronyms have two sources:
+
+- The acronyms of the WorkOS API (`SSO`, `JWT`, `SAML`, `SCIM`, `MFA`, `CORS`, `RBAC`,
+  `OIDC`, `PKCE`, `OAuth`) come from the shared `toPascalCase` in `src/shared/naming-utils.ts`.
+  All SDKs use this source.
+- The initialisms of the Go language (`ID`, `URL`, `URI`, `API`, `HTTP`, `UUID`, `JSON`,
+  `HTML`, `IP`, `JWKS`, `TOTP`) come from `GO_INITIALISMS` in `src/go/naming.ts`.
+  Only Go uses this source.
+
 ## Type Mapping
 
 | IR TypeRef                   | Go Type                           |

@@ -1,5 +1,5 @@
 import type { ApiSpec, EmitterContext, GeneratedFile, Service } from '@workos/oagen';
-import { toPascalCase } from '@workos/oagen';
+import { toPascalCase } from '../shared/naming-utils.js';
 import {
   className,
   resolveServiceDir,

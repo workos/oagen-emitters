@@ -1,7 +1,7 @@
 import type { Service, Operation, EmitterContext, Enum } from '@workos/oagen';
-import { toPascalCase, toCamelCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, applyAcronymFixes } from '../shared/naming-utils.js';
+import { stripUrnPrefix, toPascalCase, toCamelCase } from '../shared/naming-utils.js';
 import {
   buildExportedClassNameSet as buildExportedClassNameSetShared,
   resolveServiceTarget as resolveServiceTargetShared,
@@ -87,7 +87,7 @@ export function enumClassName(name: string): string {
 
 /** PascalCase with acronym preservation, before any reserved-name stepping. */
 function pascalName(name: string): string {
-  return applyAcronymFixes(toPascalCase(stripUrnPrefix(name)));
+  return toPascalCase(stripUrnPrefix(name));
 }
 
 /** Whether {@link className} has to step `name` past a PHP builtin (`List` -> `ListModel`). */

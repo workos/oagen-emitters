@@ -1,14 +1,14 @@
 import type { EmitterContext, Operation } from '@workos/oagen';
-import { toPascalCase, toCamelCase, resolveOperations } from '@workos/oagen';
+import { resolveOperations } from '@workos/oagen';
 import { buildResolvedLookup, lookupResolved } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, trimMountedResourceFromMethod } from '../shared/naming-utils.js';
+import { stripUrnPrefix, trimMountedResourceFromMethod, toPascalCase, toCamelCase } from '../shared/naming-utils.js';
 
 /**
  * Swift identifier naming, reserved-word escaping, and operation method-name
  * resolution for the iOS/Swift emitter.
  *
  * IR names are PascalCase; Swift types stay PascalCase (with acronym casing via
- * `toPascalCase`'s built-in ACRONYM_SET), methods/properties are camelCase.
+ * the shared `toPascalCase`), methods/properties are camelCase.
  */
 
 /**

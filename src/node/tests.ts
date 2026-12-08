@@ -10,7 +10,7 @@ import type {
   EmitterContext,
   GeneratedFile,
 } from '@workos/oagen';
-import { toCamelCase, toPascalCase } from '@workos/oagen';
+import { toCamelCase, toPascalCase } from '../shared/naming-utils.js';
 import { ID_PREFIXES } from './fixtures.js';
 import {
   fieldName,

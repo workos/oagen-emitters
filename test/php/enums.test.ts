@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { EmitterContext, ApiSpec, Enum } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 import { generateEnums } from '../../src/php/enums.js';
-import { initializeEnumDedup } from '../../src/php/naming.js';
+import { className, initializeEnumDedup } from '../../src/php/naming.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -186,5 +186,31 @@ describe('generateEnums', () => {
     expect(result).toHaveLength(1);
     expect(result[0].content).toContain("case Value1Month = '1_MONTH';");
     expect(result[0].content).toContain("case Value10Years = '10_YEARS';");
+  });
+});
+
+describe('enum case acronyms (oagen-emitters#207)', () => {
+  it('names an enum case with the same acronyms as the model class', () => {
+    // workos-php had the class `AuthenticationMFASucceeded` and the case
+    // `AuthenticationMfaSucceeded` for one event.
+    const enums: Enum[] = [
+      {
+        name: 'CreateWebhookEndpointEvents',
+        values: [
+          { name: 'AUTHENTICATION_MFA_SUCCEEDED', value: 'authentication.mfa_succeeded' },
+          { name: 'OKTA_OIDC', value: 'OktaOIDC' },
+          { name: 'RBAC', value: 'rbac' },
+          { name: 'WORKOS_API_KEY', value: 'workos_api_key' },
+        ],
+      },
+    ];
+
+    const content = generateEnums(enums, ctx)[0].content;
+
+    expect(content).toContain(`case ${className('AuthenticationMfaSucceeded')} = 'authentication.mfa_succeeded';`);
+    expect(content).toContain("case AuthenticationMFASucceeded = 'authentication.mfa_succeeded';");
+    expect(content).toContain("case OktaOIDC = 'OktaOIDC';");
+    expect(content).toContain("case RBAC = 'rbac';");
+    expect(content).toContain("case WorkOSApiKey = 'workos_api_key';");
   });
 });

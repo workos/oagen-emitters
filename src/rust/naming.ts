@@ -1,6 +1,6 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase, deriveMethodName } from '@workos/oagen';
-import { stripUrnPrefix } from '../shared/naming-utils.js';
+import { toSnakeCase, deriveMethodName } from '@workos/oagen';
+import { stripUrnPrefix, toPascalCase } from '../shared/naming-utils.js';
 
 const RUST_KEYWORDS = new Set([
   'as',

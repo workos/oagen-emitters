@@ -1,7 +1,7 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toCamelCase, toKebabCase, toSnakeCase } from '@workos/oagen';
+import { toKebabCase, toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName } from '../shared/resolved-ops.js';
-import { stripUrnPrefix } from '../shared/naming-utils.js';
+import { stripUrnPrefix, toPascalCase, toCamelCase } from '../shared/naming-utils.js';
 import {
   buildExportedClassNameSet as buildExportedClassNameSetShared,
   resolveServiceTarget as resolveServiceTargetShared,

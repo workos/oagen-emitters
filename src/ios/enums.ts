@@ -1,5 +1,5 @@
 import type { Enum, EnumValue, EmitterContext, GeneratedFile } from '@workos/oagen';
-import { toCamelCase } from '@workos/oagen';
+import { toCamelCase } from '../shared/naming-utils.js';
 import {
   typeName,
   fileName,

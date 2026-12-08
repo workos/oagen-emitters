@@ -11,7 +11,8 @@ import type {
 import type { ApiParam } from '@workos/oagen/compat';
 import { resolveRequestBodyModel } from '../shared/request-body.js';
 import { phpStringLiteral } from './strings.js';
-import { planOperation, toCamelCase, toPascalCase } from '@workos/oagen';
+import { planOperation } from '@workos/oagen';
+import { toCamelCase, toPascalCase } from '../shared/naming-utils.js';
 import {
   className,
   enumClassName,

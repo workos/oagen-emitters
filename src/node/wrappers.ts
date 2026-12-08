@@ -1,6 +1,6 @@
 import { tsStringLiteral } from './strings.js';
 import type { EmitterContext, ResolvedOperation, ResolvedWrapper } from '@workos/oagen';
-import { toCamelCase } from '@workos/oagen';
+import { toCamelCase } from '../shared/naming-utils.js';
 import { fieldName, resolveInterfaceName, wireInterfaceName } from './naming.js';
 import { mapTypeRef } from './type-map.js';
 import { resolveWrapperParams, formatWrapperDescription } from '../shared/wrapper-utils.js';

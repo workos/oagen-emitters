@@ -12,7 +12,8 @@ import type {
   Parameter,
   ParameterGroupVariant,
 } from '@workos/oagen';
-import { planOperation, toCamelCase, toPascalCase } from '@workos/oagen';
+import { planOperation } from '@workos/oagen';
+import { toCamelCase, toPascalCase } from '../shared/naming-utils.js';
 import { mapTypeRef, mapTypeRefForPHPDoc } from './type-map.js';
 import {
   className,

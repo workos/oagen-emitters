@@ -1,7 +1,7 @@
 import type { EmitterContext, Operation } from '@workos/oagen';
-import { toPascalCase, toCamelCase, resolveOperations } from '@workos/oagen';
+import { resolveOperations } from '@workos/oagen';
 import { buildResolvedLookup, lookupResolved } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, trimMountedResourceFromMethod } from '../shared/naming-utils.js';
+import { stripUrnPrefix, trimMountedResourceFromMethod, toPascalCase, toCamelCase } from '../shared/naming-utils.js';
 import { deprecationMessage } from '../shared/deprecation.js';
 
 /**
@@ -9,7 +9,7 @@ import { deprecationMessage } from '../shared/deprecation.js';
  * operation method-name resolution for the Android/Kotlin emitter.
  *
  * IR names are PascalCase; Kotlin types stay PascalCase (with acronym casing via
- * `toPascalCase`'s built-in ACRONYM_SET), methods/properties are camelCase.
+ * the shared `toPascalCase`), methods/properties are camelCase.
  */
 
 /** Source-set roots for an Android library module. */

@@ -1,5 +1,6 @@
 import type { ApiSpec, EmitterContext, GeneratedFile, Service } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
+import { toPascalCase } from '../shared/naming-utils.js';
 import { resolveResourceClassName } from './resources.js';
 import { className, serviceTypeName, humanize } from './naming.js';
 import { getMountTarget } from '../shared/resolved-ops.js';
