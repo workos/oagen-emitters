@@ -100,7 +100,7 @@ Swift `camelCase`.
 - **Acronyms:** `naming.ts` gets `toPascalCase`/`toCamelCase` from `casingFor('ios')`.
   `ACRONYM_STYLE` in `src/shared/naming-utils.ts` gives Swift the `capitals` style, as the
   Swift API Design Guidelines ask (`SSOProfile`, `usesPKCE`). The acronyms are
-  `SDK_ACRONYMS` (CORS, MFA, OIDC, PKCE, RBAC) and the `ACRONYM_SET` of `@workos/oagen`
+  `SDK_ACRONYMS` (CORS, IP, MFA, OIDC, PKCE, RBAC) and the `ACRONYM_SET` of `@workos/oagen`
   (SSO, FGA, SAML, SCIM, JWT, HMAC, M2M). Do not import the two functions from
   `@workos/oagen` or from the shared module.
 - **Reserved words:** Swift keywords used as identifiers are wrapped in back-ticks

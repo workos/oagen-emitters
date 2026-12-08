@@ -12,8 +12,8 @@ export const { toPascalCase, toCamelCase } = casingFor('go');
 
 /**
  * Initialisms that the Go convention writes in capitals. This table is for
- * the Go language only. The acronyms of the WorkOS API (`SSO`, `MFA`, `CORS`)
- * come from the casing functions above (see `SDK_ACRONYMS`).
+ * the Go language only. The acronyms of the WorkOS API (`SSO`, `MFA`, `CORS`,
+ * `IP`) come from the casing functions above (see `SDK_ACRONYMS`).
  */
 const GO_INITIALISMS: [RegExp, string][] = [
   [/Jwks(?=[A-Z]|$)/g, 'JWKS'],
@@ -27,7 +27,6 @@ const GO_INITIALISMS: [RegExp, string][] = [
   [/Uuid(?=[A-Z]|$)/g, 'UUID'],
   [/Json(?=[A-Z]|$)/g, 'JSON'],
   [/Html(?=[A-Z]|$)/g, 'HTML'],
-  [/Ip(?=[A-Z]|$)/g, 'IP'],
 ];
 
 /**

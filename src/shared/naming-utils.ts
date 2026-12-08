@@ -8,8 +8,12 @@ import { createCasing, type AcronymStyle, type Casing } from '@workos/oagen';
  * Additional acronyms used by the WorkOS API. All emitters share this set;
  * each language chooses how to render it through ACRONYM_STYLE below.
  * Matching, word splitting and canonical spellings belong to oagen.
+ *
+ * `IP` is also in the two-letter list of oagen, which only the `two-letter`
+ * style reads. Without `IP` in this set, a `capitals` SDK writes `Ip` where
+ * C# and Kotlin write `IP`.
  */
-export const SDK_ACRONYMS: ReadonlySet<string> = new Set(['CORS', 'MFA', 'OIDC', 'PKCE', 'RBAC']);
+export const SDK_ACRONYMS: ReadonlySet<string> = new Set(['CORS', 'IP', 'MFA', 'OIDC', 'PKCE', 'RBAC']);
 
 /**
  * The naming convention selected by each SDK. TypeScript and PHP have no

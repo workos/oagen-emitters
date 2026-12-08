@@ -382,6 +382,21 @@ describe('compat enum aliases', () => {
     expect(aliases.size).toBe(0);
   });
 
+  it('ignores the Literal of an enum whose class name has a new acronym casing', () => {
+    // The SDK as shipped has `...IpRiskLiteral`. `IP` is an acronym now, thus the
+    // class is `...IPRisk`. This is the same enum, not a rename.
+    const ipRisk: Enum[] = [{ name: 'RadarDetectionBotDetectionDetailsIpRisk', values: stateValues }];
+    const baseline = withBaseline({ RadarDetectionBotDetectionDetailsIpRiskLiteral: stateValues }, ipRisk);
+
+    expect(collectCompatEnumAliases(ipRisk, baseline).size).toBe(0);
+    const files = generateEnums(ipRisk, baseline);
+    expect(files.map((f) => f.path)).toEqual([
+      'src/workos/common/models/radar_detection_bot_detection_details_ip_risk.py',
+    ]);
+    expect(files[0].content).toContain('class RadarDetectionBotDetectionDetailsIPRisk(str, Enum):');
+    expect(files[0].content).toContain('RadarDetectionBotDetectionDetailsIPRiskLiteral: TypeAlias = Literal[');
+  });
+
   it('aliases a genuinely renamed baseline enum without a second file for its Literal', () => {
     const aliases = collectCompatEnumAliases(
       enums,

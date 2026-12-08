@@ -250,8 +250,13 @@ export function getMountTarget(service: Service, ctx: EmitterContext): string {
  * The representative is the service whose name is the target, or the first
  * service of the group.
  *
- * The comparison uses the IR form of the name, as `getMountTarget` does. Do
- * not compare a target with a name in the casing of one emitter: a `title`
+ * A target has one of two forms, and the comparison accepts the two. oagen
+ * gives the service name as the IR has it to a service with no mount rule.
+ * `getMountTarget` gives the shared PascalCase form when there are no
+ * resolved operations. The two forms can be different: the shared casing
+ * writes `UserManagementCORSOrigins` for `UserManagementCorsOrigins`.
+ *
+ * Do not compare a target with a name in the casing of one emitter: a `title`
  * language writes `Sso` for the target `SSO`.
  */
 export function deduplicateByMount(services: Service[], ctx: EmitterContext): Service[] {
@@ -259,7 +264,7 @@ export function deduplicateByMount(services: Service[], ctx: EmitterContext): Se
   for (const s of services) {
     const target = getMountTarget(s, ctx);
     const existing = byTarget.get(target);
-    if (!existing || toPascalCase(s.name) === target) {
+    if (!existing || s.name === target || toPascalCase(s.name) === target) {
       byTarget.set(target, s);
     }
   }

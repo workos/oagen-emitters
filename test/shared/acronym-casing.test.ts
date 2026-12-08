@@ -32,8 +32,11 @@ const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src');
 const SHARED_CASING = 'shared/naming-utils.ts';
 const LANGUAGES = Object.keys(ACRONYM_STYLE) as SdkLanguage[];
 
-/** IR name -> the type name in each style. No Go initialism in these names. */
-const TYPE_NAMES: [irName: string, capitals: string, title: string][] = [
+/**
+ * IR name -> the type name in each style. No Go initialism in these names.
+ * The `two-letter` style gives the `title` name, unless a fourth entry gives its own name.
+ */
+const TYPE_NAMES: [irName: string, capitals: string, title: string, twoLetter?: string][] = [
   ['AuthenticationMfaFailed', 'AuthenticationMFAFailed', 'AuthenticationMfaFailed'],
   ['MfaChallengeErrorBody', 'MFAChallengeErrorBody', 'MfaChallengeErrorBody'],
   ['CorsOriginResponse', 'CORSOriginResponse', 'CorsOriginResponse'],
@@ -45,6 +48,8 @@ const TYPE_NAMES: [irName: string, capitals: string, title: string][] = [
   ['SSOProfile', 'SSOProfile', 'SsoProfile'],
   ['SAMLSessionRevoked', 'SAMLSessionRevoked', 'SamlSessionRevoked'],
   ['JWTTemplate', 'JWTTemplate', 'JwtTemplate'],
+  // An acronym of two letters is in capitals in the `two-letter` style also.
+  ['RadarDetectionIpSignUps', 'RadarDetectionIPSignUps', 'RadarDetectionIpSignUps', 'RadarDetectionIPSignUps'],
   // A brand or a compound has one spelling in each style.
   ['WorkosConnect', 'WorkOSConnect', 'WorkOSConnect'],
   ['OauthCredentials', 'OAuthCredentials', 'OAuthCredentials'],
@@ -96,6 +101,8 @@ describe('capitals style', () => {
     expect(toPascalCase('create_connection_oidc_options')).toBe('CreateConnectionOIDCOptions');
     expect(toPascalCase('rbac')).toBe('RBAC');
     expect(toPascalCase('pkce_not_supported')).toBe('PKCENotSupported');
+    expect(toPascalCase('ip_address')).toBe('IPAddress');
+    expect(toPascalCase('RISKY_IP')).toBe('RiskyIP');
   });
 
   it('keeps the acronyms of oagen', () => {
@@ -119,6 +126,8 @@ describe('capitals style', () => {
     expect(toPascalCase('Mfactor')).toBe('Mfactor');
     expect(toPascalCase('Workosaurus')).toBe('Workosaurus');
     expect(toPascalCase('network_os')).toBe('NetworkOs');
+    expect(toPascalCase('ipsum')).toBe('Ipsum');
+    expect(toPascalCase('zip_code')).toBe('ZipCode');
   });
 
   it('writes an acronym in capitals after the first word of a camelCase name', () => {
@@ -126,9 +135,11 @@ describe('capitals style', () => {
     expect(toCamelCase('enroll_mfa_factor')).toBe('enrollMFAFactor');
     expect(toCamelCase('uses_pkce')).toBe('usesPKCE');
     expect(toCamelCase('get_workos_connect')).toBe('getWorkOSConnect');
+    expect(toCamelCase('risky_ip')).toBe('riskyIP');
   });
 
   it('writes the first word of a camelCase name in lowercase', () => {
+    expect(toCamelCase('ip_address')).toBe('ipAddress');
     expect(toCamelCase('mfa_factor')).toBe('mfaFactor');
     expect(toCamelCase('cors_origins')).toBe('corsOrigins');
     expect(toCamelCase('workos_api_key_id')).toBe('workosApiKeyId');
@@ -146,7 +157,8 @@ describe('capitals style', () => {
 });
 
 describe('title style', () => {
-  const title = casingFor('kotlin');
+  // Rust is the one SDK with the `title` style. Kotlin has the `two-letter` style.
+  const title = casingFor('rust');
 
   it('writes each acronym as a word', () => {
     expect(title.toPascalCase('authentication_mfa_failed')).toBe('AuthenticationMfaFailed');
@@ -232,6 +244,7 @@ describe('two-letter initialisms', () => {
   it('keeps Rust short initialisms in title case', () => {
     expect(casingFor('rust').toPascalCase('IOStream')).toBe('IoStream');
     expect(casingFor('rust').toCamelCase('read_io_stream')).toBe('readIoStream');
+    expect(casingFor('rust').toPascalCase('ip_address')).toBe('IpAddress');
   });
 });
 
@@ -249,8 +262,8 @@ describe('the style of each language', () => {
   });
 
   describe.each(LANGUAGES)('%s type names', (language) => {
-    it.each(TYPE_NAMES)('%s', (irName, capitals, title) => {
-      const expected = ACRONYM_STYLE[language] === 'capitals' ? capitals : title;
+    it.each(TYPE_NAMES)('%s', (irName, capitals, title, twoLetter) => {
+      const expected = { capitals, title, 'two-letter': twoLetter ?? title }[ACRONYM_STYLE[language]];
       expect(TYPE_NAME[language](irName)).toBe(expected);
     });
   });
@@ -263,6 +276,8 @@ describe('the style of each language', () => {
     const upperFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
     expect(names.method('create_cors_origin')).toBe(pascal ? upperFirst(method) : method);
     expect(names.field('uses_pkce')).toBe(pascal ? upperFirst(field) : field);
+    // No SDK in this table has the `title` style, thus `IP` is in capitals in each one.
+    expect(names.field('risky_ip')).toBe(pascal ? 'RiskyIP' : 'riskyIP');
   });
 });
 

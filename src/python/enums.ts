@@ -278,10 +278,17 @@ export function collectCompatEnumAliases(enums: Enum[], ctx: EmitterContext): Ma
   // the class only by acronym casing (`...OidcOptions...` vs `...OIDCOptions...`)
   // used to slip through, and its `*Literal` then reached the barrel twice —
   // once from the enum module, once from a spurious alias module (ruff F811).
+  //
+  // The `*Literal` of the raw IR name is in the set for the same reason. The
+  // SDK as shipped has it when a later acronym makes the class name different
+  // from the IR name (`...IpRiskLiteral`, and the class is `...IPRisk` now).
+  // The barrel keys that symbol by the IR name, thus an alias file for it gets
+  // no export and stays as an orphan module.
   const generatedNames = new Set<string>();
   for (const enumDef of enums) {
     const cls = className(enumDef.name);
     generatedNames.add(enumDef.name);
+    generatedNames.add(`${enumDef.name}Literal`);
     generatedNames.add(cls);
     generatedNames.add(`${cls}Literal`);
   }

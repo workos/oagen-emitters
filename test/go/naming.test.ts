@@ -10,6 +10,10 @@ describe('go acronym casing (oagen-emitters#207)', () => {
     expect(methodName('create_cors_origin')).toBe('CreateCORSOrigin');
     expect(className('PkceNotSupportedOAuthErrorBody')).toBe('PKCENotSupportedOAuthErrorBody');
     expect(fieldName('uses_pkce')).toBe('UsesPKCE');
+    // `IP` was in the Go table. It is in the shared set now, and the names stay the same.
+    expect(fieldName('ip_address')).toBe('IPAddress');
+    expect(className('RadarDetectionIpSignUps')).toBe('RadarDetectionIPSignUps');
+    expect(unexportedName('IpAddress')).toBe('ipAddress');
   });
 
   it('keeps the initialisms of the Go convention', () => {
@@ -23,5 +27,6 @@ describe('go acronym casing (oagen-emitters#207)', () => {
     expect(className('Pkcework')).toBe('Pkcework');
     expect(className('Corsair')).toBe('Corsair');
     expect(className('Apiary')).toBe('Apiary');
+    expect(className('Ipsum')).toBe('Ipsum');
   });
 });
