@@ -3,6 +3,14 @@ import { methodName, propertyName, typeName } from '../../src/android/naming.js'
 import { testLabel } from '../../src/android/tests.js';
 
 describe('android acronym casing (oagen-emitters#207)', () => {
+  it('preserves two-letter initialisms without uppercasing ordinary words', () => {
+    expect(typeName('IOStream')).toBe('IOStream');
+    expect(methodName('read_io_stream')).toBe('readIOStream');
+    expect(propertyName('io_stream')).toBe('ioStream');
+    expect(methodName('get_by_id')).toBe('getById');
+    expect(propertyName('is_ok')).toBe('isOk');
+  });
+
   it('writes each acronym as a word, as the Kotlin coding conventions do', () => {
     expect(typeName('AuthenticationMFAFailed')).toBe('AuthenticationMfaFailed');
     expect(typeName('CORSOriginResponse')).toBe('CorsOriginResponse');

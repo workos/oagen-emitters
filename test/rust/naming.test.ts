@@ -3,6 +3,7 @@ import { typeName } from '../../src/rust/naming.js';
 
 describe('rust acronym casing (oagen-emitters#207)', () => {
   it('writes each acronym as a word, as the Rust API Guidelines do', () => {
+    expect(typeName('IOStream')).toBe('IoStream');
     expect(typeName('SSOProfile')).toBe('SsoProfile');
     expect(typeName('AuthenticationMfaFailed')).toBe('AuthenticationMfaFailed');
     expect(typeName('CORSOriginResponse')).toBe('CorsOriginResponse');

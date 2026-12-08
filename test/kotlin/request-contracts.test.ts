@@ -215,6 +215,60 @@ function withField(input: ApiSpec, model: string, field: string, change: { requi
 }
 
 describe('kotlin request contracts', () => {
+  it.each([
+    [true, false, true],
+    [false, true, true],
+    [false, false, false],
+    [true, true, false],
+  ])(
+    'preserves renamed parameter slots and Java overload safety (optional=%s, required=%s)',
+    (wasOptional, required, overloads) => {
+      const input: ApiSpec = {
+        ...spec,
+        models: [],
+        enums: [],
+        services: [
+          {
+            name: 'DataIntegrations',
+            operations: [
+              {
+                name: 'fetchData',
+                httpMethod: 'get',
+                path: '/pipes',
+                pathParams: [],
+                headerParams: [],
+                queryParams: [
+                  { name: 'backup_jwt_token', required, type: { kind: 'primitive', type: 'string' } },
+                  { name: 'primary_token', required: false, type: { kind: 'primitive', type: 'string' } },
+                ],
+                response: { kind: 'primitive', type: 'string' },
+                errors: [],
+                injectIdempotencyKey: false,
+              },
+            ],
+          },
+        ],
+      };
+      const ctx = context(
+        input,
+        surface({
+          'Pipes.fetchData': ['primaryToken?', `backupJWTToken${wasOptional ? '?' : ''}`, 'requestOptions?'],
+        }),
+      );
+      const code = source('Pipes', ctx);
+      expect(slots(code, 'fetchData')).toEqual([
+        'primaryToken?',
+        `backupJwtToken${required ? '' : '?'}`,
+        'requestOptions?',
+      ]);
+      expect(declaration(code, 'fetchData').includes('@JvmOverloads')).toBe(overloads);
+      expect(code).toContain('fetchData(primaryToken, backupJwtToken, requestOptions)');
+      expect(code).toContain(
+        required ? '"backup_jwt_token" to backupJwtToken' : 'params.addIfNotNull("backup_jwt_token", backupJwtToken)',
+      );
+    },
+  );
+
   it('projects union request bodies onto typed parameters and sends them, without mutating the spec', () => {
     const before = JSON.stringify(spec);
     const pipes = source('Pipes');

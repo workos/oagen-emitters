@@ -55,6 +55,50 @@ describe('preserveParameterOrder', () => {
     expect(names(result)).toEqual(['slug', 'userId', 'secret']);
   });
 
+  it('keeps slots across case-only renames without changing either input', () => {
+    const schema = params('backupOIDCToken?', 'primaryToken?', 'options?');
+    const shipped = baseline('primaryToken?', 'backupOidcToken?', 'options?');
+    const result = preserveParameterOrder(schema, shipped, options);
+    expect(names(result)).toEqual(['primaryToken?', 'backupOIDCToken?', 'options?']);
+    expect(result.pinned).toBe(true);
+    expect(schema.map((p) => p.name)).toEqual(['backupOIDCToken', 'primaryToken', 'options']);
+    expect(shipped.map((p) => p.name)).toEqual(['primaryToken', 'backupOidcToken', 'options']);
+  });
+
+  it('reserves all exact matches before matching a case-only rename', () => {
+    const result = preserveParameterOrder(params('Token?', 'token?'), baseline('TOKEN?', 'Token?'), options);
+    expect(names(result)).toEqual(['token?', 'Token?']);
+    expect(result.pinned).toBe(true);
+  });
+
+  it.each([
+    [params('Token?', 'token?'), baseline('TOKEN?')],
+    [params('Token?'), baseline('TOKEN?', 'token?')],
+  ])('does not guess when a case-only match is ambiguous', (schema, shipped) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = preserveParameterOrder(schema, shipped, options);
+      expect(result.params).toEqual(schema);
+      expect(result.pinned).toBe(false);
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('retains requiredness across a case-only rename', () => {
+    const result = preserveParameterOrder(
+      params('backupOIDCToken?', 'primaryToken'),
+      baseline('primaryToken', 'backupOidcToken'),
+      {
+        ...options,
+        makeRequired: (p) => ({ ...p, optional: false }),
+      },
+    );
+    expect(names(result)).toEqual(['primaryToken', 'backupOIDCToken']);
+    expect(result.pinned).toBe(true);
+  });
+
   it('leaves a baseline-required parameter as rendered when no makeRequired is given', () => {
     const result = preserveParameterOrder(
       params('slug', 'userId?', 'secret'),

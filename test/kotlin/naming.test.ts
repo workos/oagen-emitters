@@ -2,6 +2,14 @@ import { describe, it, expect } from 'vitest';
 import { className, methodName, propertyName } from '../../src/kotlin/naming.js';
 
 describe('kotlin acronym casing (oagen-emitters#207)', () => {
+  it('preserves two-letter initialisms without uppercasing ordinary words', () => {
+    expect(className('IOStream')).toBe('IOStream');
+    expect(methodName('read_io_stream')).toBe('readIOStream');
+    expect(propertyName('io_stream')).toBe('ioStream');
+    expect(methodName('get_by_id')).toBe('getById');
+    expect(propertyName('is_ok')).toBe('isOk');
+  });
+
   it('writes each acronym as a word, as the Kotlin coding conventions do', () => {
     // workos-kotlin had `AuthenticationMFAFailed` beside `CorsOriginResponse`.
     expect(className('AuthenticationMfaFailed')).toBe('AuthenticationMfaFailed');

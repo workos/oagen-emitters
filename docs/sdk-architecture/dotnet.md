@@ -47,9 +47,15 @@ The SDK follows a service-per-domain pattern. A static `WorkOS` entry point hold
 | Namespace      | `WorkOS`                     | —                           |
 
 An acronym is a word (`SsoConnection`, `UsesPkce`), as the .NET capitalization
-conventions ask for an acronym of three or more letters. C# has the `title` style in
+conventions ask for an acronym of three or more letters. C# has the `two-letter` style in
 `ACRONYM_STYLE` (`src/shared/naming-utils.ts`). `OAuth`, `M2M` and `WorkOS` keep their
 spelling.
+
+Recognized two-letter initialisms (`IO`, `UI`, `IP`, `OS`) stay uppercase
+(`IOStream`, `ReadIOStream`); a leading parameter word stays lowercase
+(`ioStream`). Ordinary words and abbreviations keep their casing (`GetById`,
+`IsOk`). The casing engine in `@workos/oagen` implements this rule; the shared naming
+policy selects it for C#, Kotlin and Android.
 
 ## Type Mapping
 

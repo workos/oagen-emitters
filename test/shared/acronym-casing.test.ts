@@ -110,6 +110,8 @@ describe('capitals style', () => {
     expect(toPascalCase('workos_connect')).toBe('WorkOSConnect');
     expect(toPascalCase('WorkosApiKey')).toBe('WorkOSApiKey');
     expect(toPascalCase('external_workos_id')).toBe('ExternalWorkOSId');
+    expect(toPascalCase('WorkOSJWT')).toBe('WorkOSJWT');
+    expect(toCamelCase('createWorkOSSSO')).toBe('createWorkOSSSO');
   });
 
   it('changes a full word only', () => {
@@ -159,6 +161,8 @@ describe('title style', () => {
 
   it('keeps the one spelling of a brand and of a compound', () => {
     expect(title.toPascalCase('workos_connect')).toBe('WorkOSConnect');
+    expect(title.toPascalCase('WorkOSJWT')).toBe('WorkOSJwt');
+    expect(title.toCamelCase('createWorkOSSSO')).toBe('createWorkOSSso');
     expect(title.toPascalCase('oauth_token')).toBe('OAuthToken');
     expect(title.toPascalCase('M2MApplication')).toBe('M2MApplication');
     expect(title.toCamelCase('create_m2m_application')).toBe('createM2MApplication');
@@ -207,6 +211,30 @@ describe('withBrandSpelling', () => {
   });
 });
 
+describe('two-letter initialisms', () => {
+  it.each(['android', 'dotnet', 'kotlin'] as const)('%s keeps recognized short initialisms in capitals', (language) => {
+    const casing = casingFor(language);
+    for (const initialism of ['IO', 'UI', 'IP', 'OS']) {
+      for (const word of [initialism, initialism.toLowerCase(), initialism[0] + initialism[1].toLowerCase()]) {
+        expect(casing.toPascalCase(`${word}_value`)).toBe(`${initialism}Value`);
+        expect(casing.toCamelCase(`get_${word}_value`)).toBe(`get${initialism}Value`);
+        expect(casing.toCamelCase(`${word}_value`)).toBe(`${initialism.toLowerCase()}Value`);
+      }
+      expect(casing.toPascalCase(casing.toPascalCase(`${initialism}_value`))).toBe(`${initialism}Value`);
+      expect(casing.toCamelCase(casing.toCamelCase(`get_${initialism}_value`))).toBe(`get${initialism}Value`);
+    }
+    for (const name of ['get_by_id', 'go_to_ui', 'is_ok', 'ioctl', 'ios_version']) {
+      const expected = name === 'go_to_ui' ? 'GoToUI' : toPascalCase(name);
+      expect(casing.toPascalCase(name)).toBe(expected);
+    }
+  });
+
+  it('keeps Rust short initialisms in title case', () => {
+    expect(casingFor('rust').toPascalCase('IOStream')).toBe('IoStream');
+    expect(casingFor('rust').toCamelCase('read_io_stream')).toBe('readIoStream');
+  });
+});
+
 describe('the style of each language', () => {
   it('has an entry for each emitter directory', () => {
     const emitters = readdirSync(SRC, { withFileTypes: true })
@@ -222,13 +250,13 @@ describe('the style of each language', () => {
 
   describe.each(LANGUAGES)('%s type names', (language) => {
     it.each(TYPE_NAMES)('%s', (irName, capitals, title) => {
-      const expected = ACRONYM_STYLE[language] === 'title' ? title : capitals;
+      const expected = ACRONYM_STYLE[language] === 'capitals' ? capitals : title;
       expect(TYPE_NAME[language](irName)).toBe(expected);
     });
   });
 
   it.each(Object.entries(MEMBER_NAMES))('%s method and field names', (language, names) => {
-    const titleStyle = ACRONYM_STYLE[language as SdkLanguage] === 'title';
+    const titleStyle = ACRONYM_STYLE[language as SdkLanguage] !== 'capitals';
     const pascal = PASCAL_MEMBERS.includes(language as SdkLanguage);
     const method = titleStyle ? 'createCorsOrigin' : 'createCORSOrigin';
     const field = titleStyle ? 'usesPkce' : 'usesPKCE';

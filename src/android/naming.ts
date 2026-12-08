@@ -11,7 +11,7 @@ export const { toPascalCase, toCamelCase } = casingFor('android');
  * Kotlin identifier naming, reserved-word escaping, package resolution, and
  * operation method-name resolution for the Android/Kotlin emitter.
  *
- * IR names are PascalCase; Kotlin types stay PascalCase (an acronym is a word, the `title`
+ * IR names are PascalCase; Kotlin types stay PascalCase (an acronym is a word, the `two-letter`
  * style of `ACRONYM_STYLE`), methods/properties are camelCase.
  */
 

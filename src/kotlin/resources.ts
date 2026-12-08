@@ -482,7 +482,10 @@ export function planKotlinMethod(
   // keeps it instead). Such methods make Java callers pass every argument. A
   // required-after-defaulted order the baseline itself shipped keeps the
   // overloads it shipped with.
-  const baselineOptional = new Map((ordered.pinned ? (baseline ?? []) : []).map((p) => [p.name, p.optional]));
+  // A pinned prefix has the baseline's slots, but may use new acronym casing.
+  const baselineOptional = new Map(
+    (ordered.pinned ? (baseline ?? []) : []).map((p, i) => [ordered.params[i].name, p.optional]),
+  );
   const nowRequired = (p: { name: string; optional: boolean }) => !p.optional && (baselineOptional.get(p.name) ?? true);
   const relaxedBehindDefault = (p: { name: string; optional: boolean }, i: number) =>
     p.optional && baselineOptional.get(p.name) === false && ordered.params.slice(0, i).some((q) => q.optional);

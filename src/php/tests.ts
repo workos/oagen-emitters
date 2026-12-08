@@ -38,7 +38,7 @@ import {
 } from '../shared/resolved-ops.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { buildParamNames, isRedirectEndpoint, deriveVariantFieldName } from './resources.js';
-import { baselineMethodParams } from '../shared/baseline-params.js';
+import { baselineMethodParams, matchBaselineParams } from '../shared/baseline-params.js';
 
 // Deterministic date-time seed shared by generated call args and request-body
 // assertions so the two stay in sync. TEST_DATE_TIME_WIRE is the form the
@@ -352,6 +352,26 @@ function generateClientTest(ctx: EmitterContext): string {
   return lines.join('\n');
 }
 
+/** Resolve baseline-required inputs to the current parameter spelling. */
+function requiredBaselineNames(
+  op: Operation,
+  names: ReturnType<typeof buildParamNames>,
+  baseline: ApiParam[] = [],
+): Set<string> {
+  const current = new Set([
+    ...op.pathParams.map((p) => toCamelCase(p.name)),
+    ...names.query.values(),
+    ...names.body.values(),
+    ...(op.parameterGroups ?? []).map((group) => toCamelCase(group.name)),
+    'options',
+  ]);
+  const matches = matchBaselineParams(
+    [...current].map((name) => ({ name })),
+    baseline,
+  );
+  return new Set(baseline.filter((p) => !p.optional).map((p) => matches.get(p.name)?.name ?? p.name));
+}
+
 /**
  * A test request must satisfy one branch, not an arbitrary mix of alternatives.
  * Prefer the first branch that supplies every baseline-required input.
@@ -368,7 +388,7 @@ function testRequestBodyModel(
     resolveRequestBodyModel({ ...op, requestBody }, ctx.spec.models, 'PHP'),
   );
   if (branches.length === 0) return null;
-  const required = baseline?.filter((p) => !p.optional).map((p) => p.name) ?? [];
+  const required = requiredBaselineNames(op, names, baseline);
   const otherNames = new Set([...op.pathParams.map((p) => toCamelCase(p.name)), ...names.query.values()]);
   const supplies = (model: Model | null): boolean => {
     const supplied = new Set(otherNames);
@@ -376,7 +396,7 @@ function testRequestBodyModel(
       const phpName = names.body.get(f.name);
       if (phpName) supplied.add(phpName);
     }
-    return required.every((name) => supplied.has(name));
+    return [...required].every((name) => supplied.has(name));
   };
   return branches.find(supplies) ?? branches[0];
 }
@@ -388,7 +408,6 @@ function buildTestArgs(
 ): string {
   const includeOptional = opts?.includeOptional ?? false;
   const hidden = opts?.hidden ?? new Set<string>();
-  const required = new Set(opts?.baseline?.filter((p) => !p.optional).map((p) => p.name));
   const args: string[] = [];
   const usedNames = new Set<string>();
 
@@ -403,6 +422,7 @@ function buildTestArgs(
   // Required body fields
   const mergedBody = resolveRequestBodyModel(op, ctx.spec.models, 'PHP');
   const names = buildParamNames(op, mergedBody, hidden);
+  const required = requiredBaselineNames(op, names, opts?.baseline);
   const bodyModel = testRequestBodyModel(op, ctx, opts?.baseline, hidden);
   if (bodyModel) {
     for (const f of bodyModel.fields) {

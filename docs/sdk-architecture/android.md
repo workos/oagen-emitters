@@ -174,10 +174,13 @@ matches the iOS/Kotlin/Go emitters and honors consumer `mountRules` /
 | Enum member                  | `UPPER_SNAKE_CASE` object name, raw value preserved | `enumCaseName` |
 
 - **Acronyms:** `naming.ts` gets `toPascalCase`/`toCamelCase` from `casingFor('android')`.
-  `ACRONYM_STYLE` in `src/shared/naming-utils.ts` gives Android the `title` style, as the
+  `ACRONYM_STYLE` in `src/shared/naming-utils.ts` gives Android the `two-letter` style, as the
   Kotlin coding conventions ask: an acronym is a word (`SsoProfile`, `usesPkce`). `OAuth`,
   `M2M` and `WorkOS` keep their spelling. Do not import the two functions from
   `@workos/oagen` or from the shared module.
+  Recognized two-letter initialisms (`IO`, `UI`, `IP`, `OS`) stay uppercase
+  (`IOStream`, `readIOStream`), except at the start of a camelCase name (`ioStream`).
+  Ordinary words and abbreviations stay as words (`getById`, `isOk`).
 - **Reserved words:** Kotlin keywords used as identifiers are wrapped in
   back-ticks (`` `object` ``, `` `is` ``, `` `in` ``, `` `when` ``, `` `val` ``, …).
   Note `object` **is** reserved in Kotlin (unlike Swift), and it is a common wire
