@@ -1,3 +1,4 @@
+import { goStructTag, goStringLiteral } from './strings.js';
 import type {
   Service,
   Operation,
@@ -5,6 +6,7 @@ import type {
   EmitterContext,
   GeneratedFile,
   ResolvedOperation,
+  Model,
 } from '@workos/oagen';
 import { planOperation, toSnakeCase } from '@workos/oagen';
 import { isListWrapperModel } from './models.js';
@@ -28,9 +30,12 @@ import {
   hasHiddenParams,
   collectGroupedParamNames,
   collectBodyFieldTypes,
+  groupTypeBaseName,
 } from '../shared/resolved-ops.js';
-import { lowerFirstForDoc, fieldDocComment } from '../shared/naming-utils.js';
+import { lowerFirstForDoc, fieldDocComment, avoidReservedTypeName } from '../shared/naming-utils.js';
 import { generateWrapperMethods } from './wrappers.js';
+import { CLIENT_SECRET_LOCAL, assertNoClientSecretInQuery, clientSecretLines } from './client-secret.js';
+import { operationDoc } from '../shared/operation-doc.js';
 
 /**
  * Return path params sorted by their first occurrence in the URL template.
@@ -139,17 +144,9 @@ function generateServiceFile(mountName: string, operations: Operation[], ctx: Em
   // type definitions. A group with the same name may appear in both query-param
   // and body-param contexts; the interface then carries both applyToQuery and
   // applyToBody methods.
-  const groupTypes = collectFileGroups(mountName, operations);
+  const groupTypes = collectFileGroups(mountName, operations, ctx.spec.models);
   if (groupTypes.length > 0) {
-    // Collect body field types from all operations so variant structs use the
-    // correct IR types (the parser's group-level types can fall back to string).
-    const mergedBodyFieldTypes = new Map<string, import('@workos/oagen').TypeRef>();
-    for (const op of operations) {
-      for (const [k, v] of collectBodyFieldTypes(op, ctx.spec.models)) {
-        mergedBodyFieldTypes.set(k, v);
-      }
-    }
-    lines.push(emitCollectedGroupTypes(mountName, groupTypes, mergedBodyFieldTypes));
+    lines.push(emitCollectedGroupTypes(mountName, groupTypes, reservedTypeNames(ctx)));
   }
 
   // Generate params structs and methods for each operation.
@@ -259,14 +256,39 @@ function isBodyGroup(group: import('@workos/oagen').ParameterGroup, op: Operatio
   return group.variants.every((v) => v.parameters.every((p) => !queryNames.has(p.name)));
 }
 
+/**
+ * Go type names already claimed by generated models and enums.
+ *
+ * Parameter-group type names are derived from the mount and group names, so
+ * they can land on a name a model already owns: mount `AuditLogs` + group
+ * `retention` yields `AuditLogsRetention`, which is also the struct generated
+ * for the `AuditLogsRetention` schema. Everything lands in one Go package, so
+ * that is a redeclaration error rather than a shadow — the group types have to
+ * step aside.
+ */
+export function reservedTypeNames(ctx: EmitterContext): Set<string> {
+  const reserved = new Set<string>();
+  for (const model of ctx.spec.models) reserved.add(className(model.name));
+  for (const enumDef of ctx.spec.enums) reserved.add(className(enumDef.name));
+  return reserved;
+}
+
 /** Interface type name for a parameter group (e.g. AuthorizationParentResource). */
-function groupInterfaceName(mountName: string, groupName: string): string {
-  return `${className(mountName)}${fieldName(groupName)}`;
+function groupInterfaceName(mountName: string, groupName: string, reserved: Set<string>): string {
+  return avoidReservedTypeName(`${className(mountName)}${fieldName(groupName)}`, reserved);
 }
 
 /** Variant struct type name (e.g. AuthorizationParentResourceRefByID). */
-function groupVariantTypeName(mountName: string, groupName: string, variantName: string): string {
-  return `${groupInterfaceName(mountName, groupName)}${fieldName(variantName)}`;
+export function groupVariantTypeName(
+  mountName: string,
+  groupName: string,
+  variantName: string,
+  reserved: Set<string>,
+): string {
+  return avoidReservedTypeName(
+    `${groupInterfaceName(mountName, groupName, reserved)}${fieldName(variantName)}`,
+    reserved,
+  );
 }
 
 /**
@@ -274,7 +296,7 @@ function groupVariantTypeName(mountName: string, groupName: string, variantName:
  * Strips the group name prefix when present to avoid stuttering
  * (e.g. parent_resource_id in group parent_resource -> ID).
  */
-function deriveVariantFieldName(paramName: string, groupName: string): string {
+export function deriveVariantFieldName(paramName: string, groupName: string): string {
   const prefix = groupName + '_';
   const stripped = paramName.startsWith(prefix) ? paramName.slice(prefix.length) : paramName;
   return fieldName(stripped);
@@ -282,33 +304,53 @@ function deriveVariantFieldName(paramName: string, groupName: string): string {
 
 /** Collected group metadata, merged across all operations in a file. */
 interface CollectedGroup {
+  /** Group name from the spec. Strips member field prefixes; not a type name. */
   name: string;
+  /**
+   * Base name for this group's generated interface and variant structs. Equals
+   * `name` unless two operations' declarations of the group diverge, in which
+   * case oagen qualifies it so each gets its own Go types instead of both
+   * collapsing onto one that fits only one of the operations.
+   */
+  typeBaseName: string;
   needsQuery: boolean;
   needsBody: boolean;
   /** Use the first variant set encountered (they should be identical). */
   variants: import('@workos/oagen').ParameterGroupVariant[];
+  /**
+   * Body field types from the operation that contributed this group. Captured
+   * per group rather than merged across the file: the map is keyed by wire
+   * field name, and two operations can type one field differently, so a merged
+   * map would let whichever operation is visited last decide for all of them.
+   */
+  bodyFieldTypes: Map<string, import('@workos/oagen').TypeRef>;
 }
 
 /**
  * Pre-collect all parameter groups across operations in a mount group,
- * deduplicating by group name and merging query/body usage flags.
+ * deduplicating by generated type name and merging query/body usage flags.
  */
-function collectFileGroups(mountName: string, operations: Operation[]): CollectedGroup[] {
+function collectFileGroups(mountName: string, operations: Operation[], models: Model[]): CollectedGroup[] {
   const byName = new Map<string, CollectedGroup>();
 
   for (const op of operations) {
     for (const group of op.parameterGroups ?? []) {
-      const existing = byName.get(group.name);
+      // Key on the type base name, not the group name: two operations whose
+      // declarations diverge must NOT be merged into one set of Go types.
+      const typeBaseName = groupTypeBaseName(group);
+      const existing = byName.get(typeBaseName);
       const isBody = isBodyGroup(group, op);
       if (existing) {
         if (isBody) existing.needsBody = true;
         else existing.needsQuery = true;
       } else {
-        byName.set(group.name, {
+        byName.set(typeBaseName, {
           name: group.name,
+          typeBaseName,
           needsQuery: !isBody,
           needsBody: isBody,
           variants: group.variants,
+          bodyFieldTypes: collectBodyFieldTypes(op, models),
         });
       }
     }
@@ -322,18 +364,16 @@ function collectFileGroups(mountName: string, operations: Operation[]): Collecte
  * collected parameter groups in a file. Groups used in query contexts get
  * applyToQuery; body contexts get applyToBody; groups used in both get both.
  */
-function emitCollectedGroupTypes(
-  mountName: string,
-  groups: CollectedGroup[],
-  bodyFieldTypes: Map<string, import('@workos/oagen').TypeRef>,
-): string {
+function emitCollectedGroupTypes(mountName: string, groups: CollectedGroup[], reserved: Set<string>): string {
   const lines: string[] = [];
 
   for (const group of groups) {
-    const ifaceName = groupInterfaceName(mountName, group.name);
+    const ifaceName = groupInterfaceName(mountName, group.typeBaseName, reserved);
     const markerMethod = `is${ifaceName}`;
 
-    const variantNames = group.variants.map((v) => groupVariantTypeName(mountName, group.name, v.name));
+    const variantNames = group.variants.map((v) =>
+      groupVariantTypeName(mountName, group.typeBaseName, v.name, reserved),
+    );
     lines.push(`// ${ifaceName} is one of:`);
     for (const vn of variantNames) {
       lines.push(`//   - ${vn}`);
@@ -350,7 +390,7 @@ function emitCollectedGroupTypes(
     lines.push('');
 
     for (const variant of group.variants) {
-      const typeName = groupVariantTypeName(mountName, group.name, variant.name);
+      const typeName = groupVariantTypeName(mountName, group.typeBaseName, variant.name, reserved);
 
       // Members named in optionalParameters may be omitted when this variant is
       // used: they become pointer fields (Go's optional convention) and trail
@@ -362,7 +402,7 @@ function emitCollectedGroupTypes(
       ];
       const members = orderedParams.map((param) => {
         const goField = deriveVariantFieldName(param.name, group.name);
-        const baseType = mapTypeRefValue(bodyFieldTypes.get(param.name) ?? param.type);
+        const baseType = mapTypeRefValue(group.bodyFieldTypes.get(param.name) ?? param.type);
         const isOptional = optionalNames.has(param.name);
         const goType = isOptional ? makeOptional(baseType) : baseType;
         // makeOptional leaves already-nil-able types (slices, maps, model
@@ -383,7 +423,7 @@ function emitCollectedGroupTypes(
       if (group.needsQuery) {
         lines.push(`func (p ${typeName}) applyToQuery(v url.Values) {`);
         for (const { param, goField, isOptional, valueExpr } of members) {
-          const setLine = `v.Set("${param.name}", ${formatQueryValue(valueExpr, param.type)})`;
+          const setLine = `v.Set(${goStringLiteral(param.name)}, ${formatQueryValue(valueExpr, param.type)})`;
           if (isOptional) {
             lines.push(`\tif p.${goField} != nil {`);
             lines.push(`\t\t${setLine}`);
@@ -400,10 +440,10 @@ function emitCollectedGroupTypes(
         for (const { param, goField, isOptional, valueExpr } of members) {
           if (isOptional) {
             lines.push(`\tif p.${goField} != nil {`);
-            lines.push(`\t\tm["${param.name}"] = ${valueExpr}`);
+            lines.push(`\t\tm[${goStringLiteral(param.name)}] = ${valueExpr}`);
             lines.push('\t}');
           } else {
-            lines.push(`\tm["${param.name}"] = ${valueExpr}`);
+            lines.push(`\tm[${goStringLiteral(param.name)}] = ${valueExpr}`);
           }
         }
         lines.push('}');
@@ -472,12 +512,11 @@ function generateParamsStruct(
         if (!field.required && field.type.kind === 'nullable') clearableBodyFieldNames.push(field.name);
         const isOptional = !field.required;
         const goType = isOptional ? makeOptional(mapTypeRef(field.type)) : mapTypeRef(field.type);
-        const jsonTag = field.required ? `json:"${field.name}"` : `json:"${field.name},omitempty"`;
+        const jsonTag = field.name + (field.required ? '' : ',omitempty');
         // Body fields are JSON-marshaled into the request body. Emit `url:"-"`
         // so go-querystring's default field-name fallback doesn't also place
         // them in the URL — important when the spec duplicates a field as both
         // body and query param (e.g. /sso/token's `code`).
-        const urlTag = ' url:"-"';
         if (field.description) {
           const fdLines = field.description.split('\n').filter((l) => l.trim());
           lines.push(`\t// ${fieldDocComment(goField, fdLines[0])}`);
@@ -489,7 +528,7 @@ function generateParamsStruct(
           if (field.description) lines.push(`\t//`);
           lines.push(`\t// Deprecated: this field is deprecated.`);
         }
-        lines.push(`\t${goField} ${goType} \`${jsonTag}${urlTag}\``);
+        lines.push(`\t${goField} ${goType} ${goStructTag({ json: jsonTag, url: '-' })}`);
       }
     }
   } else if (hasBody) {
@@ -519,8 +558,7 @@ function generateParamsStruct(
     const isOptional = !param.required;
     const paramType = mapQueryParamType(param.name, param.type);
     const goType = isOptional ? makeOptional(paramType) : paramType;
-    const urlTag = param.required ? `url:"${param.name}"` : `url:"${param.name},omitempty"`;
-    const jsonTag = 'json:"-"';
+    const urlTag = param.name + (param.required ? '' : ',omitempty');
     if (param.description) {
       const pdLines = param.description.split('\n').filter((l) => l.trim());
       lines.push(`\t// ${fieldDocComment(goField, pdLines[0])}`);
@@ -537,13 +575,13 @@ function generateParamsStruct(
       if (param.description || param.default != null) lines.push(`\t//`);
       lines.push(`\t// Deprecated: this parameter is deprecated.`);
     }
-    lines.push(`\t${goField} ${goType} \`${urlTag} ${jsonTag}\``);
+    lines.push(`\t${goField} ${goType} ${goStructTag({ url: urlTag, json: '-' })}`);
   }
 
   // Parameter group fields (sum-type interfaces, serialized via applyToQuery)
   for (const group of op.parameterGroups ?? []) {
     const goField = fieldName(group.name);
-    const goType = groupInterfaceName(mountName, group.name);
+    const goType = groupInterfaceName(mountName, groupTypeBaseName(group), reservedTypeNames(ctx));
     if (group.optional) {
       lines.push(`\t// ${goField} optionally identifies the ${group.name.replace(/_/g, ' ')}.`);
     } else {
@@ -595,7 +633,7 @@ function generateParamsStruct(
     }
     if (hasNullFields) {
       lines.push('\tnullable := map[string]bool{');
-      for (const name of clearableBodyFieldNames) lines.push(`\t\t"${name}": true,`);
+      for (const name of clearableBodyFieldNames) lines.push(`\t\t${goStringLiteral(name)}: true,`);
       lines.push('\t}');
       lines.push('\tfor _, f := range p.NullFields {');
       lines.push('\t\tif !nullable[f] {');
@@ -679,8 +717,9 @@ function generateMethod(
   }
 
   // Build godoc -- wrap multi-line descriptions in // comments
-  if (op.description) {
-    const descLines = op.description.split('\n').filter((l) => l.trim());
+  const doc = operationDoc(op);
+  if (doc) {
+    const descLines = doc.split('\n').filter((l) => l.trim());
     lines.push(`// ${godocSummary(method, descLines[0])}`);
     for (let i = 1; i < descLines.length; i++) {
       lines.push(`// ${descLines[i].trim()}`);
@@ -689,7 +728,9 @@ function generateMethod(
   for (const p of op.pathParams) {
     if (p.deprecated) {
       lines.push(`//`);
-      lines.push(`// Deprecated parameter ${fieldName(p.name)}${p.description ? ': ' + p.description : '.'}`);
+      lines.push(
+        `// Deprecated parameter ${fieldName(p.name)}${p.description ? ': ' + p.description.replace(/\n/g, '\n// ') : '.'}`,
+      );
     }
   }
   if (op.deprecated) {
@@ -712,6 +753,9 @@ function generateMethod(
 
   // Build path
   const pathExpr = buildPathExpr(op);
+
+  // Inferred fields of a URL builder or a GET go into the query string.
+  if (isUrlBuilder || isGet) assertNoClientSecretInQuery(getOpInferFromClient(resolvedOp), method);
 
   // URL-builder ops construct the URL client-side and return it without
   // performing any HTTP I/O.
@@ -754,7 +798,7 @@ function generateMethod(
     );
   } else if (isPaginated && op.pagination) {
     const itemType = resolveIteratorItemType(op.pagination.itemType, _ctx);
-    const dataPath = op.pagination.dataPath ? `"${op.pagination.dataPath}"` : `"data"`;
+    const dataPath = op.pagination.dataPath ? `${goStringLiteral(op.pagination.dataPath)}` : `"data"`;
     const cursorParam = '"after"';
     lines.push(
       `\treturn newIterator[${itemType}](ctx, s.client, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${hasVisibleQueryParams ? 'params' : 'nil'}, ${cursorParam}, ${dataPath}, opts, ${paginationDefaultsLiteral(op)})`,
@@ -800,18 +844,21 @@ function generateMethod(
 
 /** Convert a JS value to a Go literal. */
 function goLiteral(value: string | number | boolean): string {
-  if (typeof value === 'string') return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  if (typeof value === 'string') return goStringLiteral(value);
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   return String(value);
 }
 
-/** Get the Go expression for reading a client config field. */
+/**
+ * Get the Go expression for reading a client config field. `client_secret` is
+ * the local that `clientSecretLines` declares, never a field of the client.
+ */
 function clientFieldExpression(field: string): string {
   switch (field) {
     case 'client_id':
       return 's.client.clientID';
     case 'client_secret':
-      return 's.client.apiKey';
+      return CLIENT_SECRET_LOCAL;
     default:
       return `s.client.${lowerFirst(fieldName(field))}`;
   }
@@ -840,14 +887,14 @@ function emitGetWithHiddenParams(
 
   // Inject constant defaults
   for (const [key, value] of Object.entries(getOpDefaults(resolvedOp))) {
-    lines.push(`\tquery.Set("${key}", ${goLiteralForQuery(value as string | number | boolean)})`);
+    lines.push(`\tquery.Set(${goStringLiteral(key)}, ${goLiteralForQuery(value as string | number | boolean)})`);
   }
 
   // Inject inferred fields from client config
   for (const field of getOpInferFromClient(resolvedOp)) {
     const expr = clientFieldExpression(field);
     lines.push(`\tif ${expr} != "" {`);
-    lines.push(`\t\tquery.Set("${field}", ${expr})`);
+    lines.push(`\t\tquery.Set(${goStringLiteral(field)}, ${expr})`);
     lines.push('\t}');
   }
 
@@ -863,23 +910,27 @@ function emitGetWithHiddenParams(
         // Maps use bracket encoding: param[key]=value
         if (param.required) {
           lines.push(`\tfor k, v := range params.${goField} {`);
-          lines.push(`\t\tquery.Set(fmt.Sprintf("${param.name}[%s]", k), fmt.Sprintf("%v", v))`);
+          lines.push(
+            `\t\tquery.Set(fmt.Sprintf(${goStringLiteral(`${param.name.replace(/%/g, '%%')}[%s]`)}, k), fmt.Sprintf("%v", v))`,
+          );
           lines.push('\t}');
         } else {
           lines.push(`\tif params.${goField} != nil {`);
           lines.push(`\t\tfor k, v := range params.${goField} {`);
-          lines.push(`\t\t\tquery.Set(fmt.Sprintf("${param.name}[%s]", k), fmt.Sprintf("%v", v))`);
+          lines.push(
+            `\t\t\tquery.Set(fmt.Sprintf(${goStringLiteral(`${param.name.replace(/%/g, '%%')}[%s]`)}, k), fmt.Sprintf("%v", v))`,
+          );
           lines.push('\t\t}');
           lines.push('\t}');
         }
       } else if (param.required) {
-        lines.push(`\tquery.Set("${param.name}", ${formatQueryValue(`params.${goField}`, param.type)})`);
+        lines.push(`\tquery.Set(${goStringLiteral(param.name)}, ${formatQueryValue(`params.${goField}`, param.type)})`);
       } else {
         // Slices are reference types in Go -- nil-able without pointer wrapping
         const isRefType = param.type.kind === 'array';
         const valueExpr = isRefType ? `params.${goField}` : `*params.${goField}`;
         lines.push(`\tif params.${goField} != nil {`);
-        lines.push(`\t\tquery.Set("${param.name}", ${formatQueryValue(valueExpr, param.type)})`);
+        lines.push(`\t\tquery.Set(${goStringLiteral(param.name)}, ${formatQueryValue(valueExpr, param.type)})`);
         lines.push('\t}');
       }
     }
@@ -896,7 +947,7 @@ function emitGetWithHiddenParams(
   // Make the request with query as the 4th arg
   if (isPaginated && op.pagination) {
     const itemType = resolveIteratorItemType(op.pagination.itemType, ctx);
-    const dataPath = op.pagination.dataPath ? `"${op.pagination.dataPath}"` : `"data"`;
+    const dataPath = op.pagination.dataPath ? `${goStringLiteral(op.pagination.dataPath)}` : `"data"`;
     const cursorParam = '"after"';
     lines.push(
       `\treturn newIterator[${itemType}](ctx, s.client, "GET", ${pathExpr}, query, ${cursorParam}, ${dataPath}, opts, ${paginationDefaultsLiteral(op)})`,
@@ -945,14 +996,14 @@ function emitUrlBuilderMethod(
 
   // Inject constant defaults (e.g., response_type=code)
   for (const [key, value] of Object.entries(getOpDefaults(resolvedOp))) {
-    lines.push(`\tquery.Set("${key}", ${goLiteralForQuery(value as string | number | boolean)})`);
+    lines.push(`\tquery.Set(${goStringLiteral(key)}, ${goLiteralForQuery(value as string | number | boolean)})`);
   }
 
   // Inject inferred fields from client config (e.g., client_id)
   for (const field of getOpInferFromClient(resolvedOp)) {
     const expr = clientFieldExpression(field);
     lines.push(`\tif ${expr} != "" {`);
-    lines.push(`\t\tquery.Set("${field}", ${expr})`);
+    lines.push(`\t\tquery.Set(${goStringLiteral(field)}, ${expr})`);
     lines.push('\t}');
   }
 
@@ -965,22 +1016,26 @@ function emitUrlBuilderMethod(
       if (isMap) {
         if (param.required) {
           lines.push(`\tfor k, v := range params.${goField} {`);
-          lines.push(`\t\tquery.Set(fmt.Sprintf("${param.name}[%s]", k), fmt.Sprintf("%v", v))`);
+          lines.push(
+            `\t\tquery.Set(fmt.Sprintf(${goStringLiteral(`${param.name.replace(/%/g, '%%')}[%s]`)}, k), fmt.Sprintf("%v", v))`,
+          );
           lines.push('\t}');
         } else {
           lines.push(`\tif params.${goField} != nil {`);
           lines.push(`\t\tfor k, v := range params.${goField} {`);
-          lines.push(`\t\t\tquery.Set(fmt.Sprintf("${param.name}[%s]", k), fmt.Sprintf("%v", v))`);
+          lines.push(
+            `\t\t\tquery.Set(fmt.Sprintf(${goStringLiteral(`${param.name.replace(/%/g, '%%')}[%s]`)}, k), fmt.Sprintf("%v", v))`,
+          );
           lines.push('\t\t}');
           lines.push('\t}');
         }
       } else if (param.required) {
-        lines.push(`\tquery.Set("${param.name}", ${formatQueryValue(`params.${goField}`, param.type)})`);
+        lines.push(`\tquery.Set(${goStringLiteral(param.name)}, ${formatQueryValue(`params.${goField}`, param.type)})`);
       } else {
         const isRefType = param.type.kind === 'array';
         const valueExpr = isRefType ? `params.${goField}` : `*params.${goField}`;
         lines.push(`\tif params.${goField} != nil {`);
-        lines.push(`\t\tquery.Set("${param.name}", ${formatQueryValue(valueExpr, param.type)})`);
+        lines.push(`\t\tquery.Set(${goStringLiteral(param.name)}, ${formatQueryValue(valueExpr, param.type)})`);
         lines.push('\t}');
       }
     }
@@ -1017,7 +1072,7 @@ function emitHiddenParamsBodyStruct(
   for (const [key, value] of Object.entries(getOpDefaults(resolvedOp))) {
     const goField = fieldName(key);
     const goType = typeof value === 'boolean' ? 'bool' : typeof value === 'number' ? 'int' : 'string';
-    lines.push(`\t${goField} ${goType} \`json:"${key}"\``);
+    lines.push(`\t${goField} ${goType} ${goStructTag({ json: key })}`);
   }
 
   // Required exposed body fields
@@ -1030,14 +1085,14 @@ function emitHiddenParamsBodyStruct(
       // Domain struct field; the json tag below keeps deriving from field.name.
       const goField = domainFieldName(field);
       const goType = mapTypeRef(field.type);
-      lines.push(`\t${goField} ${goType} \`json:"${field.name}"\``);
+      lines.push(`\t${goField} ${goType} ${goStructTag({ json: field.name })}`);
     }
   }
 
   // Inferred fields from client config (omitempty drops empty strings)
   for (const inferred of getOpInferFromClient(resolvedOp)) {
     const goField = fieldName(inferred);
-    lines.push(`\t${goField} string \`json:"${inferred},omitempty"\``);
+    lines.push(`\t${goField} string ${goStructTag({ json: inferred + ',omitempty' })}`);
   }
 
   // Optional exposed body fields (pointer/slice/map + omitempty)
@@ -1050,7 +1105,7 @@ function emitHiddenParamsBodyStruct(
       // Domain struct field; the json tag below keeps deriving from field.name.
       const goField = domainFieldName(field);
       const goType = makeOptional(mapTypeRef(field.type));
-      lines.push(`\t${goField} ${goType} \`json:"${field.name},omitempty"\``);
+      lines.push(`\t${goField} ${goType} ${goStructTag({ json: field.name + ',omitempty' })}`);
       if (field.type.kind === 'nullable') clearableBodyFieldNames.push(field.name);
     }
   }
@@ -1080,7 +1135,7 @@ function emitHiddenParamsBodyStruct(
     lines.push('\t\treturn nil, err');
     lines.push('\t}');
     lines.push('\tnullable := map[string]bool{');
-    for (const name of clearableBodyFieldNames) lines.push(`\t\t"${name}": true,`);
+    for (const name of clearableBodyFieldNames) lines.push(`\t\t${goStringLiteral(name)}: true,`);
     lines.push('\t}');
     lines.push('\tfor _, f := range b.NullFields {');
     lines.push('\t\tif !nullable[f] {');
@@ -1114,6 +1169,9 @@ function emitBodyWithHiddenParams(
 ): void {
   const hidden = buildHiddenParams(resolvedOp);
   const bodyType = hiddenParamsBodyStructName(method);
+  // The client-secret accessor returns an error, so once it has been called
+  // `err` is declared and the request below assigns to it instead.
+  const errAssign = getOpInferFromClient(resolvedOp).includes('client_secret') ? '=' : ':=';
 
   const bodyModel =
     op.requestBody?.kind === 'model'
@@ -1142,6 +1200,9 @@ function emitBodyWithHiddenParams(
   // Inferred fields from client config — omitempty drops empty values
   for (const inferred of getOpInferFromClient(resolvedOp)) {
     const goField = fieldName(inferred);
+    if (inferred === 'client_secret') {
+      lines.push(...clientSecretLines(method, !isDelete && plan.responseModelName ? 'nil, err' : 'err'));
+    }
     lines.push(`\tbody.${goField} = ${clientFieldExpression(inferred)}`);
   }
 
@@ -1173,7 +1234,7 @@ function emitBodyWithHiddenParams(
   // Make the request
   if (isDelete) {
     lines.push(
-      `\t_, err := s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${queryArg}, body, nil, opts)`,
+      `\t_, err ${errAssign} s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${queryArg}, body, nil, opts)`,
     );
     lines.push('\treturn err');
   } else if (plan.responseModelName) {
@@ -1181,7 +1242,7 @@ function emitBodyWithHiddenParams(
     if (isArrayResponse) {
       lines.push(`\tvar result []${respType}`);
       lines.push(
-        `\t_, err := s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${queryArg}, body, &result, opts)`,
+        `\t_, err ${errAssign} s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${queryArg}, body, &result, opts)`,
       );
       lines.push('\tif err != nil {');
       lines.push('\t\treturn nil, err');
@@ -1190,7 +1251,7 @@ function emitBodyWithHiddenParams(
     } else {
       lines.push(`\tvar result ${respType}`);
       lines.push(
-        `\t_, err := s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${queryArg}, body, &result, opts)`,
+        `\t_, err ${errAssign} s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${queryArg}, body, &result, opts)`,
       );
       lines.push('\tif err != nil {');
       lines.push('\t\treturn nil, err');
@@ -1199,7 +1260,7 @@ function emitBodyWithHiddenParams(
     }
   } else {
     lines.push(
-      `\t_, err := s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${queryArg}, body, nil, opts)`,
+      `\t_, err ${errAssign} s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, ${queryArg}, body, nil, opts)`,
     );
     lines.push('\treturn err');
   }
@@ -1207,7 +1268,7 @@ function emitBodyWithHiddenParams(
 
 /** Format a Go value as a string for url.Values.Set(). */
 function goLiteralForQuery(value: string | number | boolean): string {
-  if (typeof value === 'string') return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  if (typeof value === 'string') return goStringLiteral(value);
   if (typeof value === 'boolean') return value ? `"true"` : `"false"`;
   return `fmt.Sprintf("%v", ${String(value)})`;
 }
@@ -1283,14 +1344,14 @@ function bodyArgument(op: Operation): string {
   return 'params.Body';
 }
 
-function mapQueryParamType(name: string, type: import('@workos/oagen').TypeRef): string {
+export function mapQueryParamType(name: string, type: import('@workos/oagen').TypeRef): string {
   if (name === 'limit' && type.kind === 'primitive' && (type.type === 'integer' || type.type === 'number')) {
     return 'int';
   }
   return mapTypeRef(type);
 }
 
-function makeOptional(goType: string): string {
+export function makeOptional(goType: string): string {
   if (goType.startsWith('*') || goType.startsWith('[]') || goType.startsWith('map[')) {
     return goType;
   }
@@ -1370,7 +1431,7 @@ function paginationDefaultsLiteral(op: Operation): string {
   for (const name of PAGINATION_DEFAULTS) {
     const param = op.queryParams.find((qp) => qp.name === name);
     if (param?.default != null) {
-      entries.push(`"${name}": "${param.default}"`);
+      entries.push(`${goStringLiteral(name)}: ${goStringLiteral(String(param.default))}`);
     }
   }
   if (entries.length === 0) return 'nil';

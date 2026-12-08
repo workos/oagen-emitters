@@ -1,9 +1,18 @@
-import type { Enum, EmitterContext, GeneratedFile, Service } from '@workos/oagen';
+import type { Enum, EnumValue, EmitterContext, GeneratedFile, Service } from '@workos/oagen';
 import { walkTypeRef } from '@workos/oagen';
-import { className, deprecationMessage, escapeCsAttributeString, humanize } from './naming.js';
+import {
+  className,
+  csLiteral,
+  csTypeName,
+  escapeCsAttributeString,
+  escapeXml,
+  humanize,
+  primeReservedTypeNames,
+} from './naming.js';
+import { deprecationMessage } from '../shared/deprecation.js';
 import { setEnumAliases, setSingleValueEnumNames } from './type-map.js';
 import { enrichModelsFromSpec } from '../shared/model-utils.js';
-import { isEnumInScope } from '../shared/resolved-ops.js';
+import { isEnumInScope, declaredParams } from '../shared/resolved-ops.js';
 
 /**
  * Generate C# enum definitions from IR Enum definitions.
@@ -13,6 +22,7 @@ import { isEnumInScope } from '../shared/resolved-ops.js';
  * by `mapTypeRef` via `setEnumAliases`.
  */
 export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile[] {
+  primeReservedTypeNames(ctx.spec);
   if (enums.length === 0) return [];
 
   // Publish the alias map + single-value enum set so model/options/wrapper
@@ -30,7 +40,7 @@ export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile
   const files: GeneratedFile[] = [];
 
   for (const enumDef of enums) {
-    const typeName = className(enumDef.name);
+    const typeName = csTypeName(enumDef.name);
 
     // Skip duplicate enums — their references are retargeted to the canonical.
     if (aliasOf.has(enumDef.name)) continue;
@@ -47,17 +57,6 @@ export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile
       referencedEnums.has(enumDef.name) ||
       [...aliasOf.entries()].some(([alias, canon]) => canon === enumDef.name && referencedEnums.has(alias));
     if (!isReferenced) continue;
-
-    // Deduplicate values
-    const seenValues = new Set<string>();
-    const uniqueValues: typeof enumDef.values = [];
-    for (const v of enumDef.values) {
-      const vs = String(v.value);
-      if (!seenValues.has(vs)) {
-        seenValues.add(vs);
-        uniqueValues.push(v);
-      }
-    }
 
     const lines: string[] = [];
     lines.push(`namespace ${ctx.namespacePascal}`);
@@ -76,52 +75,28 @@ export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile
     // ordinal 0 so `default(EnumType)` returns that variant. Other members
     // get explicit ascending ordinals, and the Unknown sentinel is pushed
     // to a high explicit ordinal (99) so it never sits at 0.
-    const defaultMatch =
-      enumDef.default !== undefined ? uniqueValues.find((v) => v.value === enumDef.default) : undefined;
+    const { defaultMatch, orderedValues } = orderEnumValues(enumDef);
 
-    const orderedValues = defaultMatch
-      ? [defaultMatch, ...uniqueValues.filter((v) => v !== defaultMatch)]
-      : uniqueValues;
-
-    const usedNames = new Set<string>();
-    const usedWireValues = new Set<string>();
-
-    if (defaultMatch) {
-      // Reserve the sentinel name and wire value so spec values that collide
-      // with "unknown"/Unknown still get the existing skip/dedup behavior.
-      usedNames.add('Unknown');
-      usedWireValues.add('unknown');
-    } else {
+    if (!defaultMatch) {
       // Existing behavior: Unknown sentinel at ordinal 0.
       lines.push(`        [EnumMember(Value = "unknown")]`);
       lines.push(`        Unknown,`);
       lines.push('');
-      usedNames.add('Unknown');
-      usedWireValues.add('unknown');
     }
 
-    for (let i = 0; i < orderedValues.length; i++) {
-      const v = orderedValues[i];
-      // Skip values whose wire representation collides with the sentinel
-      if (usedWireValues.has(String(v.value))) continue;
-      usedWireValues.add(String(v.value));
-      let memberName = className(String(v.value));
-      // Avoid collision with the type itself or previously used names
-      if (memberName === typeName || usedNames.has(memberName)) {
-        let suffix = 2;
-        while (usedNames.has(`${memberName}${suffix}`)) suffix++;
-        memberName = `${memberName}${suffix}`;
-      }
-      usedNames.add(memberName);
-
+    for (const { value: v, index: i, memberName } of enumMembers(orderedValues, typeName)) {
       if (v.description) {
+        // StyleCop SA1514: a documentation header is preceded by a blank line
+        // unless it opens the enum body. Undocumented members stay packed.
+        const previous = lines[lines.length - 1];
+        if (previous !== '' && previous !== '    {') lines.push('');
         lines.push(`        /// <summary>${escapeXml(v.description)}</summary>`);
       }
       if (v.deprecated) {
         const msg = escapeCsAttributeString(deprecationMessage(v.description, 'value'));
         lines.push(`        [System.Obsolete("${msg}")]`);
       }
-      lines.push(`        [EnumMember(Value = "${v.value}")]`);
+      lines.push(`        [EnumMember(Value = ${csLiteral(String(v.value))})]`);
       // Explicit ordinals only when we promoted a default to position 0.
       const ordinal = defaultMatch ? ` = ${i}` : '';
       lines.push(`        ${memberName}${ordinal},`);
@@ -138,8 +113,12 @@ export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile
 
     // FR-1.4: write the per-enum FILE only when in scope. .NET uses a flat
     // Enums/ directory with C# namespaces (no barrel/index), so an
-    // out-of-scope enum left untouched on disk stays referenceable.
-    if (isEnumInScope(enumDef.name, ctx)) {
+    // out-of-scope enum left untouched on disk stays referenceable. An in-scope
+    // alias's references are rewritten to this canonical, so write it then too.
+    const canonicalInScope =
+      isEnumInScope(enumDef.name, ctx) ||
+      [...aliasOf].some(([alias, canonical]) => canonical === enumDef.name && isEnumInScope(alias, ctx));
+    if (canonicalInScope) {
       files.push({
         path: `Enums/${typeName}.cs`,
         content: lines.join('\n'),
@@ -151,8 +130,74 @@ export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile
   return files;
 }
 
-function escapeXml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/**
+ * An enum's distinct values in declaration order, with the spec default (when
+ * it names a value) moved first so `default(EnumType)` returns it.
+ */
+function orderEnumValues(enumDef: Enum): { defaultMatch?: EnumValue; orderedValues: EnumValue[] } {
+  // Deduplicate values
+  const seenValues = new Set<string>();
+  const uniqueValues: EnumValue[] = [];
+  for (const v of enumDef.values) {
+    const vs = String(v.value);
+    if (!seenValues.has(vs)) {
+      seenValues.add(vs);
+      uniqueValues.push(v);
+    }
+  }
+  const defaultMatch =
+    enumDef.default !== undefined ? uniqueValues.find((v) => v.value === enumDef.default) : undefined;
+  const orderedValues = defaultMatch ? [defaultMatch, ...uniqueValues.filter((v) => v !== defaultMatch)] : uniqueValues;
+  return { defaultMatch, orderedValues };
+}
+
+/**
+ * The members an enum declares after its `Unknown` sentinel: each value's C#
+ * name and its position in `orderedValues` (its ordinal when the default was
+ * promoted).
+ */
+function enumMembers(
+  orderedValues: EnumValue[],
+  typeName: string,
+): { value: EnumValue; index: number; memberName: string }[] {
+  // Reserve the sentinel name and wire value so spec values that collide
+  // with "unknown"/Unknown still get the existing skip/dedup behavior.
+  const usedNames = new Set<string>(['Unknown']);
+  const usedWireValues = new Set<string>(['unknown']);
+  const members: { value: EnumValue; index: number; memberName: string }[] = [];
+  for (let i = 0; i < orderedValues.length; i++) {
+    const v = orderedValues[i]!;
+    // Skip values whose wire representation collides with the sentinel
+    if (usedWireValues.has(String(v.value))) continue;
+    usedWireValues.add(String(v.value));
+    let memberName = className(String(v.value));
+    // C# identifiers cannot start with a digit (e.g. wire value "1_MONTH"
+    // pascal-cases to "1Month"); EnumMember keeps the wire value intact.
+    if (/^[0-9]/.test(memberName)) memberName = `Value${memberName}`;
+    // Avoid collision with the type itself or previously used names
+    if (memberName === typeName || usedNames.has(memberName)) {
+      let suffix = 2;
+      while (usedNames.has(`${memberName}${suffix}`)) suffix++;
+      memberName = `${memberName}${suffix}`;
+    }
+    usedNames.add(memberName);
+    members.push({ value: v, index: i, memberName });
+  }
+  return members;
+}
+
+/**
+ * The C# member that represents wire value `value` of `enumDef`, as the
+ * generated enum declares it, or undefined when the enum has no such value.
+ */
+export function enumMemberName(enumDef: Enum, value: unknown): string | undefined {
+  // Every generated enum declares the `Unknown` sentinel for wire value `unknown`.
+  if (String(value) === 'unknown') return 'Unknown';
+  const typeName = csTypeName(enumDef.name);
+  const member = enumMembers(orderEnumValues(enumDef).orderedValues, typeName).find(
+    (m) => String(m.value.value) === String(value),
+  );
+  return member?.memberName;
 }
 
 /**
@@ -314,7 +359,7 @@ function collectReferencedEnumNames(ctx: EmitterContext): Set<string> {
     for (const op of service.operations) {
       if (op.requestBody) collect(op.requestBody);
       if (op.response) collect(op.response);
-      for (const p of [...op.pathParams, ...op.queryParams, ...op.headerParams, ...(op.cookieParams ?? [])]) {
+      for (const p of declaredParams(op)) {
         collect(p.type);
       }
     }
@@ -325,7 +370,7 @@ function collectReferencedEnumNames(ctx: EmitterContext): Set<string> {
 /** Get the canonical enum name if the given enum is an alias. */
 export function resolveEnumName(name: string, enums: Enum[]): string {
   const aliasOf = collectEnumAliasOf(enums);
-  return aliasOf.get(name) ? className(aliasOf.get(name)!) : className(name);
+  return aliasOf.get(name) ? csTypeName(aliasOf.get(name)!) : csTypeName(name);
 }
 
 export function assignEnumsToServices(enums: Enum[], services: Service[]): Map<string, string> {
@@ -340,7 +385,7 @@ export function assignEnumsToServices(enums: Enum[], services: Service[]): Map<s
       };
       if (op.requestBody) collect(op.requestBody);
       collect(op.response);
-      for (const p of [...op.pathParams, ...op.queryParams, ...op.headerParams, ...(op.cookieParams ?? [])]) {
+      for (const p of declaredParams(op)) {
         collect(p.type);
       }
       for (const name of refs) {

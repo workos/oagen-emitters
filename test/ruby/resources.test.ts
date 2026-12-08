@@ -172,6 +172,173 @@ describe('ruby/resources', () => {
     expect(content).not.toContain("'external_id' => external_id");
   });
 
+  it.each([
+    ['updateDataIntegrationApiKey', 'secret'],
+    ['updateDataIntegrationClientCredentials', 'client_secret'],
+    ['authorizeDataIntegration', undefined],
+  ])('exposes every Pipes request variant in the RBI for %s', (name, credential) => {
+    const common: Model['fields'] = [
+      { name: 'user_id', type: { kind: 'primitive', type: 'string' }, required: true },
+      {
+        name: 'account_display_name',
+        type: { kind: 'nullable', inner: { kind: 'primitive', type: 'string' } },
+        required: false,
+      },
+      ...(credential
+        ? [{ name: credential, type: { kind: 'primitive', type: 'string' } as const, required: true }]
+        : []),
+    ];
+    const selector: Model['fields'] = [
+      { name: 'connected_account_id', type: { kind: 'primitive', type: 'string' }, required: true },
+    ];
+    const models: Model[] = [
+      { name: 'CompatibilityRequest', fields: common },
+      {
+        name: 'ReauthorizeRequest',
+        fields: [
+          ...common,
+          { name: 'connection_intent', type: { kind: 'literal', value: 'reauthorize' }, required: true },
+          ...selector,
+        ],
+      },
+      {
+        name: 'OtherRequest',
+        fields: credential
+          ? [...common, ...selector]
+          : [...common, { name: 'connection_intent', type: { kind: 'literal', value: 'add' }, required: true }],
+      },
+    ];
+    const services: Service[] = [
+      {
+        name: 'Pipes',
+        operations: [
+          makeOp({
+            name,
+            httpMethod: credential ? 'put' : 'post',
+            path: '/data-integrations/{slug}',
+            pathParams: [{ name: 'slug', type: { kind: 'primitive', type: 'string' }, required: true }],
+            requestBody: {
+              kind: 'union',
+              compositionKind: 'oneOf',
+              variants: models.map((m) => ({ kind: 'model', name: m.name })),
+            },
+          }),
+        ],
+      },
+    ];
+    const spec = makeSpec(services, models);
+    const ctx = makeCtx(spec);
+    const rbi = generateRbiFiles(spec, ctx).find((f) => f.path === 'rbi/workos/pipes.rbi')!.content;
+    const runtime = generateResources(services, ctx)[0].content;
+
+    expect(rbi).toContain('connection_intent: T.nilable(String)');
+    expect(rbi).toContain('connected_account_id: T.nilable(String)');
+    expect(rbi).toContain(
+      `def ${toSnakeCase(name)}(slug:, user_id:, ${credential ? `${credential}:, ` : ''}` +
+        'account_display_name: nil, connection_intent: nil, connected_account_id: nil, request_options: {}); end',
+    );
+    expect(runtime).toContain('connection_intent: nil');
+    expect(runtime).toContain('connected_account_id: nil');
+    expect(runtime).toContain("'connection_intent' => connection_intent");
+    expect(runtime).toContain("'connected_account_id' => connected_account_id");
+    expect(runtime).toContain(
+      "body['account_display_name'] = account_display_name unless account_display_name.equal?(WorkOS::OMIT)",
+    );
+    expect(runtime).not.toContain('raise ArgumentError');
+  });
+
+  it('keeps a common union field optional when only some variants require it', () => {
+    const models: Model[] = [true, false].map((required, i) => ({
+      name: `Request${i}`,
+      fields: [{ name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required }],
+    }));
+    const services: Service[] = [
+      {
+        name: 'Pipes',
+        operations: [
+          makeOp({
+            name: 'authorize',
+            requestBody: {
+              kind: 'nullable',
+              inner: { kind: 'union', variants: models.map((m) => ({ kind: 'model', name: m.name })) },
+            },
+          }),
+        ],
+      },
+    ];
+    const spec = makeSpec(services, models);
+    const rbi = generateRbiFiles(spec, makeCtx(spec)).find((f) => f.path === 'rbi/workos/pipes.rbi')!.content;
+    expect(rbi).toContain('def authorize(organization_id: nil, request_options: {}); end');
+  });
+
+  it.each(['createOrganizationConnectedAccount', 'updateOrganizationConnectedAccount'])(
+    'keeps the current spec-required user_id in %s',
+    (name) => {
+      const services: Service[] = [
+        {
+          name: 'Pipes',
+          operations: [
+            makeOp({
+              name,
+              httpMethod: 'post',
+              path: '/organizations/{organization_id}/connected_accounts/{slug}',
+              pathParams: ['organization_id', 'slug'].map((name) => ({
+                name,
+                type: { kind: 'primitive', type: 'string' },
+                required: true,
+              })),
+              queryParams: [
+                { name: 'connected_account_id', type: { kind: 'primitive', type: 'string' }, required: false },
+              ],
+              requestBody: { kind: 'model', name: 'OrganizationWriteRequest' },
+            }),
+          ],
+        },
+      ];
+      const spec = makeSpec(services, [
+        {
+          name: 'OrganizationWriteRequest',
+          fields: [{ name: 'user_id', type: { kind: 'primitive', type: 'string' }, required: true }],
+        },
+      ]);
+      const ctx = makeCtx(spec);
+      const rbi = generateRbiFiles(spec, ctx).find((f) => f.path === 'rbi/workos/pipes.rbi')!.content;
+      expect(rbi).toContain(
+        `def ${toSnakeCase(name)}(organization_id:, slug:, user_id:, connected_account_id: nil, request_options: {}); end`,
+      );
+      expect(generateResources(services, ctx)[0].content).toContain('user_id:,');
+    },
+  );
+
+  it.each([
+    ['grant_type', 'authorization_code', 'refresh_token'],
+    ['application_type', 'oauth', 'm2m'],
+  ])('does not default or restrict the union discriminator %s', (field, first, second) => {
+    const models: Model[] = [first, second].map((value, i) => ({
+      name: `Variant${i}`,
+      fields: [{ name: field, type: { kind: 'literal', value }, required: true }],
+    }));
+    const services: Service[] = [
+      {
+        name: 'Example',
+        operations: [
+          makeOp({
+            name: 'create',
+            httpMethod: 'post',
+            requestBody: { kind: 'union', variants: models.map((m) => ({ kind: 'model', name: m.name })) },
+          }),
+        ],
+      },
+    ];
+    const spec = makeSpec(services, models);
+    const ctx = makeCtx(spec);
+    const runtime = generateResources(services, ctx)[0].content;
+    const rbi = generateRbiFiles(spec, ctx).find((f) => f.path === 'rbi/workos/example.rbi')!.content;
+    expect(runtime).toContain(`${field}:,`);
+    expect(runtime).not.toContain('raise ArgumentError');
+    expect(rbi).toContain(`def create(${field}:, request_options: {}); end`);
+  });
+
   // ── P0-2: pagination cursor direction ──────────────────────────────────
 
   it('uses after cursor for fetch_next lambda (not before)', () => {
@@ -231,6 +398,11 @@ describe('ruby/resources', () => {
     expect(content).toContain('after: cursor');
     // Must NOT pass before: cursor in the recursive call
     expect(content).not.toMatch(/before: cursor/);
+    // Follow-up pages must drop the caller's before cursor: sending it next to
+    // the new after cursor asks the API for a conflicting window.
+    const fetchNext = content.match(/fetch_next = ->\(cursor\) \{[\s\S]*?\n\s*\}/)![0];
+    expect(fetchNext).toContain('before: nil');
+    expect(fetchNext).not.toContain('before: before');
     // Should use ListStruct.from_response
     expect(content).toContain('ListStruct.from_response(');
   });
@@ -330,6 +502,15 @@ describe('ruby/resources', () => {
     expect(content).toContain('ListStruct.from_response(');
     // Should NOT be treating response as bare array
     expect(content).not.toContain('(parsed || []).map');
+    // Follow-up pages drop the caller's before cursor here too.
+    const fetchNext = content.match(/fetch_next = ->\(cursor\) \{[\s\S]*?\n\s*\}/)![0];
+    expect(fetchNext).toContain('before: nil');
+    expect(fetchNext).not.toContain('before: before');
+
+    // The RBI must agree with the runtime: a ListStruct, not T::Array.
+    const rbi = generateRbiFiles(spec, makeCtx(spec)).find((f) => f.path === 'rbi/workos/user_management.rbi')!.content;
+    expect(rbi).toContain('.returns(WorkOS::Types::ListStruct)');
+    expect(rbi).not.toContain('T::Array[WorkOS::Session]');
   });
 
   it('preserves bare array handling for non-paginated array endpoints', () => {
@@ -357,6 +538,10 @@ describe('ruby/resources', () => {
     // Should be bare array mapping (no pagination)
     expect(content).toContain('(parsed || []).map');
     expect(content).not.toContain('ListStruct');
+
+    const rbi = generateRbiFiles(spec, makeCtx(spec)).find((f) => f.path === 'rbi/workos/user_management.rbi')!.content;
+    expect(rbi).toContain('.returns(T::Array[WorkOS::Identity])');
+    expect(rbi).not.toContain('ListStruct');
   });
 
   // ── P0-4: DELETE with body ─────────────────────────────────────────────
@@ -462,6 +647,59 @@ describe('ruby/resources', () => {
     expect(content).toContain('@param body_slug');
   });
 
+  it('declares a colliding body field under its body_ name in the .rbi', () => {
+    // The shape of add_organization_role_permission: the role's `slug` is in
+    // the path and the permission's `slug` is in the body. The signature used
+    // to drop the body field as a duplicate name, so Sorbet saw a method one
+    // required keyword short of the real one.
+    const services: Service[] = [
+      {
+        name: 'Authorization',
+        operations: [
+          makeOp({
+            name: 'addOrganizationRolePermission',
+            httpMethod: 'post',
+            path: '/authorization/organizations/{organization_id}/roles/{slug}/permissions',
+            pathParams: [
+              { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: true },
+              { name: 'slug', type: { kind: 'primitive', type: 'string' }, required: true },
+            ],
+            requestBody: { kind: 'model', name: 'AddRolePermission' },
+            response: { kind: 'model', name: 'Role' },
+          }),
+        ],
+      },
+    ];
+    const spec = makeSpec(services, [
+      {
+        name: 'AddRolePermission',
+        fields: [
+          { name: 'slug', type: { kind: 'primitive', type: 'string' }, required: true },
+          // An optional field can collide too, and is renamed the same way.
+          { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: false },
+        ],
+      },
+      { name: 'Role', fields: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }] },
+    ]);
+    const ctx = makeCtx(spec);
+    const runtime = generateResources(services, ctx)[0].content;
+    const rbi = generateRbiFiles(spec, ctx).find((f) => f.path === 'rbi/workos/authorization.rbi')!.content;
+
+    expect(rbi).toContain('body_slug: String');
+    expect(rbi).toContain('body_organization_id: T.nilable(String)');
+    expect(rbi).toContain(
+      'def add_organization_role_permission(organization_id:, slug:, body_slug:, body_organization_id: nil, request_options: {}); end',
+    );
+
+    // The signature and the method take the same keywords, in the same order.
+    const keywords = (source: string): string[] =>
+      /def add_organization_role_permission\(([^)]*)\)/
+        .exec(source)![1]
+        .split(',')
+        .map((param) => param.trim().split(':')[0]);
+    expect(keywords(rbi)).toEqual(keywords(runtime));
+  });
+
   it('does not rename body fields that do not collide with path params', () => {
     const services: Service[] = [
       {
@@ -544,6 +782,8 @@ describe('ruby/resources', () => {
     // YARD documents the fallback and String return
     expect(content).toContain("Defaults to the client's configured client_id.");
     expect(content).toContain('# @return [String]');
+    const rbi = generateRbiFiles(spec, ctx).find((f) => f.path === 'rbi/workos/user_management.rbi')!.content;
+    expect(rbi).toContain('def get_authorization_url(redirect_uri:, client_id: nil, state: nil); end');
   });
 
   it('emits optional variant members with a nil default, trailing order, and omit-when-unset dispatch', () => {
@@ -647,6 +887,7 @@ describe('ruby/resources', () => {
     expect(hashedRbi).toContain('sig { returns(T.nilable(String)) }\n      def password_salt_position; end');
     expect(hashedRbi).toContain('password_hash: String,');
     expect(hashedRbi).toContain('password_salt_position: T.nilable(String)');
+    expect(rbi!.content).toContain('def create_user(email:, password: nil, request_options: {}); end');
   });
 
   it('leaves variants without optional members byte-identical to a bare Data.define', () => {

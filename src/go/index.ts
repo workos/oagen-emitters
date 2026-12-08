@@ -11,7 +11,7 @@ import type {
 
 import { generateModels } from './models.js';
 import { emittableModelPredicate, generateUnions, hasUnionWrapper, prepareGoUnions } from './unions.js';
-import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
+import { enrichModelsFromSpec, getSyntheticEnums, restoreRequiredVariantFields } from '../shared/model-utils.js';
 import { flattenDiscriminatedUnionFields } from '../shared/union-flatten.js';
 import { generateEnums } from './enums.js';
 import { generateResources } from './resources.js';
@@ -54,14 +54,18 @@ export const goEmitter: Emitter = {
       }
       return m;
     });
+    // A discriminated oneOf schema (e.g. the vended credential) is merged into
+    // one flat model with every field optional; a field every variant requires
+    // is required on the struct, not a pointer.
+    const withRequired = restoreRequiredVariantFields(goModels);
     // Resolve the discriminated-union wrappers before anything maps a TypeRef:
     // the flatten opt-out below and the type map both read that registry, so
     // they can never disagree about which unions have a wrapper type.
-    const unions = prepareGoUnions(goModels, ctx.spec.enums, emittableModelPredicate(goModels, ctx));
+    const unions = prepareGoUnions(withRequired, ctx.spec.enums, emittableModelPredicate(withRequired, ctx));
     // A wrapped union (e.g. ApiKey.owner) keeps its union TypeRef so unions.go
     // can see the variants. Anything left still flattens into a superset struct
     // — without that, fields present only on a later variant would be dropped.
-    const flatModels = flattenDiscriminatedUnionFields(goModels, { skipUnion: hasUnionWrapper });
+    const flatModels = flattenDiscriminatedUnionFields(withRequired, { skipUnion: hasUnionWrapper });
     return ensureTrailingNewlines([...generateModels(flatModels, ctx), ...generateUnions(unions, ctx)]);
   },
 

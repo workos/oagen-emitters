@@ -23,6 +23,7 @@ import {
 import { fieldSwiftType, mapTypeRef } from './type-map.js';
 import { generateWrapperMethods } from './wrappers.js';
 import { renderDocComment, renderParameterDocs } from './doc-comments.js';
+import { operationDoc } from '../shared/operation-doc.js';
 
 /**
  * Generate one Swift resource struct per mount group. Each operation becomes an
@@ -50,6 +51,24 @@ export function generateResources(_services: Service[], ctx: EmitterContext): Ge
  */
 function rendersAsString(ref: TypeRef): boolean {
   return mapTypeRef(unwrapNullableRef(ref)) === 'String';
+}
+
+/**
+ * The Swift expression that renders a `Date` parameter as the wire string the
+ * API accepts, or null for a parameter that is not a date. A `date-time` goes
+ * through `Coding.iso8601Fractional` — the formatter the SDK's JSON encoder
+ * already uses, so a query value and a body field spell the same instant the
+ * same way: UTC, fractional seconds, a literal `Z`. A `date` goes through
+ * `Coding.dateOnly` (`yyyy-MM-dd`). Interpolating the `Date` itself
+ * (`"\(rangeStart)"`) renders Foundation's description,
+ * `2026-10-29 12:34:56 +0000`, which the API rejects (oagen-emitters#293).
+ */
+function dateWireExpr(ref: TypeRef, accessor: string): string | null {
+  const base = unwrapNullableRef(ref);
+  if (base.kind !== 'primitive' || base.type !== 'string') return null;
+  if (base.format === 'date-time') return `Coding.iso8601Fractional.string(from: ${accessor})`;
+  if (base.format === 'date') return `Coding.dateOnly.string(from: ${accessor})`;
+  return null;
 }
 
 // --- rendering --------------------------------------------------------------
@@ -204,9 +223,31 @@ export function collectMethodParams(resolved: ResolvedOperation, ctx: EmitterCon
   return params;
 }
 
-/** Signature order: required params first, optionals after. */
+/**
+ * Signature order: exactly the collection order from `collectMethodParams`
+ * (path params in template order, then body fields, then query params).
+ *
+ * Deliberately does NOT sort by optionality. Swift permits a defaulted
+ * parameter in any position, so required-first was only cosmetic — but it made
+ * a parameter's *position* a function of its requiredness, and the backend
+ * flips required ↔ optional routinely. Every flip then moved the parameter
+ * across the bucket boundary and renumbered everything after it, which for
+ * Swift's order-sensitive labeled arguments is a source break: making `code`
+ * optional on `SSO.getProfileAndToken` moved it from position 1 to 4 and
+ * dragged `requestOptions` from 2 to 5, turning a purely additive API change
+ * into a major version bump.
+ *
+ * Collection order is derived from spec structure instead, so requiredness
+ * changes are invisible here. Adding a parameter mid-spec still shifts the
+ * ones after it — that is inherent without a record of the previously emitted
+ * signature — but it is now the only thing that can.
+ *
+ * Kept as a named function (rather than inlining the identity) because it is
+ * the single definition of signature order, shared with the smoke runner and
+ * test emitter, which must reconstruct call sites exactly.
+ */
 export function orderMethodParams(params: RenderedParam[]): RenderedParam[] {
-  return [...params].sort((a, b) => Number(a.optional) - Number(b.optional));
+  return [...params];
 }
 
 function renderMethod(resolved: ResolvedOperation, mountName: string, method: string, ctx: EmitterContext): string {
@@ -225,7 +266,7 @@ function renderMethod(resolved: ResolvedOperation, mountName: string, method: st
 
   // --- assemble body -------------------------------------------------------
   const lines: string[] = [];
-  const doc = docComment(op.description, '    ');
+  const doc = docComment(operationDoc(op), '    ');
   if (doc) lines.push(doc);
   const paramNotes = renderParameterDocs(
     [
@@ -308,7 +349,7 @@ function renderUrlBuilderMethod(resolved: ResolvedOperation, method: string, ctx
   const ordered = orderMethodParams(params);
 
   const lines: string[] = [];
-  const doc = docComment(op.description, '    ');
+  const doc = docComment(operationDoc(op), '    ');
   if (doc) lines.push(doc);
   const paramNotes = renderParameterDocs(
     ordered.map((param) => ({
@@ -400,9 +441,17 @@ function renderAutoPagingMethod(
   const sigParams = passthrough.map((p) => `        ${p.name}: ${p.type}${p.optional ? ' = nil' : ''}`);
   sigParams.push('        requestOptions: RequestOptions? = nil');
 
-  const callArgs = orderMethodParams(auto.params).map((p) =>
-    p === auto.cursorParam ? `${p.name}: cursor` : `${p.name}: ${p.name}`,
-  );
+  // A caller-supplied opposite cursor (`before` when paging on `after`) only
+  // applies to the first page; replaying it next to the new cursor asks the
+  // API for a conflicting window.
+  const oppositeWire = auto.cursorWire === 'after' ? 'before' : auto.cursorWire === 'before' ? 'after' : null;
+  const callArgs = orderMethodParams(auto.params).map((p) => {
+    if (p === auto.cursorParam) return `${p.name}: cursor`;
+    if (p.kind === 'query' && p.wire === oppositeWire && p.optional) {
+      return `${p.name}: cursor == nil ? ${p.name} : nil`;
+    }
+    return `${p.name}: ${p.name}`;
+  });
   callArgs.push('requestOptions: requestOptions');
 
   const lines: string[] = [];
@@ -487,7 +536,7 @@ function renderPathExpr(op: Operation, params: RenderedParam[]): string {
     } else {
       const p = byWire.get(seg.name);
       const name = p ? p.name : propertyName(seg.name);
-      const accessor = p && isEnumTypeRef(p.ref) ? `${name}.rawValue` : name;
+      const accessor = p && isEnumTypeRef(p.ref) ? `${name}.rawValue` : p ? (dateWireExpr(p.ref, name) ?? name) : name;
       expr += `\\(PathEncoding.segment(${accessor}))`;
     }
   }
@@ -498,7 +547,7 @@ function renderPathExpr(op: Operation, params: RenderedParam[]): string {
 function queryValueExpr(name: string, ref: TypeRef): string {
   if (isEnumTypeRef(ref)) return `${name}.rawValue`;
   if (rendersAsString(ref)) return name;
-  return `"\\(${name})"`;
+  return dateWireExpr(ref, name) ?? `"\\(${name})"`;
 }
 
 function renderQueryAppend(q: RenderedParam): string[] {
@@ -506,7 +555,11 @@ function renderQueryAppend(q: RenderedParam): string[] {
   const out: string[] = [];
   if (base.kind === 'array') {
     const elem = base.items;
-    const elemExpr = isEnumTypeRef(elem) ? 'value.rawValue' : rendersAsString(elem) ? 'value' : '"\\(value)"';
+    const elemExpr = isEnumTypeRef(elem)
+      ? 'value.rawValue'
+      : rendersAsString(elem)
+        ? 'value'
+        : (dateWireExpr(elem, 'value') ?? '"\\(value)"');
     if (q.optional) {
       out.push(`        if let ${q.name} {`);
       out.push(`            for value in ${q.name} {`);

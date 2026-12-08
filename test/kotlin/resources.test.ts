@@ -103,13 +103,64 @@ describe('kotlin/resources', () => {
       ],
     };
     const files = generateResources(services, { ...ctxFor(services), spec: spec as ApiSpec });
-    const ssoFile = files.find((file) => file.path.endsWith('/SSO.kt'));
+    const ssoFile = files.find((file) => file.path.endsWith('/Sso.kt'));
     expect(ssoFile).toBeDefined();
     expect(ssoFile!.content).toContain('fun getProfileAndToken(');
     expect(ssoFile!.content).toContain('code: String');
     expect(ssoFile!.content).not.toContain('bodyCode');
     expect(ssoFile!.content).toContain('params += "code" to code');
     expect(ssoFile!.content).toContain('"code" to code');
+  });
+
+  it('declares required body params before defaulted query params', () => {
+    const services: Service[] = [
+      {
+        name: 'Pipes',
+        operations: [
+          {
+            name: 'updateOrganizationConnectedAccount',
+            httpMethod: 'put',
+            path: '/organizations/{organization_id}/connected_accounts/{slug}',
+            pathParams: [
+              { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: true },
+              { name: 'slug', type: { kind: 'primitive', type: 'string' }, required: true },
+            ],
+            queryParams: [
+              { name: 'supports_multiple_connections', type: { kind: 'primitive', type: 'boolean' }, required: false },
+              { name: 'connected_account_id', type: { kind: 'primitive', type: 'string' }, required: false },
+            ],
+            headerParams: [],
+            requestBody: { kind: 'model', name: 'OrganizationConnectedAccountDto' },
+            response: { kind: 'primitive', type: 'unknown' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ];
+    const spec = {
+      ...baseSpec,
+      services,
+      models: [
+        ...baseSpec.models,
+        {
+          name: 'OrganizationConnectedAccountDto',
+          fields: [
+            { name: 'user_id', type: { kind: 'primitive', type: 'string' }, required: true },
+            { name: 'access_token', type: { kind: 'primitive', type: 'string' }, required: false },
+          ],
+        },
+      ],
+    };
+    const files = generateResources(services, { ...ctxFor(services), spec: spec as ApiSpec });
+    const content = files.find((file) => file.path.endsWith('/Pipes.kt'))!.content;
+    // A required param after a defaulted one cannot be passed positionally.
+    expect(content).toMatch(
+      /fun updateOrganizationConnectedAccount\(\s+organizationId: String,\s+slug: String,\s+userId: String,\s+supportsMultipleConnections: Boolean\? = null,\s+connectedAccountId: String\? = null,\s+accessToken: String\? = null,\s+requestOptions: RequestOptions\? = null\s+\)/,
+    );
+    expect(content).toContain(
+      'updateOrganizationConnectedAccount(organizationId, slug, userId, supportsMultipleConnections, connectedAccountId, accessToken, requestOptions)',
+    );
   });
 
   it('emits a shared authenticate helper for user management authenticate variants', () => {
@@ -262,6 +313,38 @@ describe('kotlin/resources', () => {
     expect(file.content).toContain('import kotlinx.coroutines.withContext');
     expect(file.content).toContain('@JvmName("getSuspend")');
     expect(file.content).toMatch(/suspend fun getSuspend\([\s\S]*?withContext\(Dispatchers\.IO\)/);
+  });
+
+  it('derives the @Deprecated message for a deprecated operation and its suspend variant', () => {
+    const services: Service[] = [
+      {
+        name: 'Users',
+        operations: [
+          {
+            name: 'getUser',
+            deprecated: true,
+            description: 'Get a user. Deprecated: use `getUserV2` instead.',
+            httpMethod: 'get',
+            path: '/users/{id}',
+            pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+            queryParams: [],
+            headerParams: [],
+            response: { kind: 'primitive', type: 'unknown' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ];
+    const file = generateResources(services, ctxFor(services)).find((f) => f.path.endsWith('/Users.kt'))!;
+    // The annotation sits directly above the blocking method and its suspend variant.
+    expect(file.content).toMatch(
+      /@Deprecated\("Deprecated\. use `getUserV2` instead\."\)\n(?: {2}@.*\n)* {2}fun get\(/,
+    );
+    expect(file.content).toMatch(
+      /@Deprecated\("Deprecated\. use `getUserV2` instead\."\)\n(?: {2}@.*\n)* {2}suspend fun getSuspend\(/,
+    );
+    expect(file.content).not.toContain('Deprecated operation');
   });
 
   it('emits Java-friendly per-variant overloads for sealed-class parameter groups', () => {
@@ -488,5 +571,87 @@ describe('kotlin/resources', () => {
     expect(content).toMatch(
       /fun listResourcesByExternalId\(\n\s+resourceExternalId: String,\n\s+resourceTypeSlug: String\? = null,/,
     );
+  });
+});
+
+describe('kotlin/resources date-time wire format', () => {
+  // oagen-emitters#293: `OffsetDateTime.toString()` keeps the value's own
+  // offset (`+02:00`) and drops zero seconds (`2025-01-01T00:00Z`); the API
+  // accepts only `…T00:00:00Z`. Query values are rendered as UTC instants.
+  const service: Service = {
+    name: 'Events',
+    operations: [
+      {
+        name: 'listEvents',
+        httpMethod: 'get',
+        path: '/events',
+        pathParams: [],
+        queryParams: [
+          { name: 'range_start', type: { kind: 'primitive', type: 'string', format: 'date-time' }, required: false },
+          { name: 'range_end', type: { kind: 'primitive', type: 'string', format: 'date-time' }, required: true },
+          {
+            name: 'stamps',
+            type: { kind: 'array', items: { kind: 'primitive', type: 'string', format: 'date-time' } },
+            required: false,
+          },
+        ],
+        headerParams: [],
+        response: { kind: 'model', name: 'AuthenticateResponse' },
+        errors: [],
+        injectIdempotencyKey: false,
+      },
+    ],
+  };
+
+  it('renders date-time query params as ISO instants', () => {
+    const content = generateResources([service], ctxFor([service]))[0].content;
+    expect(content).toContain('rangeStart?.let { params += "range_start" to it.toInstant().toString() }');
+    expect(content).toContain('params += "range_end" to rangeEnd.toInstant().toString()');
+    expect(content).toContain('it.map { it.toInstant().toString() }');
+    expect(content).not.toContain('rangeEnd.toString()');
+    expect(content).not.toContain('"range_start" to it.toString()');
+  });
+});
+
+describe('kotlin/resources nullable date-time wire format', () => {
+  // A required parameter whose schema admits null is typed `OffsetDateTime?`,
+  // and so is a nullable array item; `toInstant()` has no null-safe form, so
+  // both convert through `?.` or the generated SDK would not compile.
+  const service: Service = {
+    name: 'Events',
+    operations: [
+      {
+        name: 'listEvents',
+        httpMethod: 'get',
+        path: '/events',
+        pathParams: [],
+        queryParams: [
+          {
+            name: 'range_end',
+            type: { kind: 'nullable', inner: { kind: 'primitive', type: 'string', format: 'date-time' } },
+            required: true,
+          },
+          {
+            name: 'stamps',
+            type: {
+              kind: 'array',
+              items: { kind: 'nullable', inner: { kind: 'primitive', type: 'string', format: 'date-time' } },
+            },
+            required: true,
+          },
+        ],
+        headerParams: [],
+        response: { kind: 'model', name: 'AuthenticateResponse' },
+        errors: [],
+        injectIdempotencyKey: false,
+      },
+    ],
+  };
+
+  it('converts a nullable OffsetDateTime through the null-safe operator', () => {
+    const content = generateResources([service], ctxFor([service]))[0].content;
+    expect(content).toContain('params += "range_end" to rangeEnd?.toInstant().toString()');
+    expect(content).toContain('stamps.map { it?.toInstant().toString() }');
+    expect(content).not.toContain('rangeEnd.toInstant()');
   });
 });

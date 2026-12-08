@@ -2,6 +2,7 @@ import type { Model, EmitterContext, GeneratedFile, Field, TypeRef } from '@work
 import { typeName, domainFieldName, moduleName } from './naming.js';
 import { mapTypeRef, makeOptional, UnionRegistry } from './type-map.js';
 import { applySecretRedaction } from './secret.js';
+import { deprecatedAttr, docCommentLines } from './doc-comments.js';
 import { isModelInScope, fileExistsAfterRun, priorManifestBasenames } from '../shared/resolved-ops.js';
 
 const HEADER_PLACEHOLDER = ''; // engine prepends fileHeader()
@@ -47,8 +48,14 @@ export function generateModels(models: Model[], ctx: EmitterContext, registry: U
     // those unions, so `_unions.rs` must keep them. A full run registers every
     // model (fileExistsAfterRun ⇒ true when scoping is inert).
     const inScope = isModelInScope(model.name, ctx);
-    const hintPath = ctx.overlayLookup?.fileBySymbol?.get(model.name);
-    const path = hintPath ?? `src/models/${mod}.rs`;
+    // Always the module's own path. The barrel declares `mod <module>` from the
+    // IR name, so an overlay file hint (`overlayLookup.fileBySymbol`) pointing
+    // at another symbol's file — a structural look-alike or a renamed
+    // predecessor — would leave `mod.rs` declaring a module with no file
+    // behind it, while two models fight over the hinted file. Unlike the Node
+    // emitter, this one keeps IR struct names, so the SDK's file placement has
+    // nothing to tell it; the other non-Node emitters ignore the hint as well.
+    const path = `src/models/${mod}.rs`;
     if (!fileExistsAfterRun(path, inScope, ctx)) continue;
 
     const content = renderModel(model, registry, taggedVariantFields.get(model.name));
@@ -143,12 +150,14 @@ function renderModel(model: Model, registry: UnionRegistry, tagField?: string): 
   lines.push('use serde::{Deserialize, Serialize};');
   lines.push('');
 
-  if (model.description) lines.push(...docComment(model.description));
+  if (model.description) lines.push(...docCommentLines(model.description));
 
   lines.push('#[derive(Debug, Clone, Serialize, Deserialize)]');
 
   const resolvedNames = resolveFieldNames(model.fields);
-  const fieldLines = model.fields.map((f, i) => renderField(f, resolvedNames[i]!, model.name, registry, tagField));
+  const fieldLines = model.fields.map((f, i) =>
+    renderField(f, resolvedNames[i]!, model.name, registry, model.fields, tagField),
+  );
 
   // rustfmt collapses zero-field structs to `pub struct Foo {}` on a single
   // line. Match that shape so `cargo fmt --check` passes.
@@ -172,7 +181,7 @@ function renderModel(model: Model, registry: UnionRegistry, tagField?: string): 
  * the struct compiles; serde `rename` preserves the original wire name in every
  * case.
  */
-function resolveFieldNames(fields: Field[]): string[] {
+export function resolveFieldNames(fields: Field[]): string[] {
   const used = new Set<string>();
   const out: string[] = [];
   for (const f of fields) {
@@ -194,12 +203,13 @@ function renderField(
   rustField: string,
   modelName: string,
   registry: UnionRegistry,
+  siblings: Field[],
   tagField?: string,
 ): string {
   const lines: string[] = [];
   const hasDescription = !!field.description;
   if (hasDescription) {
-    for (const c of docComment(field.description!)) lines.push(`    ${c}`);
+    for (const c of docCommentLines(field.description!)) lines.push(`    ${c}`);
   }
   if (field.default != null) {
     if (hasDescription) lines.push('    ///');
@@ -216,9 +226,8 @@ function renderField(
   if (isOptional && !baseType.startsWith('Option<')) {
     baseType = makeOptional(baseType);
   }
-  // Wrap String / Option<String> in SecretString when the field name implies
-  // the value is a credential or token. Wire format is unchanged.
-  baseType = applySecretRedaction(baseType, field.name);
+  // Spec markers and semantic fallbacks redact secrets without changing the wire format.
+  baseType = applySecretRedaction(baseType, field.name, field, siblings);
 
   if (tagField === field.name) {
     // This field is the discriminator of an internally-tagged union it belongs
@@ -235,7 +244,7 @@ function renderField(
       lines.push('    #[serde(skip_serializing_if = "Option::is_none", default)]');
     }
   }
-  if (field.deprecated) lines.push('    #[deprecated]');
+  if (field.deprecated) lines.push(`    ${deprecatedAttr(field.description, 'field')}`);
   lines.push(`    pub ${rustField}: ${baseType},`);
   return lines.join('\n');
 }
@@ -251,14 +260,6 @@ function renderModelsBarrel(modules: string[]): string {
   lines.push('');
   for (const m of sorted) lines.push(`pub use ${m}::*;`);
   return lines.join('\n') + '\n';
-}
-
-function docComment(text: string): string[] {
-  return text
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0)
-    .map((l) => `/// ${l}`);
 }
 
 /**

@@ -1,4 +1,5 @@
-import type { EmitterContext, ResolvedOperation, ResolvedWrapper } from '@workos/oagen';
+import { goStringLiteral, goStructTag } from './strings.js';
+import type { EmitterContext, Field, ResolvedOperation, ResolvedWrapper } from '@workos/oagen';
 import {
   className as goClassName,
   fieldName as goFieldName,
@@ -6,6 +7,7 @@ import {
   unexportedName,
 } from './naming.js';
 import { sortPathParamsByTemplateOrder, paramsStructName } from './resources.js';
+import { CLIENT_SECRET_LOCAL, clientSecretLines } from './client-secret.js';
 import { resolveWrapperParams, formatWrapperDescription, type ResolvedWrapperParam } from '../shared/wrapper-utils.js';
 import { lowerFirstForDoc, fieldDocComment } from '../shared/naming-utils.js';
 
@@ -61,7 +63,7 @@ function emitWrapperBodyStruct(lines: string[], wrapper: ResolvedWrapper, wrappe
   for (const [key, value] of Object.entries(wrapper.defaults)) {
     const goField = goFieldName(key);
     const goType = typeof value === 'boolean' ? 'bool' : typeof value === 'number' ? 'int' : 'string';
-    lines.push(`\t${goField} ${goType} \`json:"${key}"\``);
+    lines.push(`\t${goField} ${goType} ${goStructTag({ json: key })}`);
   }
 
   // Required exposed params
@@ -69,13 +71,13 @@ function emitWrapperBodyStruct(lines: string[], wrapper: ResolvedWrapper, wrappe
     if (isOptional) continue;
     const goField = goFieldName(paramName);
     const goType = field ? resolveSimpleGoType(field.type) : 'string';
-    lines.push(`\t${goField} ${goType} \`json:"${paramName}"\``);
+    lines.push(`\t${goField} ${goType} ${goStructTag({ json: paramName })}`);
   }
 
   // Inferred fields (from client config) — omit when empty
   for (const inferred of wrapper.inferFromClient) {
     const goField = goFieldName(inferred);
-    lines.push(`\t${goField} string \`json:"${inferred},omitempty"\``);
+    lines.push(`\t${goField} string ${goStructTag({ json: inferred + ',omitempty' })}`);
   }
 
   // Optional exposed params
@@ -84,7 +86,7 @@ function emitWrapperBodyStruct(lines: string[], wrapper: ResolvedWrapper, wrappe
     const goField = goFieldName(paramName);
     const baseType = field ? resolveSimpleGoType(field.type) : 'string';
     const optType = baseType.startsWith('*') || baseType.startsWith('[]') ? baseType : `*${baseType}`;
-    lines.push(`\t${goField} ${optType} \`json:"${paramName},omitempty"\``);
+    lines.push(`\t${goField} ${optType} ${goStructTag({ json: paramName + ',omitempty' })}`);
   }
 
   lines.push('}');
@@ -103,7 +105,6 @@ function emitWrapperParamsStruct(
 
   for (const { paramName, field, isOptional } of wrapperParams) {
     const goField = goFieldName(paramName);
-    const goType = field ? resolveSimpleGoType(field.type) : 'string';
 
     if (field?.description) {
       const fdLines = field.description.split('\n').filter((l: string) => l.trim());
@@ -112,15 +113,23 @@ function emitWrapperParamsStruct(
         lines.push(`\t// ${fdLines[i].trim()}`);
       }
     }
-    if (isOptional) {
-      const optType = goType.startsWith('*') || goType.startsWith('[]') ? goType : `*${goType}`;
-      lines.push(`\t${goField} ${optType} \`json:"${paramName},omitempty"\``);
-    } else {
-      lines.push(`\t${goField} ${goType} \`json:"${paramName}"\``);
-    }
+    const goType = wrapperParamGoType(field, isOptional);
+    const jsonTag = isOptional ? paramName + ',omitempty' : paramName;
+    lines.push(`\t${goField} ${goType} ${goStructTag({ json: jsonTag })}`);
   }
 
   lines.push('}');
+}
+
+/**
+ * Go type of a wrapper params struct field. Optional params are pointers
+ * unless the type is already nil-able. Shared with the Go snippet emitter so
+ * samples assign values of exactly the type the SDK declares.
+ */
+export function wrapperParamGoType(field: Field | null, isOptional: boolean): string {
+  const goType = field ? resolveSimpleGoType(field.type) : 'string';
+  if (!isOptional) return goType;
+  return goType.startsWith('*') || goType.startsWith('[]') ? goType : `*${goType}`;
 }
 
 function emitWrapperMethod(
@@ -158,6 +167,11 @@ function emitWrapperMethod(
     lines.push(`func (s *${serviceType}) ${method}(${sigParams.join(', ')}) error {`);
   }
 
+  // The client-secret accessor returns an error, so once it has been called
+  // `err` is declared and the request below assigns to it instead.
+  const resolvesClientSecret = wrapper.inferFromClient.includes('client_secret');
+  const errAssign = resolvesClientSecret ? '=' : ':=';
+
   // Build typed body struct — defaults + required params set at literal,
   // inferred + optional fields assigned after (conditional on presence).
   const bodyType = wrapperBodyStructName(wrapper);
@@ -180,6 +194,9 @@ function emitWrapperMethod(
   // Inferred fields from client config — omitempty handles the unset case
   for (const inferred of wrapper.inferFromClient) {
     const goField = goFieldName(inferred);
+    if (inferred === 'client_secret') {
+      lines.push(...clientSecretLines(method, responseType ? 'nil, err' : 'err'));
+    }
     lines.push(`\tbody.${goField} = ${clientFieldExpression(inferred)}`);
   }
 
@@ -209,7 +226,7 @@ function emitWrapperMethod(
   if (responseType) {
     lines.push(`\tvar result ${responseType}`);
     lines.push(
-      `\t_, err := s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, nil, body, &result, opts)`,
+      `\t_, err ${errAssign} s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, nil, body, &result, opts)`,
     );
     lines.push('\tif err != nil {');
     lines.push('\t\treturn nil, err');
@@ -217,7 +234,7 @@ function emitWrapperMethod(
     lines.push('\treturn &result, nil');
   } else {
     lines.push(
-      `\t_, err := s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, nil, body, nil, opts)`,
+      `\t_, err ${errAssign} s.client.request(ctx, "${op.httpMethod.toUpperCase()}", ${pathExpr}, nil, body, nil, opts)`,
     );
     lines.push('\treturn err');
   }
@@ -227,18 +244,21 @@ function emitWrapperMethod(
 
 /** Convert a value to a Go literal. */
 function goLiteral(value: string | number | boolean): string {
-  if (typeof value === 'string') return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  if (typeof value === 'string') return goStringLiteral(value);
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   return String(value);
 }
 
-/** Get the Go expression for reading a client config field. */
+/**
+ * Get the Go expression for reading a client config field. `client_secret` is
+ * the local that `clientSecretLines` declares, never a field of the client.
+ */
 function clientFieldExpression(field: string): string {
   switch (field) {
     case 'client_id':
       return 's.client.clientID';
     case 'client_secret':
-      return 's.client.apiKey';
+      return CLIENT_SECRET_LOCAL;
     default:
       return `s.client.${lowerFirstSafe(goFieldName(field))}`;
   }

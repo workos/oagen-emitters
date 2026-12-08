@@ -267,6 +267,166 @@ describe('generateResources', () => {
     expect(content).not.toContain('UserManagementAuthenticationScreenHint::SignIn');
   });
 
+  // PHPStan rejects `fn ($v) => $v !== null` over values that can never be
+  // null ("will always evaluate to true"), which fails the SDK's typecheck.
+  describe('query null filter', () => {
+    const ownershipEnum = {
+      name: 'PipesOwnership',
+      values: [
+        { name: 'user', value: 'user' },
+        { name: 'organization', value: 'organization' },
+      ],
+    };
+    const ownership = {
+      name: 'ownership',
+      type: { kind: 'enum' as const, name: 'PipesOwnership' },
+      required: false,
+      default: 'user',
+    };
+    const slug = { name: 'slug', type: { kind: 'primitive' as const, type: 'string' as const }, required: false };
+    const tenant = { name: 'tenant', type: { kind: 'primitive' as const, type: 'string' as const }, required: true };
+    const nullableTenant = {
+      name: 'tenant',
+      type: { kind: 'nullable' as const, inner: { kind: 'primitive' as const, type: 'string' as const } },
+      required: true,
+    };
+    const configurationModels: Model[] = [
+      {
+        name: 'Configuration',
+        fields: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+      },
+      {
+        name: 'UpdateConfiguration',
+        fields: [{ name: 'enabled', type: { kind: 'primitive', type: 'boolean' }, required: false }],
+      },
+    ];
+    type QueryParams = Service['operations'][number]['queryParams'];
+    const shapes: Record<string, (queryParams: QueryParams) => Service['operations'][number]> = {
+      get: (queryParams) => ({
+        name: 'getConfiguration',
+        httpMethod: 'get',
+        path: '/configurations/{id}',
+        pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+        queryParams,
+        headerParams: [],
+        response: { kind: 'model', name: 'Configuration' },
+        errors: [],
+        injectIdempotencyKey: false,
+      }),
+      body: (queryParams) => ({
+        name: 'updateConfiguration',
+        httpMethod: 'put',
+        path: '/configurations/{id}',
+        pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+        queryParams,
+        headerParams: [],
+        requestBody: { kind: 'model', name: 'UpdateConfiguration' },
+        response: { kind: 'model', name: 'Configuration' },
+        errors: [],
+        injectIdempotencyKey: false,
+      }),
+      delete: (queryParams) => ({
+        name: 'deleteConfiguration',
+        httpMethod: 'delete',
+        path: '/configurations/{id}',
+        pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+        queryParams,
+        headerParams: [],
+        response: { kind: 'primitive', type: 'unknown' },
+        errors: [],
+        injectIdempotencyKey: false,
+      }),
+      paginated: (queryParams) => ({
+        name: 'listConfigurations',
+        httpMethod: 'get',
+        path: '/configurations',
+        pathParams: [],
+        queryParams,
+        headerParams: [],
+        response: { kind: 'model', name: 'Configuration' },
+        errors: [],
+        pagination: {
+          strategy: 'cursor',
+          param: 'after',
+          dataPath: 'data',
+          itemType: { kind: 'model', name: 'Configuration' },
+        },
+        injectIdempotencyKey: false,
+      }),
+    };
+    const render = (shape: string, queryParams: QueryParams): string => {
+      const service: Service = { name: 'Configurations', operations: [shapes[shape](queryParams)] };
+      const spec: ApiSpec = { ...emptySpec, enums: [ownershipEnum], models: configurationModels, services: [service] };
+      return generateResources([service], { ...ctx, spec })[0].content;
+    };
+    const everyShape = Object.keys(shapes);
+
+    it.each(everyShape)('writes a plain array when no %s query value can be null', (shape) => {
+      const content = render(shape, [ownership, tenant]);
+      expect(content).toContain(
+        [
+          '        $query = [',
+          "            'ownership' => $ownership->value,",
+          "            'tenant' => $tenant,",
+          '        ];',
+        ].join('\n'),
+      );
+      expect(content).not.toContain('$query = array_filter([');
+    });
+
+    it.each(everyShape)('filters nulls when an optional %s query value can be null', (shape) => {
+      const content = render(shape, [ownership, slug]);
+      expect(content).toContain(
+        [
+          '        $query = array_filter([',
+          "            'ownership' => $ownership->value,",
+          "            'slug' => $slug,",
+          '        ], fn ($v) => $v !== null);',
+        ].join('\n'),
+      );
+    });
+
+    it.each(everyShape)('filters nulls when a required %s query value is nullable', (shape) => {
+      const content = render(shape, [nullableTenant]);
+      expect(content).toContain(
+        [
+          '        $query = array_filter([',
+          "            'tenant' => $tenant,",
+          '        ], fn ($v) => $v !== null);',
+        ].join('\n'),
+      );
+    });
+
+    it('keeps the null filter for a URL builder, whose enum defaults stay nullable', () => {
+      const op = shapes.get([ownership]);
+      const service: Service = { name: 'Configurations', operations: [op] };
+      const spec: ApiSpec = { ...emptySpec, enums: [ownershipEnum], models: configurationModels, services: [service] };
+      const content = generateResources([service], {
+        ...ctx,
+        spec,
+        resolvedOperations: [
+          {
+            operation: op,
+            service,
+            methodName: 'get_configuration_url',
+            mountOn: 'Configurations',
+            defaults: {},
+            inferFromClient: [],
+            urlBuilder: true,
+          },
+        ],
+      })[0].content;
+
+      expect(content).toContain(
+        [
+          '        $query = array_filter([',
+          "            'ownership' => $ownership?->value,",
+          '        ], fn ($v) => $v !== null);',
+        ].join('\n'),
+      );
+    });
+  });
+
   it('generates paginated list method', () => {
     const result = generateResources(services, ctx);
 
@@ -1018,7 +1178,7 @@ describe('generateResources', () => {
     expect(content).toMatch(/function getProfileAndToken\(\s*string \$code/);
   });
 
-  it('serializes required date-time body fields via RFC3339_EXTENDED', () => {
+  it('serializes date-time body fields and query params through the shared UTC Z formatter', () => {
     const dtModels: Model[] = [
       {
         name: 'ExportCreation',
@@ -1052,10 +1212,47 @@ describe('generateResources', () => {
     const dtSpec: ApiSpec = { ...emptySpec, models: dtModels, services: dtServices };
     const content = generateResources(dtServices, { ...ctx, spec: dtSpec })[0].content;
 
-    // date-time body fields must be formatted, not passed as raw \DateTimeImmutable
-    expect(content).toContain("'range_start' => $rangeStart->format(\\DateTimeInterface::RFC3339_EXTENDED)");
-    expect(content).toContain("'range_end' => $rangeEnd->format(\\DateTimeInterface::RFC3339_EXTENDED)");
+    // date-time body fields go through the one runtime formatter (UTC, `Z`);
+    // `RFC3339_EXTENDED` kept the value's own offset, which the API rejects
+    // (oagen-emitters#293).
+    expect(content).toContain("'range_start' => \\WorkOS\\Internal\\DateTimeFormat::iso8601($rangeStart)");
+    expect(content).toContain("'range_end' => \\WorkOS\\Internal\\DateTimeFormat::iso8601($rangeEnd)");
+    expect(content).not.toContain('RFC3339_EXTENDED');
     // plain string fields are unaffected
     expect(content).toContain("'organization_id' => $organizationId");
+
+    // Optional date-time query params (the Events range filter): the helper
+    // passes null through and array_filter drops the key, so no nullsafe call.
+    const eventsServices: Service[] = [
+      {
+        name: 'Events',
+        operations: [
+          {
+            name: 'listEvents',
+            httpMethod: 'get',
+            path: '/events',
+            pathParams: [],
+            queryParams: [
+              { name: 'events', type: { kind: 'array', items: { kind: 'primitive', type: 'string' } }, required: true },
+              {
+                name: 'range_start',
+                type: { kind: 'primitive', type: 'string', format: 'date-time' },
+                required: false,
+              },
+              { name: 'range_end', type: { kind: 'primitive', type: 'string', format: 'date-time' }, required: false },
+            ],
+            headerParams: [],
+            response: { kind: 'model', name: 'Export' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ];
+    const eventsSpec: ApiSpec = { ...emptySpec, models: dtModels, services: eventsServices };
+    const events = generateResources(eventsServices, { ...ctx, spec: eventsSpec })[0].content;
+    expect(events).toContain("'range_start' => \\WorkOS\\Internal\\DateTimeFormat::iso8601($rangeStart),");
+    expect(events).toContain("'range_end' => \\WorkOS\\Internal\\DateTimeFormat::iso8601($rangeEnd),");
+    expect(events).not.toContain('RFC3339_EXTENDED');
   });
 });

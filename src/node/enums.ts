@@ -1,11 +1,35 @@
+import { tsStringLiteral } from './strings.js';
 import type { Enum, EmitterContext, GeneratedFile, Model, Service } from '@workos/oagen';
-import { collectFieldDependencies, toPascalCase, walkTypeRef } from '@workos/oagen';
-import { fileName, resolveServiceDir, buildServiceNameMap } from './naming.js';
+import { collectFieldDependencies, walkTypeRef } from '@workos/oagen';
+import { fileName, resolveServiceDir, buildServiceNameMap, toPascalCase } from './naming.js';
 import { docComment, assignModelsToEmittableServices } from './utils.js';
 import { isInlineEnum } from './type-map.js';
 import { isNodeOwnedService } from './options.js';
 import { liveSurfaceConstEnumMembers, liveSurfaceInterfacePath } from './live-surface.js';
-import { isEnumInScope } from '../shared/resolved-ops.js';
+import { isEnumInScope, declaredParams } from '../shared/resolved-ops.js';
+
+/**
+ * PascalCase a wire value into a member name, unique within `taken`.
+ *
+ * Wire values may legitimately start with a digit (e.g. `1_MONTH`), which
+ * `toPascalCase` preserves and TypeScript rejects both as an enum member and as
+ * an unquoted object key. Prefix those; the member's value carries the real
+ * wire string.
+ *
+ * The prefix can itself collide — `1_MONTH` and a sibling `VALUE_1_MONTH` both
+ * pascal-case to `Value1Month` — so suffix until unique, as the dotnet, kotlin,
+ * and ruby emitters do. Dropping the loser instead would silently omit a wire
+ * value from the const object and the union type derived from it.
+ */
+function memberNameFor(value: string, taken: Set<string>): string {
+  const pascal = toPascalCase(value);
+  const base = !pascal || /^[0-9]/.test(pascal) ? `Value${pascal}` : pascal;
+  let name = base;
+  let suffix = 2;
+  while (taken.has(name)) name = `${base}${suffix++}`;
+  taken.add(name);
+  return name;
+}
 
 export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile[] {
   if (enums.length === 0) return [];
@@ -54,23 +78,29 @@ export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile
       hasNewValues = missingValues.length > 0;
 
       lines.push(`export enum ${enumDef.name} {`);
+      // Seed with the baseline's own member names so an appended value cannot
+      // redeclare one of them.
+      const takenMembers = new Set(Object.keys(baselineEnum.members));
       for (const [memberName, memberValue] of Object.entries(baselineEnum.members)) {
-        const valueStr = typeof memberValue === 'string' ? `'${memberValue}'` : String(memberValue);
+        const valueStr = typeof memberValue === 'string' ? tsStringLiteral(memberValue) : String(memberValue);
         lines.push(`  ${memberName} = ${valueStr},`);
       }
       for (const val of missingValues) {
-        const memberName = toPascalCase(val);
-        lines.push(`  ${memberName} = '${val}',`);
+        const memberName = memberNameFor(val, takenMembers);
+        lines.push(`  ${memberName} = ${tsStringLiteral(val)},`);
       }
       lines.push('}');
     } else if (baselineAlias?.value) {
-      const baselineValues = extractLiteralUnionValues(baselineAlias.value);
+      const baselineValues = extractLiteralUnionTokens(baselineAlias.value);
       const irValues = enumDef.values.map((v) => String(v.value));
-      const missing = irValues.filter((v) => !baselineValues.has(v));
+      const missing = irValues.filter(
+        (v) => !baselineValues.has(tsStringLiteral(v)) && !baselineValues.has(JSON.stringify(v)),
+      );
       hasNewValues = missing.length > 0;
       if (missing.length > 0) {
-        const allValues = [...baselineValues, ...missing];
-        const parts = allValues.map((v) => `'${v}'`);
+        // Keep baseline source intact: decoding and re-encoding escaped tokens
+        // would change wire values or lose non-literal union members.
+        const parts = [baselineAlias.value, ...missing.map(tsStringLiteral)];
         lines.push(`export type ${enumDef.name} = ${parts.join(' | ')};`);
       } else {
         lines.push(`export type ${enumDef.name} = ${baselineAlias.value};`);
@@ -91,22 +121,38 @@ export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile
       //      with a member for this exact value, reuse the existing member
       //      name. This preserves acronym casing (`DSync`, `SAML`, `JWT`)
       //      that the simpler `toPascalCase` would otherwise flatten.
-      //   2. Otherwise PascalCase the value.
-      //   3. Skip duplicate values and duplicate member names — the union
-      //      type derived from the const captures every kept value.
+      //   2. Otherwise PascalCase the value, suffixed to stay unique and never
+      //      claiming a name some other value already ships under.
+      //   3. Skip duplicate values. Two values claiming one shipped name still
+      //      yields one member — a shipped name is never suffixed, since
+      //      renaming it is the breaking change (1) exists to avoid.
       const values = enumDef.values;
       const existingMembers = liveSurfaceConstEnumMembers(enumDef.name);
-      const seenMembers = new Set<string>();
+      // Reserve every shipped member name before deriving any generated one.
+      // Values are visited in spec order, so without this pre-pass a generated
+      // name could claim a shipped name first and displace the value that
+      // already ships under it — dropping that value from the const object and
+      // the union derived from it.
+      const taken = new Set<string>();
+      for (const v of values) {
+        const shipped = existingMembers?.get(String(v.value));
+        if (shipped) taken.add(shipped);
+      }
+      const emitted = new Set<string>();
       const seenValues = new Set<string>();
       lines.push(`export const ${enumDef.name} = {`);
       for (const v of values) {
         const valueKey = String(v.value);
         if (seenValues.has(valueKey)) continue;
         seenValues.add(valueKey);
-        const memberName = existingMembers?.get(valueKey) ?? toPascalCase(valueKey);
-        if (seenMembers.has(memberName)) continue;
-        seenMembers.add(memberName);
-        const valueStr = typeof v.value === 'string' ? `'${v.value}'` : String(v.value);
+        // memberNameFor reserves the name it returns into `taken`. A shipped
+        // name is already reserved, so it is deduped against what was actually
+        // emitted — two values claiming one shipped name still yields one.
+        const shipped = existingMembers?.get(valueKey);
+        if (shipped && emitted.has(shipped)) continue;
+        const memberName = shipped ?? memberNameFor(valueKey, taken);
+        emitted.add(memberName);
+        const valueStr = typeof v.value === 'string' ? tsStringLiteral(v.value) : String(v.value);
         if (v.description || v.deprecated) {
           const parts: string[] = [];
           if (v.description) parts.push(v.description);
@@ -133,14 +179,8 @@ export function generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile
   return files;
 }
 
-function extractLiteralUnionValues(aliasValue: string): Set<string> {
-  const values = new Set<string>();
-  const regex = /'([^']+)'/g;
-  let match;
-  while ((match = regex.exec(aliasValue)) !== null) {
-    values.add(match[1]);
-  }
-  return values;
+function extractLiteralUnionTokens(aliasValue: string): Set<string> {
+  return new Set(aliasValue.match(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g) ?? []);
 }
 
 export function assignEnumsToServices(
@@ -160,7 +200,7 @@ export function assignEnumsToServices(
       };
       if (op.requestBody) collect(op.requestBody);
       collect(op.response);
-      for (const p of [...op.pathParams, ...op.queryParams, ...op.headerParams, ...(op.cookieParams ?? [])]) {
+      for (const p of declaredParams(op)) {
         collect(p.type);
       }
       for (const name of refs) {

@@ -1,7 +1,9 @@
+import { phpStringLiteral } from './strings.js';
 import type { Model, TypeRef, EmitterContext, GeneratedFile } from '@workos/oagen';
 import { mapTypeRef, mapTypeRefForPHPDoc } from './type-map.js';
 import { className, enumClassName, domainFieldName } from './naming.js';
 import { phpDocComment } from './utils.js';
+import { dateTimeWireExpr } from './runtime.js';
 
 // Import and re-export shared model detection utilities
 import {
@@ -29,9 +31,11 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       '',
       'trait JsonSerializableTrait',
       '{',
-      '    public function jsonSerialize(): array',
+      '    public function jsonSerialize(): array|\\stdClass',
       '    {',
-      '        return $this->toArray();',
+      '        $data = $this->toArray();',
+      '        // json_encode writes a list (`[]` or sequential int keys) as a JSON array; the API expects an object.',
+      '        return array_is_list($data) ? (object) $data : $data;',
       '    }',
       '}',
     ].join('\n'),
@@ -127,16 +131,28 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     lines.push('');
     lines.push('    public function toArray(): array');
     lines.push('    {');
-    lines.push('        return [');
-    for (const field of allFields) {
+    const entry = (field: (typeof allFields)[number]): string => {
       // DOMAIN identifier: the `$this->...` property being serialized.
       const phpName = domainFieldName(field);
       // WIRE key: the JSON key emitted into the array (stays `field.name`).
       const wireName = field.name;
-      const serialized = generateToArrayValue(field.type, `$this->${phpName}`, !field.required);
-      lines.push(`            '${wireName}' => ${serialized},`);
+      const serialized = generateToArrayValue(field.type, `$this->${phpName}`, !field.required, ctx.namespacePascal);
+      return `            ${phpStringLiteral(wireName)} => ${serialized},`;
+    };
+    const kept = allFields.filter((f) => !isOmittedWhenNull(f));
+    const omittable = allFields.filter(isOmittedWhenNull);
+    if (kept.length > 0 || omittable.length === 0) {
+      lines.push('        return [');
+      for (const field of kept) lines.push(entry(field));
     }
-    lines.push('        ];');
+    if (omittable.length === 0) {
+      lines.push('        ];');
+    } else {
+      // `+` keeps keys as written; spreading would renumber integer-like keys.
+      lines.push(kept.length > 0 ? '        ] + array_filter([' : '        return array_filter([');
+      for (const field of omittable) lines.push(entry(field));
+      lines.push('        ], fn ($v) => $v !== null);');
+    }
     lines.push('    }');
 
     lines.push('}');
@@ -189,22 +205,22 @@ function generateFromArrayAccessor(ref: TypeRef, wireName: string, required: boo
   const isNullable = ref.kind === 'nullable';
   if (!required || isNullable) {
     const innerRef = isNullable ? ref.inner : ref;
-    const inner = generateFromArrayValue(innerRef, `$data['${wireName}']`);
+    const inner = generateFromArrayValue(innerRef, `$data[${phpStringLiteral(wireName)}]`);
     if (isComplexType(innerRef)) {
-      return `isset($data['${wireName}']) ? ${inner} : null`;
+      return `isset($data[${phpStringLiteral(wireName)}]) ? ${inner} : null`;
     }
     if (isNullable) {
-      return `$data['${wireName}'] ?? null`;
+      return `$data[${phpStringLiteral(wireName)}] ?? null`;
     }
-    return `$data['${wireName}'] ?? null`;
+    return `$data[${phpStringLiteral(wireName)}] ?? null`;
   }
   // Literal fields have a statically known value; use ?? with a default
   // so deserialization is resilient when the API omits the key.
   if (ref.kind === 'literal') {
-    return `$data['${wireName}'] ?? ${phpLiteralDefault(ref.value)}`;
+    return `$data[${phpStringLiteral(wireName)}] ?? ${phpLiteralDefault(ref.value)}`;
   }
   // Required field: access directly
-  return generateFromArrayValue(ref, `$data['${wireName}']`);
+  return generateFromArrayValue(ref, `$data[${phpStringLiteral(wireName)}]`);
 }
 
 /**
@@ -252,11 +268,13 @@ function generateFromArrayValue(ref: TypeRef, accessor: string): string {
         const entries = Object.entries(ref.discriminator.mapping);
         if (entries.length > 0) {
           const arms = entries
-            .map(([value, modelName]) => `'${value}' => ${className(modelName)}::fromArray(${accessor})`)
+            .map(
+              ([value, modelName]) => `${phpStringLiteral(value)} => ${className(modelName)}::fromArray(${accessor})`,
+            )
             .join(', ');
           const discProp = ref.discriminator.property;
-          const throwArm = `default => throw new \\UnexpectedValueException(sprintf('Unknown ${discProp}: %s', json_encode(${accessor}['${discProp}'] ?? null)))`;
-          return `match (${accessor}['${discProp}'] ?? null) { ${arms}, ${throwArm} }`;
+          const throwArm = `default => throw new \\UnexpectedValueException(sprintf(${phpStringLiteral(`Unknown ${discProp}: %s`)}, json_encode(${accessor}[${phpStringLiteral(discProp)}] ?? null)))`;
+          return `match (${accessor}[${phpStringLiteral(discProp)}] ?? null) { ${arms}, ${throwArm} }`;
         }
       }
       const resolved = resolveDegenerateUnion(ref);
@@ -274,7 +292,7 @@ function generateFromArrayValue(ref: TypeRef, accessor: string): string {
 function phpLiteralDefault(value: string | number | boolean | null): string {
   if (value === null) return 'null';
   if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'string') return `'${value}'`;
+  if (typeof value === 'string') return phpStringLiteral(value);
   return String(value);
 }
 
@@ -302,25 +320,58 @@ function isComplexType(ref: TypeRef): boolean {
 }
 
 /**
+ * An optional field whose type has no `null` on the wire is left out of
+ * `toArray()` when unset, as the Python emitter's to_dict does; sending `null`
+ * for it is a schema violation the API can reject. Required fields and fields
+ * that accept null are always written, so an explicit null still reaches the API.
+ * A model left with no written field encodes as `{}` through jsonSerialize().
+ */
+function isOmittedWhenNull(field: { required: boolean; type: TypeRef }): boolean {
+  return !field.required && !acceptsNull(field.type);
+}
+
+/**
+ * True when `null` is a value the type admits on the wire. Nullability can sit
+ * inside a union (`anyOf: [string, string | null]`) or be a `null` literal, not
+ * only on a top-level `nullable` wrapper. `unknown` admits anything, null included.
+ */
+function acceptsNull(ref: TypeRef): boolean {
+  switch (ref.kind) {
+    case 'nullable':
+      return true;
+    case 'literal':
+      return ref.value === null;
+    case 'union':
+      return ref.variants.some(acceptsNull);
+    case 'primitive':
+      return ref.type === 'unknown';
+    default:
+      return false;
+  }
+}
+
+/**
  * Generate the toArray serialization expression for a field value.
  */
-function generateToArrayValue(ref: TypeRef, accessor: string, nullable = false): string {
+function generateToArrayValue(ref: TypeRef, accessor: string, nullable = false, namespace = 'WorkOS'): string {
   const ns = nullable ? '?' : '';
   switch (ref.kind) {
     case 'primitive':
       if (ref.format === 'date-time') {
-        return `${accessor}${ns}->format(\\DateTimeInterface::RFC3339_EXTENDED)`;
+        // The helper passes `null` through, so a nullable field needs no guard.
+        return dateTimeWireExpr(namespace, accessor);
       }
       return accessor;
     case 'model':
-      return `${accessor}${ns}->toArray()`;
+      // jsonSerialize(), not toArray(): a nested model with nothing written must still encode as `{}`.
+      return `${accessor}${ns}->jsonSerialize()`;
     case 'enum':
       return nullable ? `${accessor}?->value` : `${accessor}->value`;
     case 'array':
       if (ref.items.kind === 'model') {
         return nullable
-          ? `${accessor} !== null ? array_map(fn ($item) => $item->toArray(), ${accessor}) : null`
-          : `array_map(fn ($item) => $item->toArray(), ${accessor})`;
+          ? `${accessor} !== null ? array_map(fn ($item) => $item->jsonSerialize(), ${accessor}) : null`
+          : `array_map(fn ($item) => $item->jsonSerialize(), ${accessor})`;
       }
       if (ref.items.kind === 'enum') {
         return nullable
@@ -328,23 +379,24 @@ function generateToArrayValue(ref: TypeRef, accessor: string, nullable = false):
           : `array_map(fn ($item) => $item->value, ${accessor})`;
       }
       if (ref.items.kind === 'primitive' && ref.items.format === 'date-time') {
+        const item = dateTimeWireExpr(namespace, '$item');
         return nullable
-          ? `${accessor} !== null ? array_map(fn ($item) => $item->format(\\DateTimeInterface::RFC3339_EXTENDED), ${accessor}) : null`
-          : `array_map(fn ($item) => $item->format(\\DateTimeInterface::RFC3339_EXTENDED), ${accessor})`;
+          ? `${accessor} !== null ? array_map(fn ($item) => ${item}, ${accessor}) : null`
+          : `array_map(fn ($item) => ${item}, ${accessor})`;
       }
       return accessor;
     case 'nullable':
-      return generateToArrayValue(ref.inner, accessor, true);
+      return generateToArrayValue(ref.inner, accessor, true, namespace);
     case 'map':
       return accessor;
     case 'union': {
       const resolved = resolveDegenerateUnion(ref);
-      if (resolved) return generateToArrayValue(resolved, accessor, nullable);
+      if (resolved) return generateToArrayValue(resolved, accessor, nullable, namespace);
       // Polymorphic union of model variants: PHP dispatches to the concrete
-      // instance's toArray() at runtime, so a single ->toArray() call serializes
+      // instance's jsonSerialize() at runtime, so a single call serializes
       // any branch correctly without a match here.
       if (ref.variants.every((v) => v.kind === 'model')) {
-        return `${accessor}${ns}->toArray()`;
+        return `${accessor}${ns}->jsonSerialize()`;
       }
       // Heterogeneous unions involving models or enums have no uniform
       // serialization strategy (->toArray() vs ->value vs raw scalar), so fail

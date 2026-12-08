@@ -1,3 +1,4 @@
+import { tsStringLiteral } from './strings.js';
 // @oagen-ignore: Operation.async — all TypeScript SDK methods are async by nature
 
 import fs from 'node:fs';
@@ -11,7 +12,6 @@ import type {
   Model,
   ResolvedOperation,
 } from '@workos/oagen';
-import { toPascalCase, toCamelCase } from '@workos/oagen';
 import type { OperationPlan } from '@workos/oagen';
 import { mapTypeRef, isInlineEnum } from './type-map.js';
 import {
@@ -20,6 +20,7 @@ import {
   liveSurfaceHasAutogenFile,
   liveSurfaceInterfacePath,
 } from './live-surface.js';
+import { operationDoc } from '../shared/operation-doc.js';
 
 /**
  * Render the request-body argument for an HTTP call.
@@ -62,6 +63,8 @@ import {
   wireInterfaceName,
   buildExportedClassNameSet,
   resolveServiceTarget,
+  toPascalCase,
+  toCamelCase,
 } from './naming.js';
 import {
   docComment,
@@ -1499,7 +1502,8 @@ function renderMethod(
   // mechanisms instead.
   {
     const docParts: string[] = [];
-    if (op.description) docParts.push(op.description);
+    const doc = operationDoc(op);
+    if (doc) docParts.push(doc);
     for (const param of op.pathParams) {
       const paramName = fieldName(param.name);
       // When the overlay folds a path param into the options object,
@@ -1695,7 +1699,7 @@ function renderMethod(
       // Flatten all parts, splitting multiline descriptions into individual lines
       const allLines: string[] = [];
       for (const part of docParts) {
-        for (const line of part.split('\n')) {
+        for (const line of part.replace(/\*\//g, '*\u200b/').split('\n')) {
           allLines.push(line);
         }
       }
@@ -2355,7 +2359,7 @@ function renderGetMethod(
 
 /** Convert a JS value to a TypeScript literal. */
 function tsLiteral(value: string | number | boolean): string {
-  if (typeof value === 'string') return `'${value.replace(/'/g, "\\'")}'`;
+  if (typeof value === 'string') return tsStringLiteral(value);
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   return String(value);
 }
@@ -2416,7 +2420,8 @@ function renderUrlBuilderMethod(
   // Concise JSDoc — url builders return a string, not a Promise.
   {
     const docParts: string[] = [];
-    if (op.description) docParts.push(op.description);
+    const doc = operationDoc(op);
+    if (doc) docParts.push(doc);
     docParts.push('@returns {string} The constructed URL.');
     if (op.deprecated) docParts.push('@deprecated');
     const allLines = docParts.flatMap((p) => p.split('\n'));
@@ -2697,7 +2702,7 @@ function renderUnionBodySerializer(
     const resolved = resolveInterfaceName(modelName, ctx);
     // Switch on a typed discriminator narrows `payload` to the variant, so the
     // serializer call type-checks without any casts.
-    cases.push(`case '${value}': return serialize${resolved}(payload)`);
+    cases.push(`case ${tsStringLiteral(value)}: return serialize${resolved}(payload)`);
   }
   // Assign `payload` to `never` in the default branch to get a compile-time
   // exhaustiveness check — if a new variant is added to the union but not to
@@ -2867,7 +2872,9 @@ function mapParamType(type: TypeRef, specEnumNames: Set<string>): string {
   if (type.kind === 'enum' && !specEnumNames.has(type.name)) {
     // Inline enum with no generated file — render values as string literal union
     if (type.values && type.values.length > 0) {
-      return type.values.map((v: string | number) => (typeof v === 'string' ? `'${v}'` : String(v))).join(' | ');
+      return type.values
+        .map((v: string | number) => (typeof v === 'string' ? tsStringLiteral(v) : String(v)))
+        .join(' | ');
     }
     return 'string';
   }

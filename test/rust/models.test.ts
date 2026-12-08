@@ -22,6 +22,72 @@ const ctx: EmitterContext = {
 };
 
 describe('rust/models', () => {
+  it('passes sensitivity markers and sibling descriptions through model rendering', () => {
+    const model: Model = {
+      name: 'SensitivePayload',
+      fields: [
+        { name: 'value', type: { kind: 'primitive', type: 'string', format: 'password' }, required: false },
+        {
+          name: 'uri',
+          type: { kind: 'primitive', type: 'string' },
+          required: true,
+          description: 'A URI containing the value.',
+        },
+        {
+          name: 'token_url',
+          type: { kind: 'primitive', type: 'string' },
+          required: true,
+          description: 'The provider token endpoint.',
+        },
+        { name: 'user_code', type: { kind: 'primitive', type: 'string', format: 'password' }, required: true },
+        {
+          name: 'verification_uri_complete',
+          type: { kind: 'primitive', type: 'string', format: 'uri' },
+          required: true,
+          description: 'Verification URI that includes the user code.',
+        },
+        {
+          name: 'verification_uri',
+          type: { kind: 'primitive', type: 'string', format: 'uri' },
+          required: true,
+          description: 'The end-user verification URI.',
+        },
+      ],
+    };
+    const file = generateModels([model], ctx, new UnionRegistry()).find(
+      (f) => f.path === 'src/models/sensitive_payload.rs',
+    )!;
+    expect(file.content).toContain('pub value: Option<crate::SecretString>');
+    expect(file.content).toContain('pub uri: crate::SecretString');
+    expect(file.content).toContain('pub token_url: String');
+    expect(file.content).toContain('pub user_code: crate::SecretString');
+    expect(file.content).toContain('pub verification_uri_complete: crate::SecretString');
+    expect(file.content).toContain('pub verification_uri: String');
+  });
+
+  it('derives the #[deprecated] note for a deprecated field from its description', () => {
+    const model: Model = {
+      name: 'Org',
+      fields: [
+        {
+          name: 'domains',
+          type: { kind: 'primitive', type: 'string' },
+          required: false,
+          deprecated: true,
+          description: 'Deprecated. Use `domain_data` instead.',
+        },
+        { name: 'legacy', type: { kind: 'primitive', type: 'string' }, required: false, deprecated: true },
+      ],
+    };
+    const file = generateModels([model], ctx, new UnionRegistry()).find((f) => f.path === 'src/models/org.rs')!;
+    expect(file.content).toContain(
+      '    #[deprecated(note = "Deprecated. Use `domain_data` instead.")]\n    pub domains: Option<String>,',
+    );
+    expect(file.content).toContain(
+      '    #[deprecated(note = "This field is deprecated.")]\n    pub legacy: Option<String>,',
+    );
+  });
+
   it('emits only an empty barrel when no models', () => {
     const files = generateModels([], ctx, new UnionRegistry());
     expect(files).toHaveLength(1);
@@ -206,6 +272,30 @@ describe('rust/models', () => {
     expect(f.content).toContain('/// Defaults to `true`.');
   });
 
+  it('preserves paragraph breaks in field docs so clippy does not see a lazy list continuation', () => {
+    const models: Model[] = [
+      {
+        name: 'ConnectedAccount',
+        description: 'A connected account.\n\nSee the guide.',
+        fields: [
+          {
+            name: 'state_reason',
+            type: { kind: 'primitive', type: 'string' },
+            required: false,
+            description:
+              'Why the connection is in its current state:\n- `membership_ended`: The member left.\n\nAdditional values may be added.',
+          },
+        ],
+      },
+    ];
+    const files = generateModels(models, ctx, new UnionRegistry());
+    const f = files.find((x) => x.path === 'src/models/connected_account.rs')!;
+    expect(f.content).toContain('/// A connected account.\n///\n/// See the guide.\n');
+    expect(f.content).toContain(
+      '    /// - `membership_ended`: The member left.\n    ///\n    /// Additional values may be added.\n',
+    );
+  });
+
   it('emits a barrel re-exporting each module', () => {
     const models: Model[] = [
       {
@@ -222,5 +312,49 @@ describe('rust/models', () => {
     expect(barrel.content).toContain('mod alpha;');
     expect(barrel.content).toContain('mod beta;');
     expect(barrel.content).toContain('pub use alpha::*;');
+  });
+});
+
+describe('rust/models overlay file hints', () => {
+  it('keeps every model at its own module path even when the overlay points it at another file', () => {
+    const field = (name: string): Model['fields'][number] => ({
+      name,
+      type: { kind: 'primitive', type: 'string' },
+      required: true,
+    });
+    const fields = ['object', 'access_token', 'expires_at'].map(field);
+    const models: Model[] = [
+      { name: 'DataIntegrationAccessTokenResponseWithAccessTokenAccessToken', fields },
+      { name: 'DataIntegrationAccessTokenResponseAccessToken', fields },
+    ];
+
+    const files = generateModels(
+      models,
+      {
+        ...ctx,
+        spec: { ...emptySpec, models },
+        // A baseline surface matched the look-alike onto the existing struct's file.
+        overlayLookup: {
+          methodByOperation: new Map(),
+          fileBySymbol: new Map([
+            [
+              'DataIntegrationAccessTokenResponseWithAccessTokenAccessToken',
+              'src/models/data_integration_access_token_response_access_token.rs',
+            ],
+          ]),
+        } as unknown as EmitterContext['overlayLookup'],
+      },
+      new UnionRegistry(),
+    );
+
+    const paths = files.map((f) => f.path);
+    expect(paths).toContain('src/models/data_integration_access_token_response_with_access_token_access_token.rs');
+    expect(paths).toContain('src/models/data_integration_access_token_response_access_token.rs');
+
+    // Every module the barrel declares has a file behind it.
+    const barrel = files.find((f) => f.path === 'src/models/mod.rs')!.content;
+    const declared = [...barrel.matchAll(/^mod (\w+);$/gm)].map((m) => m[1]).filter((m) => m !== '_unions');
+    expect(declared).toContain('data_integration_access_token_response_with_access_token_access_token');
+    for (const mod of declared) expect(paths).toContain(`src/models/${mod}.rs`);
   });
 });

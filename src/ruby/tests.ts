@@ -1,9 +1,9 @@
 import type { ApiSpec, EmitterContext, GeneratedFile, Model, Operation, ResolvedWrapper, TypeRef } from '@workos/oagen';
-import { assignModelsToServices } from '@workos/oagen';
 import {
   className,
   fileName,
   fieldName,
+  bodyFieldKwargRenames,
   domainFieldName,
   safeParamName,
   scopedGroupVariantClassName,
@@ -19,12 +19,19 @@ import {
   lookupResolved,
   buildHiddenParams,
   collectBodyFieldTypes,
+  groupTypeBaseName,
+  assignModelsByPrimarySurface,
   isModelInScope,
   isScopedRun,
   fileExistsAfterRun,
 } from '../shared/resolved-ops.js';
-import { type AggregateBlock, readPriorFile, reconcileScopedBlocks } from '../shared/scoped-aggregate-merge.js';
-import { isListWrapperModel, isListMetadataModel } from '../shared/model-utils.js';
+import {
+  type AggregateBlock,
+  keysWithInScopeOwner,
+  readPriorFile,
+  reconcileScopedBlocks,
+} from '../shared/scoped-aggregate-merge.js';
+import { isListWrapperModel, buildListScaffoldingSkip, isPaginatedBareArray } from '../shared/model-utils.js';
 import { classifyUnassignedModel } from './models.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { buildGroupOwnerMap, pickVariantParamType } from './parameter-groups.js';
@@ -95,7 +102,7 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
           modelByName.get(op.response.name) &&
           (isListWrapperModel(modelByName.get(op.response.name)!) || false)) ||
         // Also detect paginated endpoints whose IR response is typed as array
-        (op.response.kind === 'array' && !!op.pagination);
+        isPaginatedBareArray(op);
 
       const _isDelete = op.httpMethod.toLowerCase() === 'delete';
       const httpMethodSym = `:${op.httpMethod.toLowerCase()}`;
@@ -256,9 +263,10 @@ const LEGACY_ROUNDTRIP_PATH = 'test/workos/test_model_round_trip.rb';
  * same-delta change to an out-of-scope model out of a scoped batch.
  */
 function generateModelRoundTripTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
-  const models = (spec.models as Model[]).filter((m) => !isListWrapperModel(m) && !isListMetadataModel(m));
+  const skipScaffolding = buildListScaffoldingSkip(spec.models as Model[], spec.services);
+  const models = (spec.models as Model[]).filter((m) => !skipScaffolding(m));
   const enumNames = new Set(spec.enums.map((e) => e.name));
-  const modelToService = assignModelsToServices(models, ctx.spec.services, ctx.modelHints);
+  const modelToService = assignModelsByPrimarySurface(models, ctx.spec.services, ctx.modelHints);
   const mountDirMap = buildMountDirMap(ctx);
   const dirFor = (modelName: string): string => {
     const service = modelToService.get(modelName);
@@ -321,6 +329,17 @@ function buildDirRoundTripFile(
 
   const newBlocks: AggregateBlock[] = [];
   const emitted = new Set<string>();
+  // Scope of every key this dir CONSIDERED, whether or not it goes on to produce
+  // a block. A scoped run drops the prior block of an in-scope model that
+  // produced none rather than carrying stale text over — its `.rb` WAS
+  // regenerated, so the frozen fixture asserts a shape the fresh model can't
+  // produce (see reconcileScopedBlocks). `fileName` is normalized and two IR
+  // names can collapse onto one (the dedup below); it is also the `.rb` path
+  // within this dir, so colliding models share ONE file and any in-scope owner
+  // regenerates it — keysWithInScopeOwner claims the key on that basis.
+  const inScopeKeys = keysWithInScopeOwner(
+    dirModels.map((m) => ({ key: fileName(m.name), inScope: isModelInScope(m.name, ctx) })),
+  );
   for (const model of dirModels) {
     // Avoid duplicate test names when two IR model names collapse to the same
     // snake_case file name (we use the file name as the test suffix).
@@ -408,7 +427,7 @@ function buildDirRoundTripFile(
       return null;
     }
   }
-  const methods = reconcileScopedBlocks(newBlocks, priorBlocks, scoped);
+  const methods = reconcileScopedBlocks(newBlocks, priorBlocks, scoped, inScopeKeys);
   if (methods.length === 0) return null;
 
   const lines: string[] = [];
@@ -535,28 +554,25 @@ function buildCallArgsStub(
   const seen = new Set<string>();
 
   // Path params (required).
-  const pathParamNames = new Set<string>();
   for (const p of op.pathParams ?? []) {
     const name = safeParamName(p.name);
-    pathParamNames.add(name);
     if (seen.has(name)) continue;
     seen.add(name);
     parts.push(`${name}: ${stubValueFor(p.type)}`);
   }
 
-  // Required body fields — expand from model if present.
-  // Apply path/body collision rename (body_ prefix) matching resources.ts.
+  // Required body fields — expand from model if present. A field that
+  // collides with a path param is passed as `body_<name>`, as the method
+  // declares it.
   const body = op.requestBody;
   if (body) {
     const bodyModel = resolveBodyModel(body, modelByName);
     if (bodyModel) {
+      const renames = bodyFieldKwargRenames(op.pathParams ?? [], bodyModel.fields, hiddenParams);
       for (const f of bodyModel.fields) {
         if (!f.required) continue;
         if (hiddenParams.has(f.name)) continue;
-        let name = fieldName(f.name);
-        if (pathParamNames.has(name)) {
-          name = `body_${name}`;
-        }
+        const name = renames.get(f.name) ?? fieldName(f.name);
         if (seen.has(name)) continue;
         seen.add(name);
         parts.push(`${name}: ${stubValueFor(f.type)}`);
@@ -599,7 +615,7 @@ function buildCallArgsStub(
       }
       const variantClass = scopedGroupVariantClassName(
         resolveServiceTarget(owner, exportedClasses),
-        group.name,
+        groupTypeBaseName(group),
         variant.name,
       );
       const fieldStubs = variant.parameters

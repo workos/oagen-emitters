@@ -22,16 +22,17 @@ import {
   serviceTypeName,
   localName,
   csLiteral,
-  clientFieldExpression,
+  inferredFieldValue,
   httpMethodCs,
   httpMethodHelperName,
   escapeXml,
   emitXmlDoc,
-  deprecationMessage,
   escapeCsAttributeString,
   humanize,
   modelClassName,
+  csTypeName,
 } from './naming.js';
+import { deprecationMessage } from '../shared/deprecation.js';
 import {
   buildResolvedLookup,
   lookupResolved,
@@ -42,8 +43,13 @@ import {
   hasHiddenParams,
   collectGroupedParamNames,
   collectBodyFieldTypes,
+  groupTypeBaseName,
 } from '../shared/resolved-ops.js';
+import { avoidReservedTypeName } from '../shared/naming-utils.js';
 import { generateWrapperMethods } from './wrappers.js';
+import { resolveRequestBodyModel } from '../shared/request-body.js';
+import { bearerOverrideScheme } from '../shared/security.js';
+import { operationDoc } from '../shared/operation-doc.js';
 
 /**
  * Return path params sorted by their first occurrence in the URL template.
@@ -93,14 +99,73 @@ export function generateResources(services: Service[], ctx: EmitterContext): Gen
 // Mutually-exclusive parameter group support
 // ---------------------------------------------------------------------------
 
-/** Abstract base class name for a parameter group (e.g. UserManagementRole). */
-function groupBaseClassName(mountName: string, groupName: string): string {
-  return `${className(mountName)}${className(groupName)}`;
+/**
+ * C# type names already claimed by generated models and enums.
+ *
+ * Parameter-group class names are derived from the mount and group names, so
+ * they can land on a name a model already owns: mount `AuditLogs` + group
+ * `retention` yields `AuditLogsRetention`, which is also the class generated for
+ * the `AuditLogsRetention` schema. Every generated type shares the one `WorkOS`
+ * namespace, so that is CS0101 rather than a shadow — the group types have to
+ * step aside.
+ */
+function reservedTypeNames(ctx: EmitterContext): Set<string> {
+  const reserved = new Set<string>();
+  for (const model of ctx.spec.models) reserved.add(modelClassName(model.name));
+  for (const enumDef of ctx.spec.enums) reserved.add(csTypeName(enumDef.name));
+  return reserved;
 }
 
-/** Concrete variant class name (e.g. UserManagementRoleSingle). */
-function groupVariantClassName(mountName: string, groupName: string, variantName: string): string {
-  return `${className(mountName)}${className(groupName)}${className(variantName)}`;
+/** Resolved class names for one parameter group: the base plus one per variant. */
+export interface GroupClassNames {
+  /** Abstract base class name (e.g. UserManagementRole). */
+  base: string;
+  /** Variant name from the spec to concrete class name (e.g. UserManagementRoleSingle). */
+  variants: Map<string, string>;
+}
+
+/**
+ * Resolve every distinct parameter group in a mount to its C# class names.
+ *
+ * Keyed on the group's type base name — its identity — so a group declared on
+ * several operations resolves to one set of classes, while two genuinely
+ * different groups never share a name. Each name a group claims joins the
+ * reserved set, so a group pushed off `<Base>` onto `<Base>Group` cannot land on
+ * the name a later group derives naturally: keying the earlier dedup on the
+ * derived name instead would have skipped the later group's declarations while
+ * its options property and `is` patterns still referenced them.
+ *
+ * The service file and the options file resolve from the same operation list, so
+ * both see the same names for the same groups.
+ */
+export function resolveGroupClassNames(
+  mountName: string,
+  operations: Operation[],
+  ctx: EmitterContext,
+): Map<string, GroupClassNames> {
+  const claimed = reservedTypeNames(ctx);
+  const resolved = new Map<string, GroupClassNames>();
+
+  for (const op of operations) {
+    for (const group of op.parameterGroups ?? []) {
+      const key = groupTypeBaseName(group);
+      if (resolved.has(key)) continue;
+
+      const base = avoidReservedTypeName(`${className(mountName)}${className(key)}`, claimed);
+      claimed.add(base);
+
+      const variants = new Map<string, string>();
+      for (const variant of group.variants) {
+        const variantClass = avoidReservedTypeName(`${base}${className(variant.name)}`, claimed);
+        claimed.add(variantClass);
+        variants.set(variant.name, variantClass);
+      }
+
+      resolved.set(key, { base, variants });
+    }
+  }
+
+  return resolved;
 }
 
 /**
@@ -119,24 +184,30 @@ function optionalMemberType(type: TypeRef): TypeRef {
  * for each variant containing the variant's parameters as properties.
  */
 function generateParameterGroupTypes(
-  mountName: string,
   op: Operation,
   models: Model[],
+  groupNames: Map<string, GroupClassNames>,
   emitted?: Set<string>,
 ): string[] {
   const lines: string[] = [];
   const bodyFieldTypes = collectBodyFieldTypes(op, models);
 
   for (const group of op.parameterGroups ?? []) {
-    const baseName = groupBaseClassName(mountName, group.name);
-    if (emitted?.has(baseName)) continue;
-    emitted?.add(baseName);
+    // Dedupe on the group's identity, not its class name: distinct groups can
+    // derive one name before disambiguation, and skipping the second would
+    // leave its variants referenced but never declared.
+    const groupKey = groupTypeBaseName(group);
+    if (emitted?.has(groupKey)) continue;
+    emitted?.add(groupKey);
+
+    const names = groupNames.get(groupKey)!;
+    const baseName = names.base;
 
     lines.push('');
     lines.push(`    public abstract class ${baseName} { }`);
 
     for (const variant of group.variants) {
-      const variantName = groupVariantClassName(mountName, group.name, variant.name);
+      const variantName = names.variants.get(variant.name)!;
       lines.push('');
       lines.push(`    public class ${variantName} : ${baseName}`);
       lines.push('    {');
@@ -172,21 +243,22 @@ function generateParameterGroupTypes(
  * (query string or request body).
  */
 function emitGroupSerialization(
-  mountName: string,
   op: Operation,
   indent: string,
   models: Model[],
   target: 'query' | 'body',
+  groupNames: Map<string, GroupClassNames>,
 ): string[] {
   const lines: string[] = [];
   const bodyFieldTypes = collectBodyFieldTypes(op, models);
 
   for (const group of op.parameterGroups ?? []) {
     const groupField = fieldName(group.name);
+    const names = groupNames.get(groupTypeBaseName(group))!;
     let first = true;
 
     for (const variant of group.variants) {
-      const variantName = groupVariantClassName(mountName, group.name, variant.name);
+      const variantName = names.variants.get(variant.name)!;
       // Use a short local variable derived from the variant name
       const localVar = localName(variant.name);
       const keyword = first ? 'if' : 'else if';
@@ -250,11 +322,11 @@ function emitParamValue(
       return [
         `${indent}if (${accessor} != null)`,
         `${indent}{`,
-        `${indent}    request.${method}("${wireName}", ${valueExpr});`,
+        `${indent}    request.${method}(${csLiteral(wireName)}, ${valueExpr});`,
         `${indent}}`,
       ];
     }
-    return [`${indent}request.${method}("${wireName}", ${valueExpr});`];
+    return [`${indent}request.${method}(${csLiteral(wireName)}, ${valueExpr});`];
   }
 
   if (inner.kind === 'enum') {
@@ -263,23 +335,23 @@ function emitParamValue(
       return [
         `${indent}if (${accessor} != null)`,
         `${indent}{`,
-        `${indent}    request.${method}("${wireName}", ${serExpr});`,
+        `${indent}    request.${method}(${csLiteral(wireName)}, ${serExpr});`,
         `${indent}}`,
       ];
     }
-    return [`${indent}request.${method}("${wireName}", ${serExpr});`];
+    return [`${indent}request.${method}(${csLiteral(wireName)}, ${serExpr});`];
   }
 
   if (needsNullGuard) {
     return [
       `${indent}if (${accessor} != null)`,
       `${indent}{`,
-      `${indent}    request.${method}("${wireName}", ${accessor});`,
+      `${indent}    request.${method}(${csLiteral(wireName)}, ${accessor});`,
       `${indent}}`,
     ];
   }
 
-  return [`${indent}request.${method}("${wireName}", ${accessor});`];
+  return [`${indent}request.${method}(${csLiteral(wireName)}, ${accessor});`];
 }
 
 /** Check whether any parameter group variant contains an enum-typed parameter. */
@@ -308,12 +380,20 @@ function groupsNeedJsonConvert(operations: Operation[], models: Model[]): boolea
  * `RequestOptions?`/`CancellationToken` pair. Mirrors the signature
  * construction in generateMethod.
  */
-function leadingParamCount(
+/** What an operation's options class would carry. */
+interface OptionsVisibility {
+  /** The request body has a field the caller sets (or is not a model). */
+  hasVisibleBodyFields: boolean;
+  /** The method takes an options class at all. */
+  hasParams: boolean;
+}
+
+function optionsVisibility(
   op: Operation,
   plan: OperationPlan,
   ctx: EmitterContext,
   resolvedOp?: ResolvedOperation,
-): number {
+): OptionsVisibility {
   const hidden = buildHiddenParams(resolvedOp);
   const groupedParams = collectGroupedParamNames(op);
   const hasGroups = (op.parameterGroups?.length ?? 0) > 0;
@@ -327,8 +407,47 @@ function leadingParamCount(
   } else if (hasBody) {
     hasVisibleBodyFields = true;
   }
-  const hasParams = hasVisibleBodyFields || hasVisibleQueryParams || hasGroups;
-  const hasBearerOverride = op.security?.some((s: any) => s.schemeName !== 'bearerAuth') ?? false;
+  return { hasVisibleBodyFields, hasParams: hasVisibleBodyFields || hasVisibleQueryParams || hasGroups };
+}
+
+/** The options parameter of an operation's generated method. */
+export interface OptionsParamPlan {
+  /** The options class the method takes. */
+  optionsClass: string;
+  /** False when the parameter is `options = null`. */
+  required: boolean;
+}
+
+/**
+ * The options parameter of the method generated for `op`, or null when the
+ * method takes none. A method takes a required options object when its request
+ * body has fields the caller sets; list methods and query-only methods take an
+ * optional one.
+ */
+export function planOptionsParam(
+  op: Operation,
+  mountName: string,
+  methodStem: string,
+  ctx: EmitterContext,
+  resolvedOp?: ResolvedOperation,
+): OptionsParamPlan | null {
+  const plan = planOperation(op);
+  const { hasVisibleBodyFields, hasParams } = optionsVisibility(op, plan, ctx, resolvedOp);
+  if (!hasParams) return null;
+  return {
+    optionsClass: optionsClassName(mountName, methodStem),
+    required: hasVisibleBodyFields && !plan.isPaginated,
+  };
+}
+
+function leadingParamCount(
+  op: Operation,
+  plan: OperationPlan,
+  ctx: EmitterContext,
+  resolvedOp?: ResolvedOperation,
+): number {
+  const { hasParams } = optionsVisibility(op, plan, ctx, resolvedOp);
+  const hasBearerOverride = bearerOverrideScheme(op) !== null;
   return op.pathParams.length + (hasBearerOverride ? 1 : 0) + (hasParams ? 1 : 0);
 }
 
@@ -338,6 +457,7 @@ function generateServiceFile(mountName: string, operations: Operation[], ctx: Em
   const csFile = `Services/${className(mountName)}/${svcTypeName}.cs`;
 
   const resolvedLookup = buildResolvedLookup(ctx);
+  const groupNames = resolveGroupClassNames(mountName, operations, ctx);
 
   // A generated method named DeleteAsync with exactly two leading parameters
   // (e.g. two path params) hides Service.DeleteAsync from the 4-argument
@@ -433,6 +553,7 @@ function generateServiceFile(mountName: string, operations: Operation[], ctx: Em
         op,
         plan,
         ctx,
+        groupNames,
         resolvedOp,
         hasCapturingDeleteAsync,
       );
@@ -446,7 +567,16 @@ function generateServiceFile(mountName: string, operations: Operation[], ctx: Em
       // Generate auto-pagination method for paginated list operations
       if (plan.isPaginated && op.pagination) {
         lines.push('');
-        const autoPagingCode = generateAutoPagingMethod(mountName, method, methodStem, op, plan, ctx, resolvedOp);
+        const autoPagingCode = generateAutoPagingMethod(
+          mountName,
+          method,
+          methodStem,
+          op,
+          plan,
+          ctx,
+          groupNames,
+          resolvedOp,
+        );
         lines.push(autoPagingCode);
       }
     }
@@ -485,6 +615,7 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
 
   const emittedOptions = new Set<string>();
   const emittedGroupTypes = new Set<string>();
+  const groupNames = resolveGroupClassNames(mountName, operations, ctx);
   for (const op of operations) {
     const plan = planOperation(op);
     const method = resolveCsMethodName(op, mountName, ctx);
@@ -501,18 +632,8 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
 
     const groupedParams = collectGroupedParamNames(op);
     const hasGroups = (op.parameterGroups?.length ?? 0) > 0;
-    const hasVisibleQueryParams =
-      op.queryParams.filter((qp) => !hidden.has(qp.name) && !groupedParams.has(qp.name)).length > 0;
     const hasBody = plan.hasBody && op.requestBody;
-    let hasVisibleBodyFields = false;
-    if (hasBody && op.requestBody?.kind === 'model') {
-      const bodyModel = ctx.spec.models.find((m) => op.requestBody?.kind === 'model' && m.name === op.requestBody.name);
-      if (bodyModel) hasVisibleBodyFields = bodyModel.fields.some((f) => !hidden.has(f.name));
-    } else if (hasBody) {
-      hasVisibleBodyFields = true;
-    }
-
-    if (!hasVisibleQueryParams && !hasVisibleBodyFields && !hasGroups) continue;
+    if (!optionsVisibility(op, plan, ctx, resolvedOp).hasParams) continue;
 
     emittedOptions.add(optionsClass);
     hasOptions = true;
@@ -522,7 +643,10 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
     const baseClass = isPaginated ? 'ListOptions' : 'BaseOptions';
 
     optionsLines.push('');
-    const opSummary = op.description?.split('\n').find((l) => l.trim()) ?? `${method} on ${mountName}`;
+    const opSummary =
+      operationDoc(op)
+        ?.split('\n')
+        .find((l) => l.trim()) ?? `${method} on ${mountName}`;
     optionsLines.push(
       `    /// <summary>Request options for <see cref="${className(mountName)}Service.${method}"/>: ${escapeXml(opSummary.trim())}</summary>`,
     );
@@ -532,8 +656,8 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
     const emittedFields = new Set<string>();
 
     // Body fields
-    if (hasBody && op.requestBody?.kind === 'model') {
-      const bodyModel = ctx.spec.models.find((m) => op.requestBody?.kind === 'model' && m.name === op.requestBody.name);
+    if (hasBody) {
+      const bodyModel = resolveRequestBodyModel(op, ctx.spec.models, '.NET');
       if (bodyModel) {
         for (const field of bodyModel.fields) {
           if (hidden.has(field.name)) continue;
@@ -569,7 +693,7 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
             const msg = escapeCsAttributeString(deprecationMessage(field.description, 'field'));
             optionsLines.push(`        [System.Obsolete("${msg}")]`);
           }
-          optionsLines.push(...emitJsonPropertyAttributes(field.name, { isRequiredEnum }));
+          optionsLines.push(...emitJsonPropertyAttributes(field.name, { isRequiredEnum, csName: csField }));
           optionsLines.push(`        public ${csType} ${csField} { get; set; }${initializer}`);
           optionsLines.push('');
         }
@@ -614,7 +738,7 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
         const msg = escapeCsAttributeString(deprecationMessage(param.description, 'parameter'));
         optionsLines.push(`        [System.Obsolete("${msg}")]`);
       }
-      optionsLines.push(...emitJsonPropertyAttributes(param.name, { isRequiredEnum }));
+      optionsLines.push(...emitJsonPropertyAttributes(param.name, { isRequiredEnum, csName: csField }));
       optionsLines.push(`        public ${csType} ${csField} { get; set; }${initializer}`);
       optionsLines.push('');
     }
@@ -626,6 +750,7 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
       const csField = fieldName(key);
       if (emittedFields.has(csField)) continue;
       emittedFields.add(csField);
+      optionsLines.push(...emitJsonPropertyAttributes(key, { csName: csField }));
       optionsLines.push(`        internal string ${csField} { get; set; } = default!;`);
       optionsLines.push('');
     }
@@ -633,13 +758,14 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
       const csField = fieldName(key);
       if (emittedFields.has(csField)) continue;
       emittedFields.add(csField);
+      optionsLines.push(...emitJsonPropertyAttributes(key, { csName: csField }));
       optionsLines.push(`        internal string ${csField} { get; set; } = default!;`);
       optionsLines.push('');
     }
 
     // Parameter group properties (serialized manually in the service method, not by JSON)
     for (const group of op.parameterGroups ?? []) {
-      const baseName = groupBaseClassName(mountName, group.name);
+      const baseName = groupNames.get(groupTypeBaseName(group))!.base;
       const csField = fieldName(group.name);
       optionsLines.push('        [JsonIgnore]');
       optionsLines.push('        [STJS.JsonIgnore]');
@@ -653,7 +779,7 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
 
     // Emit parameter group abstract base + concrete variant classes
     if (hasGroups) {
-      optionsLines.push(...generateParameterGroupTypes(mountName, op, ctx.spec.models, emittedGroupTypes));
+      optionsLines.push(...generateParameterGroupTypes(op, ctx.spec.models, groupNames, emittedGroupTypes));
     }
   }
 
@@ -668,6 +794,20 @@ function generateOptionsFile(mountName: string, operations: Operation[], ctx: Em
   };
 }
 
+/**
+ * The `[System.Obsolete]` line for a deprecated operation, or null.
+ *
+ * Every method generated for the operation carries it: the async method, its
+ * non-async compatibility wrapper and the auto-paging variant. The wrapper
+ * calls the async method, and a call to an obsolete member from a member that
+ * is not itself obsolete is CS0618, which the SDK project builds as an error.
+ */
+function obsoleteAttributeLine(op: Operation): string | null {
+  if (!op.deprecated) return null;
+  const msg = escapeCsAttributeString(deprecationMessage(operationDoc(op), 'operation'));
+  return `        [System.Obsolete("${msg}")]`;
+}
+
 function generateMethod(
   _serviceType: string,
   mountName: string,
@@ -676,6 +816,7 @@ function generateMethod(
   op: Operation,
   plan: OperationPlan,
   ctx: EmitterContext,
+  groupNames: Map<string, GroupClassNames>,
   resolvedOp?: ResolvedOperation,
   hasCapturingDeleteAsync = false,
 ): string {
@@ -683,29 +824,14 @@ function generateMethod(
   const isPaginated = plan.isPaginated;
   const isDelete = plan.isDelete;
   const hasBody = plan.hasBody && op.requestBody;
-  const hidden = buildHiddenParams(resolvedOp);
-  const groupedParams = collectGroupedParamNames(op);
   const hasGroups = (op.parameterGroups?.length ?? 0) > 0;
-  const hasVisibleQueryParams =
-    op.queryParams.filter((qp) => !hidden.has(qp.name) && !groupedParams.has(qp.name)).length > 0;
-
-  let hasVisibleBodyFields = false;
-  if (hasBody && op.requestBody?.kind === 'model') {
-    const bodyModel = ctx.spec.models.find((m) => op.requestBody?.kind === 'model' && m.name === op.requestBody.name);
-    if (bodyModel) hasVisibleBodyFields = bodyModel.fields.some((f) => !hidden.has(f.name));
-  } else if (hasBody) {
-    hasVisibleBodyFields = true;
-  }
-
-  const hasParams = hasVisibleBodyFields || hasVisibleQueryParams || hasGroups;
-  const optionsClass = hasParams ? optionsClassName(mountName, methodStem) : null;
+  const optionsParam = planOptionsParam(op, mountName, methodStem, ctx, resolvedOp);
+  const optionsClass = optionsParam?.optionsClass ?? null;
   const hasHidden = hasHiddenParams(resolvedOp);
 
   // Per-operation Bearer token auth (e.g., SSO GetProfile uses access_token instead of API key)
-  const hasBearerOverride = op.security?.some((s: any) => s.schemeName !== 'bearerAuth') ?? false;
-  const bearerParamName = hasBearerOverride
-    ? op.security!.find((s: any) => s.schemeName !== 'bearerAuth')!.schemeName
-    : null;
+  const bearerParamName = bearerOverrideScheme(op);
+  const hasBearerOverride = bearerParamName !== null;
 
   // URL-builder operations (e.g., /sso/authorize redirect endpoints) build a URL
   // string for the caller to redirect to instead of issuing an HTTP request.
@@ -732,7 +858,7 @@ function generateMethod(
   }
 
   // XML doc comment (full multi-line description from the spec)
-  lines.push(...emitXmlDoc(op.description, '        '));
+  lines.push(...emitXmlDoc(operationDoc(op), '        '));
   for (const p of sortPathParamsByTemplateOrder(op)) {
     const paramDesc = p.description ? escapeXml(p.description) : `The ${humanize(p.name)}.`;
     lines.push(`        /// <param name="${localName(p.name)}">${paramDesc}</param>`);
@@ -756,10 +882,8 @@ function generateMethod(
     const respType = modelClassName(resolveModelName(plan.responseModelName));
     lines.push(`        /// <returns>The <see cref="${respType}"/> result.</returns>`);
   }
-  if (op.deprecated) {
-    const msg = escapeCsAttributeString(deprecationMessage(op.description, 'operation'));
-    lines.push(`        [System.Obsolete("${msg}")]`);
-  }
+  const obsolete = obsoleteAttributeLine(op);
+  if (obsolete) lines.push(obsolete);
 
   // Method signature
   const params: string[] = [];
@@ -769,9 +893,9 @@ function generateMethod(
   if (hasBearerOverride && bearerParamName) {
     params.push(`string ${localName(bearerParamName)}`);
   }
-  if (optionsClass) {
-    const isRequired = hasVisibleBodyFields && !isPaginated;
-    params.push(isRequired ? `${optionsClass} options` : `${optionsClass}? options = null`);
+  if (optionsParam) {
+    const { optionsClass, required } = optionsParam;
+    params.push(required ? `${optionsClass} options` : `${optionsClass}? options = null`);
   }
   if (!isUrlBuilder) {
     params.push('RequestOptions? requestOptions = null');
@@ -784,8 +908,7 @@ function generateMethod(
 
   // Inject hidden params
   if (hasHidden && optionsClass) {
-    const isOptionalParam = !hasVisibleBodyFields || isPaginated;
-    if (isOptionalParam) {
+    if (!optionsParam?.required) {
       lines.push(`            options ??= new ${optionsClass}();`);
     }
     const defaults = getOpDefaults(resolvedOp);
@@ -794,13 +917,7 @@ function generateMethod(
       lines.push(`            options.${fieldName(key)} = ${csLiteral(value as string | number | boolean)};`);
     }
     for (const field of inferFromClient) {
-      if (field === 'client_id') {
-        lines.push(`            options.${fieldName(field)} = this.Client.RequireClientId();`);
-      } else {
-        lines.push(
-          `            options.${fieldName(field)} = this.Client.${clientFieldExpression(field)} ?? string.Empty;`,
-        );
-      }
+      lines.push(`            options.${fieldName(field)} = ${inferredFieldValue(field)};`);
     }
   }
 
@@ -837,7 +954,7 @@ function generateMethod(
     if (hasGroups) {
       const groupTarget = hasBody && !isDelete ? 'body' : 'query';
       lines.push('');
-      lines.push(...emitGroupSerialization(mountName, op, '            ', ctx.spec.models, groupTarget));
+      lines.push(...emitGroupSerialization(op, '            ', ctx.spec.models, groupTarget, groupNames));
       lines.push('');
     }
 
@@ -885,6 +1002,7 @@ function generateAutoPagingMethod(
   op: Operation,
   plan: OperationPlan,
   ctx: EmitterContext,
+  groupNames: Map<string, GroupClassNames>,
   resolvedOp?: ResolvedOperation,
 ): string {
   const lines: string[] = [];
@@ -919,6 +1037,8 @@ function generateAutoPagingMethod(
   lines.push(`        /// <param name="requestOptions">Per-request configuration overrides.</param>`);
   lines.push(`        /// <param name="cancellationToken">Cancellation token.</param>`);
   lines.push(`        /// <returns>An async sequence of <see cref="${itemType}"/> items.</returns>`);
+  const obsolete = obsoleteAttributeLine(op);
+  if (obsolete) lines.push(obsolete);
 
   // Signature
   const params: string[] = [];
@@ -936,9 +1056,29 @@ function generateAutoPagingMethod(
 
   const pathExpr = buildPathExpr(op);
   const optionsArg = optionsClass ? 'options' : 'null';
-  lines.push(
-    `            return this.ListAutoPagingAsync<${itemType}>(${pathExpr}, ${optionsArg}, requestOptions, cancellationToken);`,
-  );
+  if (hasGroups) {
+    // Group properties are JsonIgnore'd; serialize them onto the request
+    // explicitly, with the same body-vs-query placement as the single-page
+    // method, so the client carries them forward across pages.
+    const groupTarget = plan.hasBody && op.requestBody && !plan.isDelete ? 'body' : 'query';
+    lines.push(`            options ??= new ${optionsClass}();`);
+    lines.push('');
+    lines.push('            var request = new WorkOSRequest');
+    lines.push('            {');
+    lines.push(`                Method = HttpMethod.${httpMethodCs(op.httpMethod)},`);
+    lines.push(`                Path = ${pathExpr},`);
+    lines.push('                Options = options,');
+    lines.push('                RequestOptions = requestOptions,');
+    lines.push('            };');
+    lines.push('');
+    lines.push(...emitGroupSerialization(op, '            ', ctx.spec.models, groupTarget, groupNames));
+    lines.push('');
+    lines.push(`            return this.Client.ListAutoPagingAsync<${itemType}>(request, cancellationToken);`);
+  } else {
+    lines.push(
+      `            return this.ListAutoPagingAsync<${itemType}>(${pathExpr}, ${optionsArg}, requestOptions, cancellationToken);`,
+    );
+  }
   lines.push('        }');
 
   return lines.join('\n');
@@ -995,22 +1135,7 @@ function generateCompatibilityMethod(
   resolvedOp?: ResolvedOperation,
 ): string {
   const lines: string[] = [];
-  const hidden = buildHiddenParams(resolvedOp);
-  const groupedParams = collectGroupedParamNames(op);
-  const hasGroups = (op.parameterGroups?.length ?? 0) > 0;
-  const hasVisibleQueryParams =
-    op.queryParams.filter((qp) => !hidden.has(qp.name) && !groupedParams.has(qp.name)).length > 0;
-
-  let hasVisibleBodyFields = false;
-  if (plan.hasBody && op.requestBody?.kind === 'model') {
-    const bodyModel = ctx.spec.models.find((m) => op.requestBody?.kind === 'model' && m.name === op.requestBody.name);
-    if (bodyModel) hasVisibleBodyFields = bodyModel.fields.some((f) => !hidden.has(f.name));
-  } else if (plan.hasBody && op.requestBody) {
-    hasVisibleBodyFields = true;
-  }
-
-  const hasParams = hasVisibleBodyFields || hasVisibleQueryParams || hasGroups;
-  const optionsClass = hasParams ? optionsClassName(mountName, methodStem) : null;
+  const optionsParam = planOptionsParam(op, mountName, methodStem, ctx, resolvedOp);
 
   let returnType = 'Task';
   if (plan.isPaginated && op.pagination) {
@@ -1029,17 +1154,16 @@ function generateCompatibilityMethod(
     args.push(name);
   }
 
-  const hasBearerOverride = op.security?.some((s: any) => s.schemeName !== 'bearerAuth') ?? false;
-  if (hasBearerOverride) {
-    const bearerParamName = op.security!.find((s: any) => s.schemeName !== 'bearerAuth')!.schemeName;
+  const bearerParamName = bearerOverrideScheme(op);
+  if (bearerParamName !== null) {
     const bearerLocal = localName(bearerParamName);
     params.push(`string ${bearerLocal}`);
     args.push(bearerLocal);
   }
 
-  if (optionsClass) {
-    const isRequired = hasVisibleBodyFields && !plan.isPaginated;
-    params.push(isRequired ? `${optionsClass} options` : `${optionsClass}? options = null`);
+  if (optionsParam) {
+    const { optionsClass, required } = optionsParam;
+    params.push(required ? `${optionsClass} options` : `${optionsClass}? options = null`);
     args.push('options');
   }
 
@@ -1049,6 +1173,8 @@ function generateCompatibilityMethod(
   args.push('cancellationToken');
 
   lines.push(`        /// <summary>Compatibility wrapper for <see cref="${asyncMethod}"/>.</summary>`);
+  const obsolete = obsoleteAttributeLine(op);
+  if (obsolete) lines.push(obsolete);
   lines.push(`        public virtual ${returnType} ${methodStem}(${params.join(', ')})`);
   lines.push('        {');
   lines.push(`            return this.${asyncMethod}(${args.join(', ')});`);

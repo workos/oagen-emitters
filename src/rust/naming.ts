@@ -1,6 +1,9 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase, deriveMethodName } from '@workos/oagen';
-import { stripUrnPrefix } from '../shared/naming-utils.js';
+import { toSnakeCase, deriveMethodName } from '@workos/oagen';
+import { stripUrnPrefix, casingFor } from '../shared/naming-utils.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('rust');
 
 const RUST_KEYWORDS = new Set([
   'as',

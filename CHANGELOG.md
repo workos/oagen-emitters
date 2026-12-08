@@ -1,5 +1,248 @@
 # Changelog
 
+## [0.26.0](https://github.com/workos/oagen-emitters/compare/v0.25.14...v0.26.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* use one acronym list with a style per language ([#339](https://github.com/workos/oagen-emitters/issues/339))
+
+### Features
+
+* use one acronym list with a style per language ([#339](https://github.com/workos/oagen-emitters/issues/339)) ([8800c91](https://github.com/workos/oagen-emitters/commit/8800c9135e377ce329f0f34b45a7dc5d48aa57e1))
+
+
+### Bug Fixes
+
+* **python:** use the mount target as the name of a mount group ([#338](https://github.com/workos/oagen-emitters/issues/338)) ([e8b9db8](https://github.com/workos/oagen-emitters/commit/e8b9db86d445dec6dd39d3005e9896d07691006f))
+* read client_secret through a client accessor ([#326](https://github.com/workos/oagen-emitters/issues/326)) ([0fc1d2e](https://github.com/workos/oagen-emitters/commit/0fc1d2e27075a5928729d9f4978c7fcb45ff6102))
+* **ruby:** drop before cursor when fetching follow-up pages ([#336](https://github.com/workos/oagen-emitters/issues/336)) ([44ba347](https://github.com/workos/oagen-emitters/commit/44ba3473773ec61fc2d43b0f62bb82ce9c191057))
+* **rust, ios:** send the correct cursor on each auto-paging request ([#337](https://github.com/workos/oagen-emitters/issues/337)) ([949753b](https://github.com/workos/oagen-emitters/commit/949753b5dcf709f19cabed80d7c485fbd45b75d2))
+
+## [0.25.14](https://github.com/workos/oagen-emitters/compare/v0.25.13...v0.25.14) (2026-12-03)
+
+
+### Bug Fixes
+
+* **python:** do not load a fixture for a model that has none ([#333](https://github.com/workos/oagen-emitters/issues/333)) ([92133ee](https://github.com/workos/oagen-emitters/commit/92133eebec40c385fa8115434f07b75d144c0afb))
+* **python:** read a model's additionalProperties map as the entries of the object ([#335](https://github.com/workos/oagen-emitters/issues/335)) ([89293a6](https://github.com/workos/oagen-emitters/commit/89293a60fc40c660086f87505a44d65433f36ded))
+
+## [0.25.13](https://github.com/workos/oagen-emitters/compare/v0.25.12...v0.25.13) (2026-11-30)
+
+
+### Bug Fixes
+
+* **python:** recognize ruff-wrapped round-trip test signatures ([#329](https://github.com/workos/oagen-emitters/issues/329)) ([ab970db](https://github.com/workos/oagen-emitters/commit/ab970db9694647a3bfc39d8f5710110d6dfd5d47))
+
+## [0.25.12](https://github.com/workos/oagen-emitters/compare/v0.25.11...v0.25.12) (2026-11-24)
+
+
+### Bug Fixes
+
+* **rust:** import Serialize only where it is used ([#327](https://github.com/workos/oagen-emitters/issues/327)) ([80c8a6a](https://github.com/workos/oagen-emitters/commit/80c8a6a0b4edc920f61f89be81506673097c6113))
+
+## [0.25.11](https://github.com/workos/oagen-emitters/compare/v0.25.10...v0.25.11) (2026-11-23)
+
+
+### Bug Fixes
+
+* **dotnet:** render C# snippets that compile against the .NET SDK ([#325](https://github.com/workos/oagen-emitters/issues/325)) ([607ba4b](https://github.com/workos/oagen-emitters/commit/607ba4b4afa3305d89851e3302a52a7ba0dba463))
+* **kotlin:** render Java snippets that compile against the Kotlin SDK ([#323](https://github.com/workos/oagen-emitters/issues/323)) ([02e1fdf](https://github.com/workos/oagen-emitters/commit/02e1fdff166f88230bd2ed139a775c3b46322ec1))
+* **rust:** render Rust snippets that compile against the Rust SDK ([#324](https://github.com/workos/oagen-emitters/issues/324)) ([4ac39be](https://github.com/workos/oagen-emitters/commit/4ac39be66b214101ff7143ce1112a06f9b395600))
+* **snippets:** emit Go snippets that compile against workos-go v10 ([#321](https://github.com/workos/oagen-emitters/issues/321)) ([69e378a](https://github.com/workos/oagen-emitters/commit/69e378aa6efc99b3e69f0d63b780162278daab0e))
+
+## [0.25.10](https://github.com/workos/oagen-emitters/compare/v0.25.9...v0.25.10) (2026-11-19)
+
+
+### Bug Fixes
+
+* **dotnet:** mark all methods of a deprecated op Obsolete ([#320](https://github.com/workos/oagen-emitters/issues/320)) ([1480abe](https://github.com/workos/oagen-emitters/commit/1480abef3f8205666322eb6ed130ac26eb1f92a8))
+* **python:** name snippet path and query params like the generated SDK ([#318](https://github.com/workos/oagen-emitters/issues/318)) ([f044576](https://github.com/workos/oagen-emitters/commit/f0445765b6c9099f87e77f1ea5a8e54edd9e7d8f))
+
+## [0.25.9](https://github.com/workos/oagen-emitters/compare/v0.25.8...v0.25.9) (2026-11-13)
+
+
+### Bug Fixes
+
+* restore rust, dotnet and php SDK builds ([#314](https://github.com/workos/oagen-emitters/issues/314)) ([c76e269](https://github.com/workos/oagen-emitters/commit/c76e26902e2d155198b1c0434a1b32e54859f414))
+
+## [0.25.8](https://github.com/workos/oagen-emitters/compare/v0.25.7...v0.25.8) (2026-11-13)
+
+
+### Bug Fixes
+
+* **python,ruby:** keep error-only models in the shared directory ([#312](https://github.com/workos/oagen-emitters/issues/312)) ([5b26da0](https://github.com/workos/oagen-emitters/commit/5b26da080c18e2473211089105a95fc07a749427))
+
+## [0.25.7](https://github.com/workos/oagen-emitters/compare/v0.25.6...v0.25.7) (2026-11-12)
+
+
+### Bug Fixes
+
+* **go:** keep on-disk batched aliases when a member leaves the group ([#310](https://github.com/workos/oagen-emitters/issues/310)) ([07fbbc1](https://github.com/workos/oagen-emitters/commit/07fbbc165dbb188973d2746f3106f8bbb2c80e07))
+* **ruby:** make the RBI signatures match the generated Ruby ([#309](https://github.com/workos/oagen-emitters/issues/309)) ([edfb481](https://github.com/workos/oagen-emitters/commit/edfb481aa98c53cdf81ef0fccfda0ef92fe582a1))
+
+## [0.25.6](https://github.com/workos/oagen-emitters/compare/v0.25.5...v0.25.6) (2026-11-11)
+
+
+### Bug Fixes
+
+* **php:** omit unset optional non-nullable fields from model toArray() ([#305](https://github.com/workos/oagen-emitters/issues/305)) ([ecbb79f](https://github.com/workos/oagen-emitters/commit/ecbb79f77fae1286eca83704528229a69c527807))
+* **rust:** allow deprecated sibling calls in deprecated wrappers ([#307](https://github.com/workos/oagen-emitters/issues/307)) ([3e7898b](https://github.com/workos/oagen-emitters/commit/3e7898bb105ae8d89448efb2d7b2b0120ff9468f))
+
+## [0.25.5](https://github.com/workos/oagen-emitters/compare/v0.25.4...v0.25.5) (2026-11-02)
+
+
+### Bug Fixes
+
+* **dotnet:** preserve WorkOS.net 6.4.0 Pipes compatibility ([#298](https://github.com/workos/oagen-emitters/issues/298)) ([cef482a](https://github.com/workos/oagen-emitters/commit/cef482ab18974ec66efa701f7a6b4f11ca29281c))
+* **kotlin:** keep workos-kotlin v7.4.0 call signatures compiling with their old meaning ([#297](https://github.com/workos/oagen-emitters/issues/297)) ([912ab3b](https://github.com/workos/oagen-emitters/commit/912ab3b04a79e56b61003fd56993b57580e71651))
+* **ruby:** return ListStruct in RBI sigs for paginated array endpoints ([#300](https://github.com/workos/oagen-emitters/issues/300)) ([8cefd0d](https://github.com/workos/oagen-emitters/commit/8cefd0df3c8e57245af1a76b755d4daffc7c1241))
+
+## [0.25.4](https://github.com/workos/oagen-emitters/compare/v0.25.3...v0.25.4) (2026-10-29)
+
+
+### Bug Fixes
+
+* **ios,php,kotlin:** serialize date-time values as UTC ISO 8601 with a Z suffix ([#295](https://github.com/workos/oagen-emitters/issues/295)) ([6d086f7](https://github.com/workos/oagen-emitters/commit/6d086f73b21d49118c8e78729aaf6d44898cdc35))
+
+## [0.25.3](https://github.com/workos/oagen-emitters/compare/v0.25.2...v0.25.3) (2026-10-29)
+
+
+### Bug Fixes
+
+* **fixtures:** conform whole-object examples across every emitter ([#290](https://github.com/workos/oagen-emitters/issues/290)) ([a98c7f7](https://github.com/workos/oagen-emitters/commit/a98c7f7122c534606a2c95ebeb032048235c6948))
+
+## [0.25.2](https://github.com/workos/oagen-emitters/compare/v0.25.1...v0.25.2) (2026-10-29)
+
+
+### Bug Fixes
+
+* **python,rust:** generate cleanly from a baseline API surface ([#288](https://github.com/workos/oagen-emitters/issues/288)) ([eb49842](https://github.com/workos/oagen-emitters/commit/eb49842a1cc211cba0ef13b07cf14379dd2ebc54))
+
+## [0.25.1](https://github.com/workos/oagen-emitters/compare/v0.25.0...v0.25.1) (2026-10-28)
+
+
+### Bug Fixes
+
+* **php:** preserve request inputs and positional signatures ([#284](https://github.com/workos/oagen-emitters/issues/284)) ([d24da22](https://github.com/workos/oagen-emitters/commit/d24da22cbfd7da5131a19255abf51a56969e420f))
+* **python:** restore generated enum and Literal exports ([#286](https://github.com/workos/oagen-emitters/issues/286)) ([41ef2a6](https://github.com/workos/oagen-emitters/commit/41ef2a65b7d32a9c38379729dba312c830d73683))
+* **ruby:** default optional RBI kwargs and merge union variants in RBI sigs ([#285](https://github.com/workos/oagen-emitters/issues/285)) ([6ef1083](https://github.com/workos/oagen-emitters/commit/6ef1083cc1cb6b6d61c3700af61d145f9eb936a5))
+
+## [0.25.0](https://github.com/workos/oagen-emitters/compare/v0.24.18...v0.25.0) (2026-10-27)
+
+
+### Features
+
+* **python:** accept datetime for date-time parameters ([#270](https://github.com/workos/oagen-emitters/issues/270)) ([a757504](https://github.com/workos/oagen-emitters/commit/a7575045771ae3ae506d8b2bcb1c4f79521e1fec))
+
+
+### Bug Fixes
+
+* never elect a model only errors reach as a dedup canonical ([#278](https://github.com/workos/oagen-emitters/issues/278)) ([2cb6eb2](https://github.com/workos/oagen-emitters/commit/2cb6eb22966384d985da6ac00ff8ceee0c7b9c9d))
+* step model names that shadow Kotlin, .NET and Swift built-in types ([#277](https://github.com/workos/oagen-emitters/issues/277)) ([8184845](https://github.com/workos/oagen-emitters/commit/81848454ea6f150bb80c0db5ad2379c1a0520bb4))
+* variant-only union fixtures; suppress ktlint on long Kotlin typealiases ([#274](https://github.com/workos/oagen-emitters/issues/274)) ([eca7bd9](https://github.com/workos/oagen-emitters/commit/eca7bd96c3c2017e95a5e3b692e94feb05c0f810))
+
+## [0.24.18](https://github.com/workos/oagen-emitters/compare/v0.24.17...v0.24.18) (2026-10-16)
+
+
+### Bug Fixes
+
+* **dotnet:** pin wire names that don't survive snake_case naming ([#268](https://github.com/workos/oagen-emitters/issues/268)) ([4159142](https://github.com/workos/oagen-emitters/commit/41591420ed558450984500325c7878f3db549ac2))
+* read Operation.security as alternative sets for @workos/oagen 0.31 ([#267](https://github.com/workos/oagen-emitters/issues/267)) ([07ab5a4](https://github.com/workos/oagen-emitters/commit/07ab5a4a767ec84fa763b556786044261297a22d))
+
+## [0.24.17](https://github.com/workos/oagen-emitters/compare/v0.24.16...v0.24.17) (2026-10-13)
+
+
+### Bug Fixes
+
+* **rust:** preserve paragraph breaks in doc comments ([#262](https://github.com/workos/oagen-emitters/issues/262)) ([03315e1](https://github.com/workos/oagen-emitters/commit/03315e1808368c61aab1aa07472f019a3803482a))
+
+## [0.24.16](https://github.com/workos/oagen-emitters/compare/v0.24.15...v0.24.16) (2026-09-21)
+
+
+### Bug Fixes
+
+* **kotlin:** declare required params before defaulted ones ([#258](https://github.com/workos/oagen-emitters/issues/258)) ([f56ed3d](https://github.com/workos/oagen-emitters/commit/f56ed3d9f3e81b0b12e4c37be637657745f4501a))
+
+## [0.24.15](https://github.com/workos/oagen-emitters/compare/v0.24.14...v0.24.15) (2026-09-15)
+
+
+### Bug Fixes
+
+* **python:** reconcile moved model round-trip tests ([#255](https://github.com/workos/oagen-emitters/issues/255)) ([d95d044](https://github.com/workos/oagen-emitters/commit/d95d0441e78def1107a7a4bea5b386db95b2d958))
+
+## [0.24.14](https://github.com/workos/oagen-emitters/compare/v0.24.13...v0.24.14) (2026-09-15)
+
+
+### Bug Fixes
+
+* escape spec metadata in generated SDKs ([#253](https://github.com/workos/oagen-emitters/issues/253)) ([e44b7cf](https://github.com/workos/oagen-emitters/commit/e44b7cfd35034552b3a4c4fb7a5c7152f9e2e707))
+* harden Rust secret redaction and .NET auto-paging filters ([#251](https://github.com/workos/oagen-emitters/issues/251)) ([9ddc69e](https://github.com/workos/oagen-emitters/commit/9ddc69e00f6af2cbb83d14207afdb4e00f2ae0a6))
+
+## [0.24.13](https://github.com/workos/oagen-emitters/compare/v0.24.12...v0.24.13) (2026-09-10)
+
+
+### Bug Fixes
+
+* **ios:** leave out-of-scope model and enum files untouched in scoped runs ([#249](https://github.com/workos/oagen-emitters/issues/249)) ([52fbe3e](https://github.com/workos/oagen-emitters/commit/52fbe3ea4d05d467b3a4d4691acf2b53a5b3400c))
+
+## [0.24.12](https://github.com/workos/oagen-emitters/compare/v0.24.11...v0.24.12) (2026-09-10)
+
+
+### Bug Fixes
+
+* walk body-owned query declarations when placing and reaching types ([#247](https://github.com/workos/oagen-emitters/issues/247)) ([f095677](https://github.com/workos/oagen-emitters/commit/f095677b033768e8fb4340ae3d9a5b1b4a39c375))
+
+## [0.24.11](https://github.com/workos/oagen-emitters/compare/v0.24.10...v0.24.11) (2026-09-01)
+
+
+### Bug Fixes
+
+* **ios:** stop requiredness changes from renumbering labeled arguments ([#241](https://github.com/workos/oagen-emitters/issues/241)) ([a637578](https://github.com/workos/oagen-emitters/commit/a637578b6918491d0eb261e974ec5acb44af8473))
+* **rust:** keep a now-optional field in new() instead of dropping it ([#242](https://github.com/workos/oagen-emitters/issues/242)) ([e0aadd8](https://github.com/workos/oagen-emitters/commit/e0aadd8be3f54b307801ae456e2ba0aed57db4cd))
+
+## [0.24.10](https://github.com/workos/oagen-emitters/compare/v0.24.9...v0.24.10) (2026-09-01)
+
+
+### Bug Fixes
+
+* **dotnet:** stop group types from colliding with model names ([#237](https://github.com/workos/oagen-emitters/issues/237)) ([be21e9d](https://github.com/workos/oagen-emitters/commit/be21e9db4dd84d74471d427927b8da6c37cf7f2e))
+
+## [0.24.9](https://github.com/workos/oagen-emitters/compare/v0.24.8...v0.24.9) (2026-09-01)
+
+
+### Bug Fixes
+
+* stop generated group types from colliding with model names ([#233](https://github.com/workos/oagen-emitters/issues/233)) ([f69c08a](https://github.com/workos/oagen-emitters/commit/f69c08a9561e2620cbc3e70ff7ccaeea0043e260))
+
+## [0.24.8](https://github.com/workos/oagen-emitters/compare/v0.24.7...v0.24.8) (2026-08-31)
+
+
+### Bug Fixes
+
+* prefix enum members whose wire value starts with a digit ([#232](https://github.com/workos/oagen-emitters/issues/232)) ([f2f0b0d](https://github.com/workos/oagen-emitters/commit/f2f0b0dc3f3f69f7d5ba00f665e09266025a084e))
+
+## [0.24.7](https://github.com/workos/oagen-emitters/compare/v0.24.6...v0.24.7) (2026-08-31)
+
+
+### Bug Fixes
+
+* give diverging parameter-group wrappers distinct types ([#229](https://github.com/workos/oagen-emitters/issues/229)) ([11c611d](https://github.com/workos/oagen-emitters/commit/11c611d7fbbe0b9b5857b12b210bdac1e07f96e9))
+
+## [0.24.6](https://github.com/workos/oagen-emitters/compare/v0.24.5...v0.24.6) (2026-08-28)
+
+
+### Bug Fixes
+
+* **kotlin:** spell `number` round-trip fixtures with a decimal point ([#227](https://github.com/workos/oagen-emitters/issues/227)) ([9335f29](https://github.com/workos/oagen-emitters/commit/9335f292512e36f15679cedca4f9159d2a33418e))
+
+## [0.24.5](https://github.com/workos/oagen-emitters/compare/v0.24.4...v0.24.5) (2026-08-27)
+
+
+### Bug Fixes
+
+* **shared:** drop stale aggregate blocks for in-scope models ([#225](https://github.com/workos/oagen-emitters/issues/225)) ([44962f6](https://github.com/workos/oagen-emitters/commit/44962f6a1a0a6d84d28ce5ada9ab28e42dc0d038))
+
 ## [0.24.4](https://github.com/workos/oagen-emitters/compare/v0.24.3...v0.24.4) (2026-08-18)
 
 

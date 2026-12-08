@@ -1,4 +1,4 @@
-import type { Model, EmitterContext, GeneratedFile, TypeRef, Service } from '@workos/oagen';
+import type { Field, Model, EmitterContext, GeneratedFile, TypeRef, Service } from '@workos/oagen';
 import { walkTypeRef } from '@workos/oagen';
 import {
   mapTypeRef,
@@ -9,16 +9,19 @@ import {
   isModelAlias,
   resolveModelName,
 } from './type-map.js';
+import { wireNameRoundTrips } from './wire-name.js';
 import {
   articleFor,
+  csLiteral,
   fieldName,
   domainFieldName,
   humanize,
   emitXmlDoc,
-  deprecationMessage,
   escapeCsAttributeString,
   modelClassName,
+  primeReservedTypeNames,
 } from './naming.js';
+import { deprecationMessage } from '../shared/deprecation.js';
 
 // Import and re-export shared model detection utilities
 import {
@@ -27,7 +30,12 @@ import {
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
 } from '../shared/model-utils.js';
-import { isModelInScope } from '../shared/resolved-ops.js';
+import {
+  isModelInScope,
+  declaredParams,
+  collectErrorOnlyModelNames,
+  preferLiveCanonical,
+} from '../shared/resolved-ops.js';
 export { isListWrapperModel, isListMetadataModel };
 
 /**
@@ -50,6 +58,7 @@ export interface DiscriminatorContext {
  * For initial generation, all models go into a flat Entities/ directory.
  */
 export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: DiscriminatorContext): GeneratedFile[] {
+  primeReservedTypeNames(ctx.spec);
   if (models.length === 0) return [];
 
   // Build a lookup from enum name → single wire value for 1-value enums so
@@ -71,7 +80,7 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
   // but is the canonical for a field-referenced alias (e.g. `SlimRole`)
   // would be wrongly classified as body-only and skipped from emission,
   // leaving every alias-rewritten field reference dangling.
-  primeModelAliases(models);
+  primeModelAliases(models, collectErrorOnlyModelNames({ services: ctx.spec.services, models }));
 
   // Models that are referenced ONLY as an operation request body (not by any
   // response, field, or other operation type) are dead surface in .NET because
@@ -128,7 +137,11 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
 
     const lines: string[] = [];
     const fieldTypes = model.fields.map((f) => mapTypeRef(f.type));
-    const needsCollections = fieldTypes.some((t) => t.startsWith('List<') || t.startsWith('Dictionary<'));
+    // Match the collection anywhere in the rendered type, not only at its
+    // start: a union renders as `OneOf.OneOf<string, List<string>>` and a
+    // nullable as `List<string>?`, and both need the using as much as a
+    // bare `List<string>` does.
+    const needsCollections = fieldTypes.some((t) => /\b(?:List|Dictionary)</.test(t));
     const needsSystem = fieldTypes.some((t) => t.includes('DateTimeOffset'));
     // Required enums need JsonProperty / STJS; a field whose PascalCase name
     // collides with the enclosing class needs the same imports for the wire-
@@ -141,8 +154,14 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
     // SnakeCaseLower naming policy would otherwise serialize the domain name,
     // so these fields need an explicit pinned wire name (and thus the imports).
     const hasDomainRename = model.fields.some((f) => domainFieldName(f) !== fieldName(f.name));
+    // Acronym-cased names (`OAuthTokens`) don't snake_case back to their wire
+    // key (`oauth_tokens`), so they need the same explicit pin.
+    const hasNonRoundTrippingName = model.fields.some((f) => !wireNameRoundTrips(domainFieldName(f), f.name));
     const needsJsonAttrs =
-      hasClassNameCollision || hasDomainRename || model.fields.some((f) => f.required && isEnumRef(f.type));
+      hasClassNameCollision ||
+      hasDomainRename ||
+      hasNonRoundTrippingName ||
+      model.fields.some((f) => f.required && isEnumRef(f.type));
 
     lines.push(`namespace ${ctx.namespacePascal}`);
     lines.push('{');
@@ -201,9 +220,8 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
       // override (e.g. wire `connection_type` → domain `Type`). The wire key
       // passed to `emitJsonPropertyAttributes` below still derives from
       // `field.name`.
-      let csFieldName = domainFieldName(field);
-      const collidesWithClassName = csFieldName === csClassName;
-      if (collidesWithClassName) csFieldName = `${csFieldName}Value`;
+      const csFieldName = modelPropertyName(field, csClassName);
+      const collidesWithClassName = csFieldName !== domainFieldName(field);
       // When the domain rename diverges from the wire key, the SnakeCaseLower
       // naming policy can't recover the wire name from the property — pin it.
       const hasDomainOverride = domainFieldName(field) !== fieldName(field.name);
@@ -288,11 +306,14 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
       const isRequiredEnum = field.required && isEnumRef(field.type) && constInit === null;
       // WIRE key: always derives from `field.name`. Pin it explicitly when the
       // C# property name (collision suffix or `domainName` override) no longer
-      // round-trips to the wire name via the SnakeCaseLower naming policy.
+      // round-trips to the wire name via the SnakeCaseLower naming policy, or
+      // when the name itself can't be snake_cased back to the wire key
+      // (acronym casing such as `OAuthTokens` → `o_auth_tokens`).
       lines.push(
         ...emitJsonPropertyAttributes(field.name, {
           isRequiredEnum,
           explicitWireName: collidesWithClassName || hasDomainOverride,
+          csName: csFieldName,
         }),
       );
       // Discriminated-union-typed field: attach the variant-dispatching converter
@@ -381,6 +402,15 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
 }
 
 /**
+ * The C# property a model field becomes: its domain name, with `Value`
+ * appended when that would equal the enclosing class's name.
+ */
+export function modelPropertyName(field: Field, csClassName: string): string {
+  const name = domainFieldName(field);
+  return name === csClassName ? `${name}Value` : name;
+}
+
+/**
  * Compute the name of the discriminator converter class for a field whose
  * type is a discriminated union, mirroring the keying used in
  * `joinUnionVariants` (first IR model variant name + "DiscriminatorConverter").
@@ -415,7 +445,7 @@ function isDictionaryOfObject(csType: string): boolean {
  * field down with a const initializer and non-public setter. Returns null
  * for any other type.
  */
-function singleValueConstInitializer(ref: TypeRef, enumConstByName: Map<string, string>): string | null {
+export function singleValueConstInitializer(ref: TypeRef, enumConstByName: Map<string, string>): string | null {
   // OpenAPI `enum: [value]` (single-value) is normalized by the IR to a
   // LiteralType on the field, not an EnumRef. Emit per-type: booleans and
   // numbers are bare literals; strings get JSON-quoted.
@@ -423,7 +453,7 @@ function singleValueConstInitializer(ref: TypeRef, enumConstByName: Map<string, 
     if (ref.value === null) return null;
     if (typeof ref.value === 'boolean') return ref.value ? 'true' : 'false';
     if (typeof ref.value === 'number') return String(ref.value);
-    if (typeof ref.value === 'string') return JSON.stringify(ref.value);
+    if (typeof ref.value === 'string') return csLiteral(ref.value);
     return null;
   }
   if (ref.kind !== 'enum') return null;
@@ -437,7 +467,7 @@ function singleValueConstInitializer(ref: TypeRef, enumConstByName: Map<string, 
   if (wire === null) return null;
   // Enum wire values serialize as strings in JSON, and mapTypeRef returns
   // `string` for single-value enums — so always quote.
-  return JSON.stringify(wire);
+  return csLiteral(wire);
 }
 
 /**
@@ -445,7 +475,7 @@ function singleValueConstInitializer(ref: TypeRef, enumConstByName: Map<string, 
  * (idempotent for a given set of models). Must be invoked before any emitter
  * phase that calls `mapTypeRef` with model references.
  */
-export function primeModelAliases(models: Model[]): void {
+export function primeModelAliases(models: Model[], errorOnly: ReadonlySet<string> = new Set()): void {
   const eligibleModels = models.filter((m) => !isListWrapperModel(m) && !isListMetadataModel(m));
   const aliasOf = new Map<string, string>();
   while (true) {
@@ -460,7 +490,8 @@ export function primeModelAliases(models: Model[]): void {
     for (const [hash, names] of hashGroups) {
       if (names.length <= 1) continue;
       if (hash === '') continue;
-      const sorted = [...names].sort();
+      // A model only error responses reach never takes a domain model's name.
+      const sorted = [...names].sort(preferLiveCanonical(errorOnly));
       const canonical = sorted[0];
       for (let i = 1; i < sorted.length; i++) {
         const name = sorted[i];
@@ -544,7 +575,7 @@ function collectRequestBodyOnlyModelNames(services: Service[], models: Model[]):
       }
       collect(op.response, otherReferences);
       if (op.pagination) collect(op.pagination.itemType, otherReferences);
-      for (const p of [...op.pathParams, ...op.queryParams, ...op.headerParams, ...(op.cookieParams ?? [])]) {
+      for (const p of declaredParams(op)) {
         collect(p.type, otherReferences);
       }
       if (op.successResponses) {

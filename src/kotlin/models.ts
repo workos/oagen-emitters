@@ -1,6 +1,14 @@
 import type { Model, EmitterContext, GeneratedFile, TypeRef, Field } from '@workos/oagen';
 import { mapTypeRef, discriminatedUnions } from './type-map.js';
-import { className, domainPropertyName, ktStringLiteral, humanize } from './naming.js';
+import {
+  className,
+  deprecatedAnnotation,
+  domainPropertyName,
+  ktStringLiteral,
+  humanize,
+  primeReservedTypeNames,
+  typealiasFile,
+} from './naming.js';
 import { enumCanonicalMap } from './enums.js';
 import {
   isListWrapperModel,
@@ -8,7 +16,13 @@ import {
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
 } from '../shared/model-utils.js';
-import { isModelInScope, fileExistsAfterRun } from '../shared/resolved-ops.js';
+import {
+  isModelInScope,
+  fileExistsAfterRun,
+  collectErrorOnlyModelNames,
+  preferLiveCanonical,
+  forcedModelNames,
+} from '../shared/resolved-ops.js';
 
 const KOTLIN_SRC_PREFIX = 'src/main/kotlin/';
 const MODELS_PACKAGE = 'com.workos.models';
@@ -50,30 +64,31 @@ function promoteIso8601TypeRef(type: TypeRef, description: string | undefined): 
   return promote(type);
 }
 
-function promoteFieldType(f: Field): Field {
+export function promoteFieldType(f: Field): Field {
   const promoted = promoteIso8601TypeRef(f.type, f.description);
   return promoted === f.type ? f : { ...f, type: promoted };
 }
 
 /**
- * Generate Kotlin `data class` models. Each model becomes a separate `.kt`
- * file under `com.workos.models`. Discriminated unions emit a sealed class
- * with Jackson `@JsonTypeInfo` / `@JsonSubTypes` annotations so the base type
- * picks the right variant at deserialization time.
- *
- * List wrappers (`{ data, list_metadata }`) and the shared `ListMetadata`
- * model are skipped — the hand-maintained runtime provides [Page]/[ListMetadata].
+ * Decide which models collapse onto another: structurally identical models
+ * become `typealias`es of a canonical class (two passes, so models that only
+ * differed by referencing aliased nested types collide too). Java callers
+ * cannot see a `typealias`, so the Java snippet emitter uses this map to name
+ * the class that actually exists.
  */
-export function generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
-  if (models.length === 0) return [];
-
+export function computeModelAliases(
+  models: Model[],
+  ctx: EmitterContext,
+): {
+  aliasOf: Map<string, string>;
+  skipAsListWrapper: (m: Model) => boolean;
+  skipAsListMetadata: (m: Model) => boolean;
+} {
   // First pass: call mapTypeRef on every model field so discriminator info is
   // registered before we start emitting parents.
   for (const model of models) {
     for (const field of model.fields) mapTypeRef(field.type);
   }
-
-  const files: GeneratedFile[] = [];
 
   // Wrappers referenced as a non-paginated response (e.g. `VersionListResponse`
   // for `GET /vault/v1/kv/{id}/versions`) must still be emitted — the resource
@@ -98,10 +113,14 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     hashGroupsPass1.get(hash)!.push(model.name);
   }
 
+  // A model only error responses reach never takes a domain model's name,
+  // however short its own.
+  const errorOnly = collectErrorOnlyModelNames({ services: ctx.spec.services, models });
+  const preferCanonical = preferLiveCanonical(errorOnly, preferShorterCanonical);
   const aliasOf = new Map<string, string>();
   for (const [hash, names] of hashGroupsPass1) {
     if (names.length <= 1 || hash === '') continue;
-    const sorted = [...names].sort(preferShorterCanonical);
+    const sorted = [...names].sort(preferCanonical);
     const canonical = sorted[0];
     for (let i = 1; i < sorted.length; i++) {
       if (hasRequestSuffix(sorted[i]) !== hasRequestSuffix(canonical)) continue;
@@ -123,7 +142,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   }
   for (const [hash, names] of hashGroupsPass2) {
     if (names.length <= 1 || hash === '') continue;
-    const sorted = [...names].sort(preferShorterCanonical);
+    const sorted = [...names].sort(preferCanonical);
     const canonical = sorted[0];
     for (let i = 1; i < sorted.length; i++) {
       if (aliasOf.has(sorted[i])) continue;
@@ -132,6 +151,32 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     }
   }
 
+  return { aliasOf, skipAsListWrapper, skipAsListMetadata };
+}
+
+/**
+ * Generate Kotlin `data class` models. Each model becomes a separate `.kt`
+ * file under `com.workos.models`. Discriminated unions emit a sealed class
+ * with Jackson `@JsonTypeInfo` / `@JsonSubTypes` annotations so the base type
+ * picks the right variant at deserialization time.
+ *
+ * List wrappers (`{ data, list_metadata }`) and the shared `ListMetadata`
+ * model are skipped — the hand-maintained runtime provides [Page]/[ListMetadata].
+ */
+export function generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
+  primeReservedTypeNames(ctx.spec);
+  if (models.length === 0) return [];
+
+  const { aliasOf, skipAsListWrapper, skipAsListMetadata } = computeModelAliases(models, ctx);
+  const files: GeneratedFile[] = [];
+
+  // A canonical an in-scope alias points at must exist after the run even
+  // when it is itself out of scope and brand-new (it would be dropped) or on
+  // disk as the former alias of that very model (the two files would alias
+  // each other) — and so must every model its fields reach, under the names
+  // it uses for them: force-emit that closure (see forcedModelNames).
+  const forcedModels = forcedModelNames(models, aliasOf, ctx);
+
   for (const model of models) {
     if (skipAsListWrapper(model) || skipAsListMetadata(model)) continue;
     const typeName = className(model.name);
@@ -139,7 +184,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     // `.kt` file (no barrel), so an out-of-scope model left untouched on disk
     // stays importable. The WorkOSEvent sealed interface below is an aggregate
     // built from many event models, so it is NOT gated.
-    const modelInScope = isModelInScope(model.name, ctx);
+    const modelInScope = isModelInScope(model.name, ctx) || forcedModels.has(model.name);
 
     // Parent of a discriminated union: emit a sealed class.
     if (model.fields.length === 0 && discriminatedUnions.has(typeName)) {
@@ -154,13 +199,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       const canonicalType = className(canonical);
       // Skip when different IR names collapse to the same output name
       if (typeName === canonicalType) continue;
-      const aliasContent = [
-        `package ${MODELS_PACKAGE}`,
-        '',
-        `/** Alias for [${canonicalType}]. */`,
-        `typealias ${typeName} = ${canonicalType}`,
-        '',
-      ].join('\n');
+      const aliasContent = typealiasFile(MODELS_PACKAGE, typeName, canonicalType);
       if (modelInScope) {
         files.push({
           path: `${KOTLIN_SRC_PREFIX}${MODELS_DIR}/${typeName}.kt`,
@@ -238,16 +277,7 @@ function emitDataClass(model: Model): GeneratedFile {
     const implClause = implementsEvent ? ' : WorkOSEvent' : '';
     lines.push(`data class ${typeName}(`);
 
-    // Emit non-defaulted params first, then defaulted — Kotlin requires
-    // non-defaulted params before defaulted ones. Literal-typed fields always
-    // receive a default, so they sort after plain required fields.
-    const hasDefault = (f: Field): boolean => !f.required || f.type.kind === 'literal';
-    const ordered = [...model.fields].sort((a, b) => {
-      const aDef = hasDefault(a);
-      const bDef = hasDefault(b);
-      if (aDef === bDef) return 0;
-      return aDef ? 1 : -1;
-    });
+    const ordered = constructorFieldOrder(model);
     // When implementing WorkOSEvent, matching fields need `override`.
     const overrideFields = implementsEvent ? new Set(['id', 'event', 'createdAt']) : new Set<string>();
     const rendered = renderFields(ordered, overrideFields);
@@ -410,6 +440,24 @@ function emitWorkOSEvent(eventMapping: Array<{ wireValue: string; modelName: str
   };
 }
 
+/**
+ * A model's fields in data-class constructor order: non-defaulted params
+ * first, then defaulted — Kotlin requires non-defaulted params before
+ * defaulted ones. Literal-typed fields always receive a default, so they sort
+ * after plain required fields. Duplicate property names keep the first field
+ * (see [renderFields]). The Java snippet emitter passes constructor arguments
+ * in this order.
+ */
+export function constructorFieldOrder(model: Model): Field[] {
+  const hasDefault = (f: Field): boolean => !f.required || f.type.kind === 'literal';
+  return [...model.fields].sort((a, b) => {
+    const aDef = hasDefault(a);
+    const bDef = hasDefault(b);
+    if (aDef === bDef) return 0;
+    return aDef ? 1 : -1;
+  });
+}
+
 function renderFields(fields: Field[], overrideFields: Set<string> = new Set()): string[] {
   const seen = new Set<string>();
   const lines: string[] = [];
@@ -452,7 +500,7 @@ function renderFields(fields: Field[], overrideFields: Set<string> = new Set()):
     // isEmailVerified(), etc.) for Java callers — matching the accessor
     // convention used by Stripe, AWS SDK v2, and Twilio.
     annotations.push(`@JsonProperty(${ktStringLiteral(field.name)})`);
-    if (field.deprecated) annotations.push(buildDeprecatedAnnotation(field.description));
+    if (field.deprecated) annotations.push(deprecatedAnnotation(field.description, 'field'));
 
     const paramParts: string[] = [];
     if (field.description?.trim()) {
@@ -493,38 +541,6 @@ function collapseFieldEntries(rawLines: string[]): string[] {
   }
   if (current.length > 0) entries.push(current.join('\n'));
   return entries;
-}
-
-/**
- * Pull the most useful free-form deprecation hint out of a field description
- * and lift it into the `@Deprecated(...)` message argument. Most WorkOS
- * deprecations are written as a description that begins with "Deprecated"
- * (e.g. "Deprecated. Use `domain_data` instead."). When the description
- * doesn't carry a hint we fall back to a short, self-explanatory message
- * rather than the generic "Deprecated field" placeholder.
- */
-function deprecationMessageFromDescription(description: string | undefined): string {
-  if (!description) return 'Deprecated.';
-  const firstLine = description
-    .split('\n')
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  if (!firstLine) return 'Deprecated.';
-  // Trim trailing whitespace and collapse internal whitespace runs so the
-  // annotation argument stays on one line.
-  const collapsed = firstLine.replace(/\s+/g, ' ').trim();
-  if (collapsed.length === 0) return 'Deprecated.';
-  // Only lift the description when it actually carries a deprecation hint
-  // (e.g. "Deprecated. Use `domain_data` instead.") — many fields keep their
-  // forward-looking description verbatim, which would be misleading inside
-  // an `@Deprecated(...)` argument.
-  if (/\bdeprecat/i.test(collapsed)) return collapsed;
-  return 'Deprecated.';
-}
-
-function buildDeprecatedAnnotation(description: string | undefined): string {
-  const message = deprecationMessageFromDescription(description);
-  return `@Deprecated(${ktStringLiteral(message)})`;
 }
 
 /**

@@ -1,20 +1,22 @@
-import type { Model, EmitterContext, GeneratedFile, TypeRef, Field } from '@workos/oagen';
-import { walkTypeRef, assignModelsToServices } from '@workos/oagen';
+import type { Model, Enum, EmitterContext, GeneratedFile, TypeRef, Field } from '@workos/oagen';
+import { walkTypeRef } from '@workos/oagen';
 import { className, domainFieldName, fileName, buildMountDirMap } from './naming.js';
+import { buildListScaffoldingSkip, enrichModelsFromSpec } from '../shared/model-utils.js';
 import {
-  isListWrapperModel,
-  isListMetadataModel,
-  collectNonPaginatedResponseModelNames,
-} from '../shared/model-utils.js';
-import { isModelInScope } from '../shared/resolved-ops.js';
+  assignModelsByPrimarySurface,
+  isModelInScope,
+  collectErrorOnlyModelNames,
+  preferLiveCanonical,
+  forcedModelNames,
+} from '../shared/resolved-ops.js';
 
 /** Folder under lib/workos/ for models not owned by any service. */
 export const SHARED_MODEL_DIR = 'shared';
 
 /**
- * Prefix → mount-target-dir map for models that `assignModelsToServices` can't
- * place (mostly webhook event payloads whose types aren't directly returned by
- * any API operation). The prefix is the PascalCase model-name prefix.
+ * Prefix → mount-target-dir map for models that `assignModelsByPrimarySurface`
+ * can't place (mostly webhook event payloads whose types aren't directly
+ * returned by any API operation). The prefix is the PascalCase model-name prefix.
  *
  * Order matters: longest prefix wins (checked first). Prefixes not in this map
  * land in `shared/`.
@@ -54,6 +56,64 @@ export function classifyUnassignedModel(modelName: string): string {
 }
 
 /**
+ * Flatten oneOf / allOf+oneOf variant fields onto each base model and pick
+ * up the synthetic models / enums `enrichModelsFromSpec` produces for inline
+ * variant shapes. Ruby emits flat hash-backed models, not sum types, so a
+ * discriminated base whose IR fields were stripped (the new EventSchema-
+ * style behaviour after the parser learned to walk allOf-wrapped variants)
+ * has its original fields restored — otherwise `ConnectApplication`-style
+ * bases would silently lose every variant field they had previously.
+ */
+export function enrichModelsForRuby(models: Model[], enums: Enum[]): Model[] {
+  const enriched = enrichModelsFromSpec(models, enums);
+  const originalByName = new Map(models.map((m) => [m.name, m]));
+  return enriched.map((m) => {
+    if ((m as { discriminator?: unknown }).discriminator && m.fields.length === 0) {
+      const original = originalByName.get(m.name);
+      if (original && original.fields.length > 0) {
+        return { ...m, fields: original.fields };
+      }
+    }
+    return m;
+  });
+}
+
+/**
+ * Structurally identical models, as alias name → canonical name. An alias is
+ * written as `Alias = Canonical` in lib/, and its .rbi has to say the same
+ * thing: a full `class Alias` there contradicts the constant assignment and
+ * Sorbet rejects it. Both passes take the map from here.
+ *
+ * `models` are the enriched models (see {@link enrichModelsForRuby}), the
+ * ones `generateModels` receives; hashing the unenriched ones can pair
+ * different models.
+ */
+export function buildModelAliasMap(models: Model[], ctx: EmitterContext): Map<string, string> {
+  const enumNames = new Set(ctx.spec.enums.map((e) => e.name));
+  const skipScaffolding = buildListScaffoldingSkip(models, ctx.spec.services);
+
+  // Dedup identical models (by recursive structural hash).
+  const recursiveHashes = buildRecursiveHashMap(models, enumNames);
+  const hashGroups = new Map<string, string[]>();
+  for (const m of models) {
+    if (skipScaffolding(m)) continue;
+    const h = recursiveHashes.get(m.name) ?? '';
+    if (!hashGroups.has(h)) hashGroups.set(h, []);
+    hashGroups.get(h)!.push(m.name);
+  }
+  // A model only error responses reach never takes a domain model's name.
+  const errorOnly = collectErrorOnlyModelNames({ services: ctx.spec.services, models });
+  const aliasOf = new Map<string, string>();
+  for (const names of hashGroups.values()) {
+    if (names.length <= 1) continue;
+    const sorted = [...names].sort(preferLiveCanonical(errorOnly));
+    const canonical = sorted[0];
+    for (let i = 1; i < sorted.length; i++) aliasOf.set(sorted[i], canonical);
+  }
+  return aliasOf;
+}
+
+/**
  * Generate Ruby model classes from IR Model definitions.
  *
  * Each model becomes a file at `lib/workos/{snake_name}.rb` containing
@@ -70,9 +130,11 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   const modelNames = new Set(models.map((m) => m.name));
 
   // Model → mount target directory. Each model is assigned to the first service
-  // that references it (transitively). Orphans land in `shared/`. Zeitwerk is
+  // whose primary surface references it (transitively); one reached only
+  // through an error body or a union's variants is an orphan. Orphans land in
+  // `shared/`. Zeitwerk is
   // told to collapse each subfolder (in client.ts) so the namespace stays flat.
-  const modelToService = assignModelsToServices(models, ctx.spec.services, ctx.modelHints);
+  const modelToService = assignModelsByPrimarySurface(models, ctx.spec.services, ctx.modelHints);
   const mountDirMap = buildMountDirMap(ctx);
   const dirFor = (modelName: string): string => {
     const service = modelToService.get(modelName);
@@ -82,31 +144,28 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
 
   const files: GeneratedFile[] = [];
 
-  // Wrappers referenced as a non-paginated response (e.g. `VersionListResponse`
-  // for `GET /vault/v1/kv/{id}/versions`) must still be emitted — the resource
-  // code references them by name and the pagination iterator doesn't unwrap them.
-  const nonPaginatedRefs = collectNonPaginatedResponseModelNames(ctx.spec.services);
-  const skipAsListWrapper = (m: Model): boolean => isListWrapperModel(m) && !nonPaginatedRefs.has(m.name);
+  // List scaffolding the pagination iterator replaces at runtime is not
+  // emitted — except a wrapper a non-paginated operation returns (vault's
+  // `VersionListResponse`), which the resource references by name, and any
+  // `ListMetadata` model its fields reach: that class was never written, so
+  // `WorkOS::ListMetadata.new(...)` inside the wrapper raised NameError. The
+  // shared predicate keeps models, rbi, tests and the client's autoload
+  // bookkeeping on one answer.
+  const skipScaffolding = buildListScaffoldingSkip(models, ctx.spec.services);
 
   // Dedup identical models (by recursive structural hash).
-  const recursiveHashes = buildRecursiveHashMap(models, enumNames);
-  const hashGroups = new Map<string, string[]>();
-  for (const m of models) {
-    if (skipAsListWrapper(m) || isListMetadataModel(m)) continue;
-    const h = recursiveHashes.get(m.name) ?? '';
-    if (!hashGroups.has(h)) hashGroups.set(h, []);
-    hashGroups.get(h)!.push(m.name);
-  }
-  const aliasOf = new Map<string, string>();
-  for (const names of hashGroups.values()) {
-    if (names.length <= 1) continue;
-    const sorted = [...names].sort();
-    const canonical = sorted[0];
-    for (let i = 1; i < sorted.length; i++) aliasOf.set(sorted[i], canonical);
-  }
+  const aliasOf = buildModelAliasMap(models, ctx);
+
+  // A canonical an in-scope alias points at must exist after the run even
+  // when it is itself out of scope and brand-new (it would be dropped) or on
+  // disk as the former alias of that very model (the two files would alias
+  // each other) — and so must every model its fields reach, under the names
+  // it uses for them: force-emit that closure (see forcedModelNames).
+  const forcedModels = forcedModelNames(models, aliasOf, ctx);
 
   for (const model of models) {
-    if (skipAsListWrapper(model) || isListMetadataModel(model)) continue;
+    if (skipScaffolding(model)) continue;
+    const modelInScope = isModelInScope(model.name, ctx) || forcedModels.has(model.name);
 
     const cls = className(model.name);
     const file = fileName(model.name);
@@ -123,7 +182,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       // FR-1.4: write the per-model file only when in scope. Zeitwerk autoloads
       // by path, so there is no barrel to keep in sync; out-of-scope alias files
       // are left untouched on disk.
-      if (isModelInScope(model.name, ctx)) {
+      if (modelInScope) {
         files.push({
           path: `lib/workos/${dirFor(model.name)}/${file}.rb`,
           content: lines.join('\n'),
@@ -223,7 +282,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     // FR-1.4: write the per-model file only when in scope. Zeitwerk autoloads by
     // path, so there is no barrel to keep in sync; out-of-scope model files are
     // left untouched on disk.
-    if (isModelInScope(model.name, ctx)) {
+    if (modelInScope) {
       files.push({
         path: `lib/workos/${dirFor(model.name)}/${file}.rb`,
         content: lines.join('\n'),

@@ -1,4 +1,4 @@
-import type { Model, Field, TypeRef, Enum, Service } from '@workos/oagen';
+import type { Model, Field, TypeRef, Enum, Operation, Service } from '@workos/oagen';
 import { collectFieldDependencies, toSnakeCase, toUpperSnakeCase, walkTypeRef } from '@workos/oagen';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -54,6 +54,20 @@ export function isListWrapperModel(model: Model): boolean {
   }
 
   return true;
+}
+
+/**
+ * Detect a paginated operation whose IR response is a bare array: the parser
+ * dropped the `{ data, list_metadata }` envelope, but `op.pagination` says the
+ * wire response still carries it. Every emitter path that chooses between
+ * "list wrapper" and "plain array" handling (runtime body, return-type docs,
+ * type signatures, generated tests) must agree on this, so keep the predicate
+ * in one place.
+ */
+export function isPaginatedBareArray(
+  op: Operation,
+): op is Operation & { response: Extract<TypeRef, { kind: 'array' }> } {
+  return op.response.kind === 'array' && !!op.pagination;
 }
 
 /**
@@ -119,6 +133,26 @@ export function resolvePaginatedItemModelName(name: string, models: readonly Mod
 }
 
 /** Strip one `nullable` layer off a type reference. */
+/**
+ * The catch-all map field a model carries its `additionalProperties` values
+ * in: the last field named `additionalProperties` whose type is a map. oagen's
+ * `extractModel` pushes it after the named properties, or alone for a
+ * component that declares none (a map of keys by key ID, say). It names no
+ * wire key: on the wire its entries are every key no named field claims.
+ */
+export function catchAllField(model: Pick<Model, 'fields'>): Model['fields'][number] | undefined {
+  for (let index = model.fields.length - 1; index >= 0; index--) {
+    const field = model.fields[index]!;
+    if (field.name === 'additionalProperties' && field.type.kind === 'map') return field;
+  }
+  return undefined;
+}
+
+/** Whether `field` is the catch-all map field of `model` (see `catchAllField`). */
+export function isCatchAllField(model: Pick<Model, 'fields'>, field: Model['fields'][number]): boolean {
+  return catchAllField(model) === field;
+}
+
 export function unwrapNullableRef(ref: TypeRef): TypeRef {
   return ref.kind === 'nullable' ? ref.inner : ref;
 }
@@ -300,10 +334,16 @@ interface SyntheticCollector {
   }>;
   /** Track names already used to avoid duplicates. */
   usedNames: Set<string>;
+  /**
+   * Synthetic name → the model whose inline schema minted it. A synthetic type
+   * is never in the engine's IR-derived scope allow-lists, so scoped runs place
+   * it wherever its parent lives (see `isModelInScope` / `isEnumInScope`).
+   */
+  parents: Map<string, string>;
 }
 
 function createCollector(): SyntheticCollector {
-  return { models: [], enums: [], usedNames: new Set() };
+  return { models: [], enums: [], usedNames: new Set(), parents: new Map() };
 }
 
 /**
@@ -345,6 +385,7 @@ function rawSchemaToTypeRef(
     const syntheticName = `${parentModelName}_${fName}`;
     if (!collector.usedNames.has(syntheticName) && !collector.usedNames.has(toSnakeCase(syntheticName))) {
       collector.usedNames.add(syntheticName);
+      collector.parents.set(syntheticName, parentModelName);
       collector.enums.push({
         name: syntheticName,
         values: (schema.enum as string[]).map((v: string) => ({
@@ -383,6 +424,7 @@ function rawSchemaToTypeRef(
     const syntheticName = `${parentModelName}_${fName}`;
     if (!collector.usedNames.has(syntheticName) && !collector.usedNames.has(toSnakeCase(syntheticName))) {
       collector.usedNames.add(syntheticName);
+      collector.parents.set(syntheticName, parentModelName);
       const fields: Field[] = [];
       const requiredSet = new Set<string>(schema.required ?? []);
       for (const [propName, propSchema] of Object.entries(schema.properties) as [string, Record<string, any>][]) {
@@ -562,6 +604,7 @@ function upgradeArrayItemType(
 // Consumed by `getSyntheticEnums()` after `enrichModelsFromSpec` runs.
 // ---------------------------------------------------------------------------
 let _lastSyntheticEnums: Enum[] = [];
+let _lastSyntheticParents: ReadonlyMap<string, string> = new Map();
 
 /**
  * Return the synthetic enums generated during the last call to
@@ -570,6 +613,16 @@ let _lastSyntheticEnums: Enum[] = [];
  */
 export function getSyntheticEnums(): Enum[] {
   return _lastSyntheticEnums;
+}
+
+/**
+ * The model whose inline schema minted the synthetic model or enum `name`
+ * during the last `enrichModelsFromSpec` call, or `undefined` for a declared
+ * (non-synthetic) type. A synthetic nested inside another synthetic reports
+ * that synthetic as its parent; walk up to reach the declared root.
+ */
+export function getSyntheticParent(name: string): string | undefined {
+  return _lastSyntheticParents.get(name);
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +740,7 @@ export function enrichModelsFromSpec(models: Model[], enums: Enum[] = []): Model
   const spec = loadRawSpec();
   if (!spec) {
     _lastSyntheticEnums = [];
+    _lastSyntheticParents = new Map();
     return models;
   }
 
@@ -788,10 +842,45 @@ export function enrichModelsFromSpec(models: Model[], enums: Enum[] = []): Model
       description: v.description,
     })),
   })) as Enum[];
+  _lastSyntheticParents = collector.parents;
 
   // Append synthetic models, skipping those whose snake_case name collides
   // with an existing model (prevents broken TypeAlias self-imports).
   const existingSnakeNames = new Set(enriched2.map((m) => toSnakeCase(m.name)));
   const filteredSynthetic = collector.models.filter((m) => !existingSnakeNames.has(toSnakeCase(m.name)));
   return [...enriched2, ...filteredSynthetic];
+}
+
+// ---------------------------------------------------------------------------
+// Discriminated oneOf: fields every variant requires
+// ---------------------------------------------------------------------------
+
+/**
+ * Keep a field required when every variant of a discriminated `oneOf` schema
+ * requires it. The parser merges such variants into one flat model with every
+ * field optional, which turns a `value` that each credential variant requires
+ * into a pointer or nullable in the flat-emit languages. Applies to every model
+ * whose raw component schema is a discriminated `oneOf` of object variants
+ * (`$ref` variants are resolved against components); any other model, and
+ * every model when the raw spec is unavailable, is returned unchanged.
+ */
+export function restoreRequiredVariantFields(models: Model[]): Model[] {
+  const schemas = loadRawSpec()?.components?.schemas;
+  if (!schemas) return models;
+  const resolve = (schema: any): any =>
+    typeof schema?.$ref === 'string' ? schemas[schema.$ref.replace('#/components/schemas/', '')] : schema;
+  return models.map((model) => {
+    const schema = resolve(schemas[model.name]);
+    if (!schema?.discriminator || !Array.isArray(schema.oneOf) || schema.oneOf.length === 0) return model;
+    const variants = schema.oneOf.map(resolve);
+    if (!variants.every((v: any) => v?.type === 'object' && v.properties)) return model;
+    const requiredByAll = new Set(
+      (variants[0].required ?? []).filter((name: string) => variants.every((v: any) => v.required?.includes(name))),
+    );
+    if (requiredByAll.size === 0) return model;
+    return {
+      ...model,
+      fields: model.fields.map((f) => (requiredByAll.has(f.name) && !f.required ? { ...f, required: true } : f)),
+    };
+  });
 }

@@ -19,6 +19,7 @@ import {
   propertyName,
   domainPropertyName,
   buildExportedClassNameSet,
+  KTLINT_MAX_LINE_LENGTH,
 } from './naming.js';
 import { mapTypeRef } from './type-map.js';
 import {
@@ -31,11 +32,19 @@ import {
   isEnumInScope,
   fileExistsAfterRun,
   isScopedRun,
+  groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import { isListWrapperModel, isListMetadataModel } from '../shared/model-utils.js';
-import { type AggregateBlock, readPriorFile, reconcileScopedBlocks } from '../shared/scoped-aggregate-merge.js';
+import {
+  type AggregateBlock,
+  keysWithInScopeOwner,
+  readPriorFile,
+  reconcileScopedBlocks,
+} from '../shared/scoped-aggregate-merge.js';
 import { isHandwrittenOverride } from './overrides.js';
-import { orderedVariantParameters } from './resources.js';
+import { methodBaselineParams, orderedVariantParameters, sortPathParamsByTemplateOrder } from './resources.js';
+import { resolveRequestBodyModel } from '../shared/request-body.js';
+import type { ApiParam } from '@workos/oagen/compat';
 import { resolveKotlinWrapperParams } from './wrappers.js';
 
 const TEST_PREFIX = 'src/test/kotlin/';
@@ -176,6 +185,7 @@ function generateServiceTestClass(
   imports.add('org.junit.jupiter.api.Test');
 
   const opTests: OpTest[] = [];
+  const apiCls = resolveApiClassName(mountName, buildExportedClassNameSet(ctx));
 
   for (const op of operations) {
     if (isHandwrittenOverride(op)) continue;
@@ -190,7 +200,7 @@ function generateServiceTestClass(
       continue;
     }
 
-    const test = buildOperationTest(op, resolved, ctx);
+    const test = buildOperationTest(op, resolved, ctx, apiCls);
     if (test) opTests.push(test);
   }
 
@@ -252,7 +262,6 @@ function generateServiceTestClass(
   }
 
   const pkg = packageSegment(mountName);
-  const apiCls = resolveApiClassName(mountName, buildExportedClassNameSet(ctx));
 
   // If any operation would emit a disabled placeholder test, preregister
   // the `Disabled` import before we serialize the header.
@@ -292,10 +301,28 @@ function generateServiceTestClass(
   return lines.join('\n');
 }
 
+/**
+ * Whether a positional call passing `argNames` (the schema-order names a
+ * generated test supplies, `''` for a parameter-group argument it already
+ * passes by name) would bind differently under the baseline signature. The
+ * positional names must be exactly the baseline's leading parameters: a name
+ * the baseline lacks sits after `requestOptions`, and a different relative
+ * order binds the wrong slots. A named group argument is only valid ahead of
+ * positional ones when it sits in its own slot, which the baseline may have
+ * moved, so any group makes the test name every argument. Such a test passes
+ * every argument by name.
+ */
+export function baselineReordersArgs(baseline: ApiParam[] | undefined, argNames: string[]): boolean {
+  if (!baseline) return false;
+  if (argNames.includes('')) return true;
+  return argNames.some((name, i) => baseline[i]?.name !== name);
+}
+
 function buildOperationTest(
   op: Operation,
   resolved: ResolvedOperation | undefined,
   ctx: EmitterContext,
+  apiCls: string,
 ): OpTest | null {
   const svc = findService(ctx, op);
   if (!svc) return null;
@@ -306,20 +333,29 @@ function buildOperationTest(
   const hidden = buildHiddenParams(resolved);
 
   // Build call args in the order expected by the generated method signature:
-  //   pathParams ++ requiredQuery ++ requiredBodyFields
+  //   pathParams ++ requiredQuery ++ requiredGroups ++ requiredBodyFields ++ optionalGroups
   const imports = new Set<string>();
   const argParts: string[] = [];
+  // Kotlin parameter name per positional arg; a signature ordered from the
+  // api-surface baseline may differ from the schema order, so its test passes
+  // every argument by name.
+  const argNames: string[] = [];
   const requiredBodyPaths: string[] = [];
   const requiredQueryAssertions: { name: string; valueRegex: string }[] = [];
 
-  for (const _pp of op.pathParams) argParts.push(ktStringLiteral('sample-arg'));
+  // Path arguments in the order the method declares them: URL template order
+  // (see renderMethod), which the spec's parameter list need not follow.
+  for (const pp of sortPathParamsByTemplateOrder(op)) {
+    argParts.push(ktStringLiteral('sample-arg'));
+    argNames.push(propertyName(pp.name));
+  }
 
   const groupedParamNames = collectGroupedParamNames(op);
 
   const queryFields = op.queryParams.filter((p) => !hidden.has(p.name) && !groupedParamNames.has(p.name));
   const sortedQuery = [...queryFields].sort((a, b) => (a.required === b.required ? 0 : a.required ? -1 : 1));
   const sharedQueryBodyParams = new Set<string>();
-  const bodyModel = resolveBodyModel(op, ctx);
+  const bodyModel = resolveRequestBodyModel(op, ctx.spec.models, 'Kotlin');
   for (const qp of queryFields) {
     const matchingBodyField = bodyModel?.fields.find((field) => field.name === qp.name);
     if (matchingBodyField && mapTypeRef(qp.type) === mapTypeRef(matchingBodyField.type)) {
@@ -332,26 +368,39 @@ function buildOperationTest(
     const val = synthValue(promotedType, ctx, imports);
     if (val === null) return null;
     argParts.push(val);
+    argNames.push(propertyName(qp.name));
     // Best-effort wire assertion: for primitives/strings we know the synthesized
     // value so we can assert equality; otherwise just assert presence.
     const regex = queryValueRegexFor(promotedType);
     if (regex !== null) requiredQueryAssertions.push({ name: qp.name, valueRegex: regex });
   }
 
-  // Parameter group args — emit as named args (they appear after optionals in the signature)
+  // Parameter group args — emit as named args. Required groups sit right after
+  // the required query params, so their named args land in position and the
+  // positional body args that follow still compile. Optional groups sit among
+  // the defaulted params, so they must trail every positional arg.
   const groupParamNames = assignGroupParameterNames(op, hidden, queryFields, bodyModel, groupedParamNames);
-  for (const group of op.parameterGroups ?? []) {
+  const pushGroupArg = (group: import('@workos/oagen').ParameterGroup): boolean => {
     const variant = group.variants[0];
-    const sealedName = sealedGroupName(group.name);
+    const sealedName = sealedGroupName(group);
     const variantName = className(variant.name);
     // Positional construction, so walk the variant's parameters in the same
     // order [generateSealedClass] declares them — optional members trail the
     // required ones. Every member gets a value, including the optional ones.
-    const variantArgs = orderedVariantParameters(variant)
-      .parameters.map((_p) => ktStringLiteral('sample-arg'))
-      .join(', ');
+    //
+    // A member is not always a string: it can be a model, an enum, or a list
+    // (a connection's `saml_options`, a membership's `role_slugs`). Route
+    // through synthValue so the stub matches the declared member type.
+    const variantValues = orderedVariantParameters(variant).parameters.map((p) => synthValue(p.type, ctx, imports));
+    if (variantValues.some((v) => v === null)) return false;
+    const variantArgs = variantValues.join(', ');
     imports.add(`com.workos.${mountPackage}.${sealedName}`);
     argParts.push(`${groupParamNames.get(group.name)!} = ${sealedName}.${variantName}(${variantArgs})`);
+    argNames.push('');
+    return true;
+  };
+  for (const group of op.parameterGroups ?? []) {
+    if (!group.optional && !pushGroupArg(group)) return null;
   }
 
   if (bodyModel) {
@@ -367,12 +416,19 @@ function buildOperationTest(
       const val = synthValue(promotedType, ctx, imports);
       if (val === null) return null;
       argParts.push(val);
+      const natural = propertyName(bf.name);
+      const collides = argNames.includes(natural) || queryFields.some((qp) => propertyName(qp.name) === natural);
+      argNames.push(collides ? `body${natural.charAt(0).toUpperCase()}${natural.slice(1)}` : natural);
       // matchingJsonPath on an array/map body field fails on empty
       // synthesized collections because JsonPath returns an empty result
       // set.  Scalar fields always materialize with a concrete value, so
       // we only assert those paths.
       if (isScalarBodyField(promotedType)) requiredBodyPaths.push(bf.name);
     }
+  }
+
+  for (const group of op.parameterGroups ?? []) {
+    if (group.optional && !pushGroupArg(group)) return null;
   }
 
   const plan2 = plan;
@@ -415,7 +471,10 @@ function buildOperationTest(
     method,
     httpMethod: op.httpMethod.toLowerCase(),
     pathForWireMock: op.path.replace(/\{[^}]+\}/g, 'sample-arg'),
-    callArgs: argParts.join(', '),
+    callArgs: (baselineReordersArgs(methodBaselineParams(ctx, apiCls, method), argNames)
+      ? argParts.map((arg, i) => (argNames[i] ? `${argNames[i]} = ${arg}` : arg))
+      : argParts
+    ).join(', '),
     responseClass,
     minimalResponseBody: minimalBody ?? '{}',
     canEmitHappyPath,
@@ -451,15 +510,18 @@ function assignGroupParameterNames(
 
   const names = new Map<string, string>();
   for (const group of op.parameterGroups ?? []) {
-    const natural = propertyName(sealedGroupName(group.name));
+    const natural = propertyName(sealedGroupName(group));
     const assigned = reserveUniqueGroupParameterName(natural, occupiedNames);
     names.set(group.name, assigned);
   }
   return names;
 }
 
-function sealedGroupName(name: string): string {
-  const resolved = className(name);
+function sealedGroupName(group: import('@workos/oagen').ParameterGroup): string {
+  // groupTypeBaseName, not group.name: where two operations' declarations of one
+  // group diverge, oagen qualifies the base name so each gets its own sealed
+  // type instead of both collapsing onto one that fits only one of them.
+  const resolved = className(groupTypeBaseName(group));
   if (resolved === 'Password') return 'CreateUserPassword';
   if (resolved === 'Role') return 'CreateUserRole';
   return resolved;
@@ -502,7 +564,9 @@ function isScalarBodyField(type: TypeRef): boolean {
 function queryValueRegexFor(type: TypeRef): string | null {
   const inner = type.kind === 'nullable' ? type.inner : type;
   if (inner.kind === 'primitive') {
-    if (inner.format === 'date-time') return null; // OffsetDateTime.now() — not reproducible
+    // The fixed instant `synthValue` passes, as the resource renders it
+    // (`toInstant().toString()`): UTC, `Z`, seconds present.
+    if (inner.format === 'date-time') return '2024-01-01T00:00:00Z';
     switch (inner.type) {
       case 'string':
         return 'sample-arg';
@@ -583,8 +647,10 @@ function synthValue(type: TypeRef, ctx: EmitterContext, imports: Set<string>): s
   if (type.kind === 'primitive') {
     if (type.format === 'binary') return 'ByteArray(0)';
     if (type.format === 'date-time') {
+      // A fixed instant, so the wire assertion (`queryValueRegexFor`) can pin
+      // the exact serialized form; `now()` would not be reproducible.
       imports.add('java.time.OffsetDateTime');
-      return 'OffsetDateTime.now()';
+      return 'OffsetDateTime.parse("2024-01-01T00:00:00Z")';
     }
     switch (type.type) {
       case 'string':
@@ -654,13 +720,6 @@ function renderTypeForSynthesis(type: TypeRef, ctx: EmitterContext, imports: Set
   return mapTypeRef(type);
 }
 
-function resolveBodyModel(op: Operation, ctx: EmitterContext): Model | null {
-  const body = op.requestBody;
-  if (!body) return null;
-  if (body.kind !== 'model') return null;
-  return ctx.spec.models.find((m) => m.name === body.name) ?? null;
-}
-
 /**
  * Build a minimal JSON string whose required fields satisfy the model's
  * contract. Nested model references are resolved recursively. Returns null
@@ -697,8 +756,13 @@ function synthJsonValue(type: TypeRef, ctx: EmitterContext, visited: Set<string>
       case 'string':
         return '"sample"';
       case 'integer':
-      case 'number':
         return '0';
+      // `number` maps to Kotlin `Double`, which Jackson reserializes as `0.0`.
+      // The round-trip test compares parsed JsonNode trees, and Jackson's
+      // numeric nodes are type-strict (`IntNode(0) != DoubleNode(0.0)`), so an
+      // integer literal here fails the round trip. Carry the decimal point.
+      case 'number':
+        return '0.0';
       case 'boolean':
         return 'false';
     }
@@ -1009,8 +1073,6 @@ function emitCall(lines: string[], indent: string, prefix: string, args: string)
   lines.push(`${exprIndent})`);
 }
 
-const KTLINT_MAX_LINE_LENGTH = 140;
-
 /** Split a call-argument string on top-level commas (ignoring nested parens/quotes). */
 function splitTopLevelArgs(args: string): string[] {
   const out: string[] = [];
@@ -1070,7 +1132,17 @@ function generateModelRoundTripTest(spec: ApiSpec, ctx: EmitterContext): Generat
   // primitives-only filter.
   const targets: { model: Model; json: string }[] = [];
   const seenModelClassNames = new Set<string>();
+  // Scope of every class name this loop considered, whether or not it survived
+  // the gates below. A scoped run uses it to DROP the prior block of an in-scope
+  // model that no longer qualifies (its `.kt` was regenerated, so the stale
+  // fixture would assert a shape the fresh data class can't produce) instead of
+  // carrying it over. Two IR names can collapse to one class name (see the
+  // `seenModelClassNames` dedup below); that class name is also the `.kt` path,
+  // so colliding models share ONE file and any in-scope owner regenerates it —
+  // keysWithInScopeOwner claims the key on that basis.
+  const keyOwners: { key: string; inScope: boolean }[] = [];
   for (const m of spec.models) {
+    keyOwners.push({ key: className(m.name), inScope: isModelInScope(m.name, ctx) });
     if (isListWrapperModel(m) || isListMetadataModel(m)) continue;
     if (m.fields.length === 0) continue;
     // AGGREGATE gate: this whole-suite test references `${cls}::class.java`. In a
@@ -1119,7 +1191,7 @@ function generateModelRoundTripTest(spec: ApiSpec, ctx: EmitterContext): Generat
       return null;
     }
   }
-  const methods = reconcileScopedBlocks(newBlocks, priorBlocks, scoped);
+  const methods = reconcileScopedBlocks(newBlocks, priorBlocks, scoped, keysWithInScopeOwner(keyOwners));
   if (methods.length === 0) return null;
 
   const lines: string[] = [

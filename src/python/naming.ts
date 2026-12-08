@@ -1,11 +1,14 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName, getMountTarget } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, applyAcronymFixes } from '../shared/naming-utils.js';
+import { stripUrnPrefix, casingFor } from '../shared/naming-utils.js';
 import {
   buildExportedClassNameSet as buildExportedClassNameSetShared,
   resolveServiceTarget as resolveServiceTargetShared,
 } from '../shared/service-name-collision.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('python');
 
 /**
  * Python class names that collide with builtins or typing imports.
@@ -28,7 +31,7 @@ const PYTHON_RESERVED_CLASS_NAMES = new Set([
 
 /** PascalCase class name with acronym preservation. */
 export function className(name: string): string {
-  let result = applyAcronymFixes(toPascalCase(stripUrnPrefix(name)));
+  let result = toPascalCase(stripUrnPrefix(name));
   if (PYTHON_RESERVED_CLASS_NAMES.has(result)) {
     result += 'Model';
   }
@@ -58,48 +61,6 @@ export function fieldName(name: string): string {
  */
 export function domainFieldName(field: { name: string; domainName?: string }): string {
   return toSnakeCase(field.domainName ?? field.name);
-}
-
-/**
- * Python builtins that should not be shadowed by parameter names.
- * When a path/query param name collides, suffix with underscore.
- */
-const PYTHON_BUILTIN_NAMES = new Set([
-  'type',
-  'id',
-  'list',
-  'dict',
-  'set',
-  'map',
-  'filter',
-  'input',
-  'object',
-  'format',
-  'hash',
-  'range',
-  'dir',
-  'max',
-  'min',
-  'next',
-  'open',
-  'print',
-  'len',
-  'str',
-  'int',
-  'float',
-  'bool',
-  'bytes',
-  'tuple',
-  'super',
-]);
-
-/**
- * Safe parameter name for path/query params that avoids shadowing Python builtins.
- * Body field names should continue to use fieldName() to preserve wire-key compatibility.
- */
-export function safeParamName(name: string): string {
-  const snake = toSnakeCase(name);
-  return PYTHON_BUILTIN_NAMES.has(snake) ? `${snake}_` : snake;
 }
 
 /** snake_case module/directory name. */
@@ -176,6 +137,14 @@ export function resolveClassName(service: Service, ctx: EmitterContext): string 
   // Use resolved ops mountOn as canonical class name (flat pattern like PHP)
   for (const r of ctx.resolvedOperations ?? []) {
     if (r.service.name === service.name) return r.mountOn;
+  }
+  // A merged mount group has the name of its mount target, and it is possible
+  // that no IR service has that name. When the parser splits a tag by path
+  // segment, the target (`Pipes`) has only services with other names
+  // (`DataIntegrations`). Without this check, the overlay gives the group the
+  // class that the last release had for its first operation.
+  for (const r of ctx.resolvedOperations ?? []) {
+    if (r.mountOn === service.name) return r.mountOn;
   }
   // Fallback to overlay, then IR name
   if (ctx.overlayLookup?.methodByOperation) {

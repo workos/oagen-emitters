@@ -6,15 +6,24 @@ import type {
   GeneratedFile,
   Model,
   ResolvedOperation,
+  TypeRef,
 } from '@workos/oagen';
-import { planOperation, toCamelCase, toPascalCase } from '@workos/oagen';
+import type { ApiParam } from '@workos/oagen/compat';
+import { resolveRequestBodyModel } from '../shared/request-body.js';
+import { phpStringLiteral } from './strings.js';
+import { planOperation } from '@workos/oagen';
 import {
   className,
   enumClassName,
+  guardEnumCaseName,
   resolveMethodName,
-  snakeName,
+  fixtureName,
   servicePropertyName,
   domainFieldName,
+  resolveServiceTarget,
+  buildExportedClassNameSet,
+  toCamelCase,
+  toPascalCase,
 } from './naming.js';
 import { isListWrapperModel } from './models.js';
 import { generateFixtures } from './fixtures.js';
@@ -25,15 +34,18 @@ import {
   getOpDefaults,
   getOpInferFromClient,
   collectGroupedParamNames,
+  groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
-import { isRedirectEndpoint, deriveVariantFieldName } from './resources.js';
+import { buildParamNames, isRedirectEndpoint, deriveVariantFieldName } from './resources.js';
+import { baselineMethodParams, matchBaselineParams } from '../shared/baseline-params.js';
 
 // Deterministic date-time seed shared by generated call args and request-body
-// assertions so the two stay in sync. TEST_DATE_TIME_WIRE is the
-// RFC3339_EXTENDED form the generated client emits for `\DateTimeImmutable`.
+// assertions so the two stay in sync. TEST_DATE_TIME_WIRE is the form the
+// generated client emits for `\DateTimeImmutable` through
+// `Internal\DateTimeFormat::iso8601`: UTC, milliseconds, a literal `Z`.
 const TEST_DATE_TIME_ARG = "new \\DateTimeImmutable('2023-01-01T00:00:00Z')";
-const TEST_DATE_TIME_WIRE = '2023-01-01T00:00:00.000+00:00';
+const TEST_DATE_TIME_WIRE = '2023-01-01T00:00:00.000Z';
 
 /**
  * Generate PHPUnit test files and fixture JSON files.
@@ -117,6 +129,7 @@ function generateMountGroupTest(
   const ns = ctx.namespacePascal;
   const name = className(target);
   const accessor = servicePropertyName(target);
+  const resourceName = className(resolveServiceTarget(target, buildExportedClassNameSet(ctx)));
   const lines: string[] = [];
 
   // No <?php here — the file header from fileHeader() provides it
@@ -144,6 +157,7 @@ function generateMountGroupTest(
     const method = resolveMethodName(op, service, ctx);
     const testName = `test${method.charAt(0).toUpperCase()}${method.slice(1)}`;
     const hidden = buildHiddenParams(resolvedOp);
+    const baseline = baselineMethodParams(ctx, resourceName, method);
 
     if (emitted.has(testName)) continue;
     emitted.add(testName);
@@ -156,22 +170,22 @@ function generateMountGroupTest(
 
     if (plan.isDelete) {
       lines.push("        $client = $this->createMockClient([['status' => 204]]);");
-      lines.push(`        $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { hidden })});`);
+      lines.push(`        $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { hidden, baseline })});`);
       // Request assertions
       lines.push('        $request = $this->getLastRequest();');
       lines.push("        $this->assertSame('DELETE', $request->getMethod());");
       lines.push(`        $this->assertStringEndsWith('${expectedPath}', $request->getUri()->getPath());`);
       // Body assertions for DELETE-with-body
-      if (plan.hasBody && op.requestBody?.kind === 'model') {
-        emitBodyAssertions(lines, op, ctx, hidden);
+      if (plan.hasBody) {
+        emitBodyAssertions(lines, op, ctx, hidden, baseline);
       }
     } else if (plan.isPaginated && op.pagination?.itemType.kind === 'model') {
-      const fixtureName = `list_${resolveFixtureModelName(op.pagination.itemType.name, ctx)}`;
+      const fixtureStem = `list_${resolveFixtureModelName(op.pagination.itemType.name, ctx)}`;
       // Pass all params (including optional enums) to verify serialization
-      lines.push(`        $fixture = $this->loadFixture('${fixtureName}');`);
+      lines.push(`        $fixture = $this->loadFixture('${fixtureStem}');`);
       lines.push("        $client = $this->createMockClient([['status' => 200, 'body' => $fixture]]);");
       lines.push(
-        `        $result = $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { includeOptional: true, hidden })});`,
+        `        $result = $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { includeOptional: true, hidden, baseline })});`,
       );
       lines.push(`        $this->assertInstanceOf(\\${ns}\\PaginatedResponse::class, $result);`);
       // Request assertions
@@ -185,7 +199,7 @@ function generateMountGroupTest(
       // Pass all params (including optional) to verify they appear in the URL.
       lines.push('        $client = $this->createMockClient([]);');
       lines.push(
-        `        $result = $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { includeOptional: true, hidden })});`,
+        `        $result = $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { includeOptional: true, hidden, baseline })});`,
       );
       lines.push('        $this->assertIsString($result);');
       lines.push(`        $this->assertStringContainsString('${expectedPath}', $result);`);
@@ -193,14 +207,16 @@ function generateMountGroupTest(
       emitRedirectQueryAssertions(lines, op, ctx, hidden, resolvedOp);
     } else if (plan.responseModelName) {
       const modelName = className(plan.responseModelName);
-      const fixtureName = `${snakeName(plan.responseModelName)}`;
-      lines.push(`        $fixture = $this->loadFixture('${fixtureName}');`);
+      const fixtureStem = `${fixtureName(plan.responseModelName)}`;
+      lines.push(`        $fixture = $this->loadFixture('${fixtureStem}');`);
       if (op.response.kind === 'array') {
         lines.push("        $client = $this->createMockClient([['status' => 200, 'body' => [$fixture]]]);");
       } else {
         lines.push("        $client = $this->createMockClient([['status' => 200, 'body' => $fixture]]);");
       }
-      lines.push(`        $result = $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { hidden })});`);
+      lines.push(
+        `        $result = $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { hidden, baseline })});`,
+      );
       if (op.response.kind === 'array') {
         lines.push('        $this->assertIsArray($result);');
         lines.push(`        $this->assertInstanceOf(\\${ns}\\Resource\\${modelName}::class, $result[0]);`);
@@ -219,11 +235,11 @@ function generateMountGroupTest(
       lines.push(`        $this->assertStringEndsWith('${expectedPath}', $request->getUri()->getPath());`);
       // Body assertions for POST/PUT/PATCH
       if (plan.hasBody && ['post', 'put', 'patch'].includes(op.httpMethod.toLowerCase())) {
-        emitBodyAssertions(lines, op, ctx, hidden);
+        emitBodyAssertions(lines, op, ctx, hidden, baseline);
       }
     } else {
       lines.push("        $client = $this->createMockClient([['status' => 200, 'body' => []]]);");
-      lines.push(`        $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { hidden })});`);
+      lines.push(`        $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { hidden, baseline })});`);
       // Request assertions
       lines.push('        $request = $this->getLastRequest();');
       lines.push(`        $this->assertSame('${op.httpMethod.toUpperCase()}', $request->getMethod());`);
@@ -255,8 +271,8 @@ function generateMountGroupTest(
 
       if (responseModel) {
         const modelName = className(responseModel);
-        const fixtureName = `${snakeName(responseModel)}`;
-        lines.push(`        $fixture = $this->loadFixture('${fixtureName}');`);
+        const fixtureStem = `${fixtureName(responseModel)}`;
+        lines.push(`        $fixture = $this->loadFixture('${fixtureStem}');`);
         lines.push("        $client = $this->createMockClient([['status' => 200, 'body' => $fixture]]);");
         lines.push(`        $result = $client->${accessor}()->${method}(${wrapperArgs});`);
         lines.push(`        $this->assertInstanceOf(\\${ns}\\Resource\\${modelName}::class, $result);`);
@@ -282,19 +298,20 @@ function generateMountGroupTest(
       const op = firstPaginatedOp.op;
       const paginatedHidden = buildHiddenParams(firstPaginatedOp.resolvedOp);
       const itemType = op.pagination!.itemType as { name: string };
-      const fixtureName = `list_${resolveFixtureModelName(itemType.name, ctx)}`;
+      const fixtureStem = `list_${resolveFixtureModelName(itemType.name, ctx)}`;
       const method = resolveMethodName(op, firstPaginatedOp.service, ctx);
+      const baseline = baselineMethodParams(ctx, resourceName, method);
 
       lines.push('');
       lines.push(`    public function ${testName}(): void`);
       lines.push('    {');
-      lines.push(`        $fixture = $this->loadFixture('${fixtureName}');`);
+      lines.push(`        $fixture = $this->loadFixture('${fixtureStem}');`);
       lines.push('        // Ensure cursors are null (first/last page boundary)');
       lines.push("        $fixture['list_metadata']['before'] = null;");
       lines.push("        $fixture['list_metadata']['after'] = null;");
       lines.push("        $client = $this->createMockClient([['status' => 200, 'body' => $fixture]]);");
       lines.push(
-        `        $result = $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { hidden: paginatedHidden })});`,
+        `        $result = $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { hidden: paginatedHidden, baseline })});`,
       );
       lines.push(`        $this->assertInstanceOf(\\${ns}\\PaginatedResponse::class, $result);`);
       lines.push('        // Verify cursors are null on boundary page');
@@ -335,42 +352,86 @@ function generateClientTest(ctx: EmitterContext): string {
   return lines.join('\n');
 }
 
+/** Resolve baseline-required inputs to the current parameter spelling. */
+function requiredBaselineNames(
+  op: Operation,
+  names: ReturnType<typeof buildParamNames>,
+  baseline: ApiParam[] = [],
+): Set<string> {
+  const current = new Set([
+    ...op.pathParams.map((p) => toCamelCase(p.name)),
+    ...names.query.values(),
+    ...names.body.values(),
+    ...(op.parameterGroups ?? []).map((group) => toCamelCase(group.name)),
+    'options',
+  ]);
+  const matches = matchBaselineParams(
+    [...current].map((name) => ({ name })),
+    baseline,
+  );
+  return new Set(baseline.filter((p) => !p.optional).map((p) => matches.get(p.name)?.name ?? p.name));
+}
+
+/**
+ * A test request must satisfy one branch, not an arbitrary mix of alternatives.
+ * Prefer the first branch that supplies every baseline-required input.
+ */
+function testRequestBodyModel(
+  op: Operation,
+  ctx: EmitterContext,
+  baseline?: ApiParam[],
+  hidden: Set<string> = new Set(),
+): Model | null {
+  const names = buildParamNames(op, resolveRequestBodyModel(op, ctx.spec.models, 'PHP'), hidden);
+  const leaves = (ref: TypeRef): TypeRef[] => (ref.kind === 'union' ? ref.variants.flatMap(leaves) : [ref]);
+  const branches = (op.requestBody ? leaves(op.requestBody) : []).map((requestBody) =>
+    resolveRequestBodyModel({ ...op, requestBody }, ctx.spec.models, 'PHP'),
+  );
+  if (branches.length === 0) return null;
+  const required = requiredBaselineNames(op, names, baseline);
+  const otherNames = new Set([...op.pathParams.map((p) => toCamelCase(p.name)), ...names.query.values()]);
+  const supplies = (model: Model | null): boolean => {
+    const supplied = new Set(otherNames);
+    for (const f of model?.fields ?? []) {
+      const phpName = names.body.get(f.name);
+      if (phpName) supplied.add(phpName);
+    }
+    return [...required].every((name) => supplied.has(name));
+  };
+  return branches.find(supplies) ?? branches[0];
+}
+
 function buildTestArgs(
   op: Operation,
   ctx: EmitterContext,
-  opts?: { includeOptional?: boolean; hidden?: Set<string> },
+  opts?: { includeOptional?: boolean; hidden?: Set<string>; baseline?: ApiParam[] },
 ): string {
   const includeOptional = opts?.includeOptional ?? false;
   const hidden = opts?.hidden ?? new Set<string>();
   const args: string[] = [];
   const usedNames = new Set<string>();
 
-  // Path params (use enum values for enum-typed path params)
+  // Baseline-preserved slots may differ from schema order; names work in either order.
   for (const p of op.pathParams) {
-    if (p.type.kind === 'enum' || p.type.kind === 'model') {
-      args.push(generateTestValue(p.type, ctx));
-    } else {
-      args.push(`'test_${p.name}'`);
-    }
+    const value =
+      p.type.kind === 'enum' || p.type.kind === 'model' ? generateTestValue(p.type, ctx) : `'test_${p.name}'`;
+    args.push(opts?.baseline ? `${toCamelCase(p.name)}: ${value}` : value);
     usedNames.add(toCamelCase(p.name));
   }
 
   // Required body fields
-  if (op.requestBody?.kind === 'model') {
-    const bodyModel = ctx.spec.models.find((m) => m.name === (op.requestBody as { name: string }).name);
-    if (bodyModel) {
-      const pathParamNames = new Set(op.pathParams.map((p) => toCamelCase(p.name)));
-      for (const f of bodyModel.fields) {
-        if (hidden.has(f.name)) continue;
-        if (!f.required && !includeOptional) continue;
-        let phpName = toCamelCase(f.name);
-        if (pathParamNames.has(phpName)) {
-          phpName = `body${phpName.charAt(0).toUpperCase()}${phpName.slice(1)}`;
-        }
-        if (usedNames.has(phpName)) continue;
-        usedNames.add(phpName);
-        args.push(`${phpName}: ${generateTestValue(f.type, ctx)}`);
-      }
+  const mergedBody = resolveRequestBodyModel(op, ctx.spec.models, 'PHP');
+  const names = buildParamNames(op, mergedBody, hidden);
+  const required = requiredBaselineNames(op, names, opts?.baseline);
+  const bodyModel = testRequestBodyModel(op, ctx, opts?.baseline, hidden);
+  if (bodyModel) {
+    for (const f of bodyModel.fields) {
+      const phpName = names.body.get(f.name);
+      if (!phpName) continue;
+      if (!f.required && !includeOptional && !required.has(phpName)) continue;
+      if (usedNames.has(phpName)) continue;
+      usedNames.add(phpName);
+      args.push(`${phpName}: ${generateTestValue(f.type, ctx)}`);
     }
   }
 
@@ -379,9 +440,12 @@ function buildTestArgs(
   for (const group of op.parameterGroups ?? []) {
     if (!group.optional || includeOptional) {
       const variant = group.variants[0];
-      const variantClass = `${className(group.name)}${className(variant.name)}`;
+      const variantClass = `${className(groupTypeBaseName(group))}${className(variant.name)}`;
+      // A group member is not always a string — it can be a model, an enum, or
+      // an array (a connection's `saml_options`, a membership's `role_slugs`).
+      // Route through generateTestValue so the stub matches the member type.
       const variantArgs = variant.parameters
-        .map((p) => `${deriveVariantFieldName(p.name, group.name)}: 'test_value'`)
+        .map((p) => `${deriveVariantFieldName(p.name, group.name)}: ${generateTestValue(p.type, ctx)}`)
         .join(', ');
       args.push(`${toCamelCase(group.name)}: new \\${ctx.namespacePascal}\\Service\\${variantClass}(${variantArgs})`);
     }
@@ -391,21 +455,31 @@ function buildTestArgs(
   for (const q of op.queryParams) {
     if (hidden.has(q.name)) continue;
     if (groupedParamNames.has(q.name)) continue;
-    if (!q.required && !includeOptional) continue;
-    const phpName = toCamelCase(q.name);
+    const phpName = names.query.get(q.name);
+    if (!phpName) continue;
+    if (!q.required && !includeOptional && !required.has(phpName)) continue;
     if (usedNames.has(phpName)) continue;
     usedNames.add(phpName);
     args.push(`${phpName}: ${generateTestValue(q.type, ctx)}`);
   }
 
+  // No single branch supplies every baseline-required input: fill the rest from the merged body.
+  for (const f of mergedBody?.fields ?? []) {
+    const phpName = names.body.get(f.name);
+    if (!phpName || !required.has(phpName) || usedNames.has(phpName)) continue;
+    usedNames.add(phpName);
+    args.push(`${phpName}: ${generateTestValue(f.type, ctx)}`);
+  }
+
   return args.join(', ');
 }
 
-function generateTestValue(
-  ref: { kind: string; type?: string; name?: string; format?: string },
-  ctx?: EmitterContext,
-): string {
+function generateTestValue(ref: TypeRef, ctx?: EmitterContext): string {
   switch (ref.kind) {
+    case 'literal':
+      return typeof ref.value === 'string' ? phpStringLiteral(ref.value) : String(ref.value);
+    case 'union':
+      return generateTestValue(ref.variants[0], ctx);
     case 'primitive':
       if (ref.format === 'date-time') {
         return TEST_DATE_TIME_ARG;
@@ -429,7 +503,7 @@ function generateTestValue(
         if (e && e.values.length > 0) {
           const enumClass = enumClassName(ref.name);
           // Must match the case-name logic in enums.ts
-          const caseName = toPascalCase(String(e.values[0].name).toLowerCase());
+          const caseName = guardEnumCaseName(toPascalCase(String(e.values[0].name).toLowerCase()));
           return `\\WorkOS\\Resource\\${enumClass}::${caseName}`;
         }
       }
@@ -440,15 +514,12 @@ function generateTestValue(
     case 'map':
       return '[]';
     case 'nullable':
-      return generateTestValue(
-        (ref as unknown as { inner: { kind: string; type?: string; name?: string } }).inner,
-        ctx,
-      );
+      return generateTestValue(ref.inner, ctx);
     case 'model': {
       if (ref.name) {
         const modelClass = className(ref.name);
-        const fixtureName = snakeName(ref.name);
-        return `\\WorkOS\\Resource\\${modelClass}::fromArray($this->loadFixture('${fixtureName}'))`;
+        const fixtureStem = fixtureName(ref.name);
+        return `\\WorkOS\\Resource\\${modelClass}::fromArray($this->loadFixture('${fixtureStem}'))`;
       }
       return '[]';
     }
@@ -481,10 +552,10 @@ function resolveFixtureModelName(modelName: string, ctx: EmitterContext): string
   if (model && isListWrapperModel(model)) {
     const dataField = model.fields.find((f) => f.name === 'data');
     if (dataField?.type.kind === 'array' && dataField.type.items.kind === 'model') {
-      return snakeName(dataField.type.items.name);
+      return fixtureName(dataField.type.items.name);
     }
   }
-  return snakeName(modelName);
+  return fixtureName(modelName);
 }
 
 /**
@@ -641,9 +712,14 @@ function emitRedirectQueryAssertions(
  * Emit body field assertions for POST/PUT/PATCH operations.
  * Only asserts primitive required fields (strings, numbers, booleans).
  */
-function emitBodyAssertions(lines: string[], op: Operation, ctx: EmitterContext, hidden?: Set<string>): void {
-  if (op.requestBody?.kind !== 'model') return;
-  const bodyModel = ctx.spec.models.find((m) => m.name === (op.requestBody as { name: string }).name);
+function emitBodyAssertions(
+  lines: string[],
+  op: Operation,
+  ctx: EmitterContext,
+  hidden?: Set<string>,
+  baseline?: ApiParam[],
+): void {
+  const bodyModel = testRequestBodyModel(op, ctx, baseline, hidden);
   if (!bodyModel) return;
   // Skip fields that collide with path param names (they get deduped in the resource)
   const pathParamNames = new Set(op.pathParams.map((p) => p.name));
@@ -658,8 +734,10 @@ function emitBodyAssertions(lines: string[], op: Operation, ctx: EmitterContext,
 
   lines.push('        $body = json_decode((string) $request->getBody(), true);');
   for (const f of primitiveRequired) {
-    if (f.type.kind === 'primitive' && f.type.format === 'date-time') {
-      // Serialized by the client via RFC3339_EXTENDED, not the raw string seed.
+    if (f.type.kind === 'literal') {
+      lines.push(`        $this->assertSame(${generateTestValue(f.type, ctx)}, $body['${f.name}']);`);
+    } else if (f.type.kind === 'primitive' && f.type.format === 'date-time') {
+      // Serialized by the client via DateTimeFormat::iso8601, not the raw string seed.
       lines.push(`        $this->assertSame('${TEST_DATE_TIME_WIRE}', $body['${f.name}']);`);
     } else if (f.type.kind === 'primitive' && f.type.type === 'string') {
       lines.push(`        $this->assertSame('test_value', $body['${f.name}']);`);

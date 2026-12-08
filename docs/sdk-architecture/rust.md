@@ -49,6 +49,10 @@ Rust convention: types and enum variants `PascalCase`, fields/methods/modules
 `snake_case`, constants `SCREAMING_SNAKE_CASE`. Acronyms are _not_ preserved — `ID` →
 `id`, `URL` → `url`, `JWT` → `jwt` — matching the standard library and `serde` ecosystem.
 
+In a type name an acronym is a word (`SsoProfile`, `JwtTemplate`), as the Rust API
+Guidelines (C-CASE) ask. Rust has the `title` style in `ACRONYM_STYLE`
+(`src/shared/naming-utils.ts`). `OAuth`, `M2M` and `WorkOS` keep their spelling.
+
 ## Type Mapping
 
 | IR TypeRef                      | Rust Type                                                                             |

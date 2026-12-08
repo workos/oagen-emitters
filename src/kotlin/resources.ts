@@ -5,9 +5,9 @@ import type {
   EmitterContext,
   GeneratedFile,
   ResolvedOperation,
-  Model,
   TypeRef,
   Field,
+  ParameterGroup,
 } from '@workos/oagen';
 import { planOperation } from '@workos/oagen';
 import { mapTypeRef, mapTypeRefOptional, implicitImportsFor } from './type-map.js';
@@ -27,6 +27,9 @@ import {
   resolveMethodName,
   ktLiteral,
   clientFieldExpression,
+  callsClientSecret,
+  CLIENT_SECRET_IMPORT,
+  deprecatedAnnotation,
   escapeReserved,
   humanize,
   maybeShortenEnumParamDescription,
@@ -41,12 +44,17 @@ import {
   getOpInferFromClient,
   collectGroupedParamNames,
   collectBodyFieldTypes,
+  groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import { generateWrapperMethods } from './wrappers.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { isHandwrittenOverride } from './overrides.js';
 import { buildKotlinPathExpression, KOTLIN_PATH_ENCODE_IMPORT } from './path-expression.js';
 import { emitSuspendVariant, SUSPEND_IMPORTS, type SuspendParam } from './suspend.js';
+import { resolveRequestBodyModel } from '../shared/request-body.js';
+import { baselineMethodParams, preserveParameterOrder } from '../shared/baseline-params.js';
+import type { ApiParam } from '@workos/oagen/compat';
+import { operationDoc } from '../shared/operation-doc.js';
 
 const KOTLIN_SRC_PREFIX = 'src/main/kotlin/';
 
@@ -192,16 +200,16 @@ function generateApiClass(
   // Emit sealed classes for parameter groups before the API class.
   // Parameter-group IR can lose body field type fidelity; prefer the request
   // body model's field type when available.
-  const bodyFieldTypes = new Map<string, TypeRef>();
-  for (const op of operations) {
-    for (const [name, type] of collectBodyFieldTypes(op, ctx.spec.models)) {
-      bodyFieldTypes.set(name, type);
-    }
-  }
   const sealedLines: string[] = [];
   const emittedSealedClasses = new Set<string>();
   for (const op of operations) {
     if ((op.parameterGroups?.length ?? 0) > 0) {
+      // Resolved per operation, never merged across the file. The map is keyed
+      // by wire field name and two operations can type one field differently —
+      // `saml_options` is a CreateConnectionSAMLOptions on create and a
+      // PatchConnectionSAMLOptions on update — so a file-wide map lets whichever
+      // operation happens to be visited last decide the type for all of them.
+      const bodyFieldTypes = collectBodyFieldTypes(op, ctx.spec.models);
       for (const group of op.parameterGroups ?? []) {
         // Register imports for types used in parameter group sealed classes.
         // The body field type override may introduce enum/model types that
@@ -212,8 +220,12 @@ function generateApiClass(
             registerTypeImports(effectiveType, imports, ctx);
           }
         }
-        if (emittedSealedClasses.has(group.name)) continue;
-        emittedSealedClasses.add(group.name);
+        // Keyed on the type base name: where two operations' declarations of a
+        // group diverge oagen gives them distinct base names, and both sealed
+        // classes have to be emitted rather than the first one winning.
+        const sealedKey = groupTypeBaseName(group);
+        if (emittedSealedClasses.has(sealedKey)) continue;
+        emittedSealedClasses.add(sealedKey);
         for (const line of generateSealedClass(group, bodyFieldTypes)) sealedLines.push(line);
       }
     }
@@ -227,6 +239,9 @@ function generateApiClass(
     if (simple === 'WorkOS' || simple === 'RequestOptions') return true;
     return new RegExp(`\\b${simple}\\b`).test(allText);
   });
+  // Added here rather than through the name filter above, which would also
+  // keep it for a method that merely has a `clientSecret` parameter.
+  if (callsClientSecret(allText)) filteredImports.push(CLIENT_SECRET_IMPORT);
 
   const lines: string[] = [];
   lines.push(`package ${pkg}`);
@@ -295,16 +310,41 @@ function resolveServiceDescription(ctx: EmitterContext, _mountName: string, oper
 }
 
 /**
- * Render a single SDK method for an operation.
+ * The shipped signature of `apiClass.method` from the api-surface baseline,
+ * when the run was given one. Resources order parameters from it and tests
+ * call such methods by name.
  */
-function renderMethod(
-  _mountName: string,
+export function methodBaselineParams(ctx: EmitterContext, apiClass: string, method: string): ApiParam[] | undefined {
+  return baselineMethodParams(ctx, apiClass, method);
+}
+
+/** Where a Kotlin method parameter's value comes from. */
+export type KotlinParamSource =
+  | { kind: 'path'; param: Parameter }
+  | { kind: 'query'; param: Parameter }
+  | { kind: 'group'; group: ParameterGroup }
+  | { kind: 'body'; field: Field; patch: boolean }
+  | { kind: 'requestOptions' };
+
+/** One parameter of a generated Kotlin method, in declaration order. */
+export interface KotlinMethodParam extends SuspendParam {
+  optional: boolean;
+  source: KotlinParamSource;
+}
+
+/**
+ * The signature [renderMethod] emits for `op`: parameter order (including the
+ * api-surface baseline's pinned slots), defaults, and whether the method keeps
+ * `@JvmOverloads`. The Java snippet emitter reads it so a positional call
+ * matches the generated method exactly.
+ */
+export function planKotlinMethod(
+  mountName: string,
   method: string,
   op: Operation,
   ctx: EmitterContext,
   resolvedOp: ResolvedOperation | undefined,
-  imports: Set<string>,
-): string {
+) {
   const plan = planOperation(op);
   const hidden = buildHiddenParams(resolvedOp);
   const defaults = getOpDefaults(resolvedOp);
@@ -317,22 +357,10 @@ function renderMethod(
   const queryParams = op.queryParams
     .filter((p) => !hidden.has(p.name) && !groupedParamNames.has(p.name))
     .map(promoteParameterType);
-  const bodyModel = resolveBodyModel(op, ctx);
+  const bodyModel = resolveRequestBodyModel(op, ctx.spec.models, 'Kotlin');
   const bodyFields = bodyModel
     ? bodyModel.fields.filter((f) => !hidden.has(f.name) && !groupedParamNames.has(f.name)).map(promoteFieldType)
     : [];
-
-  // Track imports we need
-  for (const p of [...pathParams, ...queryParams]) registerTypeImports(p.type, imports, ctx);
-  for (const f of bodyFields) registerTypeImports(f.type, imports, ctx);
-  const paginatedItemName = resolvePaginatedItemName(plan.paginatedItemModelName, ctx);
-  if (plan.responseModelName && !plan.isPaginated) {
-    imports.add(`com.workos.models.${className(plan.responseModelName)}`);
-  }
-  if (paginatedItemName) {
-    imports.add(`com.workos.models.${className(paginatedItemName)}`);
-    imports.add('com.fasterxml.jackson.core.type.TypeReference');
-  }
 
   // Deduplicate: path params take precedence; query params second; body last.
   // If a body field collides with a path/query param, rename the body field's
@@ -370,56 +398,169 @@ function renderMethod(
 
   const groupParamNames = assignGroupParameterNames(op, paramNames);
 
-  const params: string[] = [];
-  // Mirrors `params` but tracks the bare Kotlin parameter name so the suspend
+  // Tracks each declaration with its bare Kotlin parameter name so the suspend
   // overload (emitted alongside the blocking version) can forward arguments.
-  const suspendParams: SuspendParam[] = [];
-  const pushParam = (decl: string, name: string) => {
-    params.push(decl);
-    suspendParams.push({ decl, name });
+  const planned: KotlinMethodParam[] = [];
+  const pushParam = (decl: string, name: string, source: KotlinParamSource) => {
+    planned.push({ decl, name, optional: decl.includes(' = '), source });
   };
-  for (const pp of pathParams) pushParam(`    ${propertyName(pp.name)}: String`, propertyName(pp.name));
+  for (const pp of pathParams) {
+    pushParam(`    ${propertyName(pp.name)}: String`, propertyName(pp.name), { kind: 'path', param: pp });
+  }
 
   const sortedQuery = [...uniqueQuery].sort((a, b) => (a.required === b.required ? 0 : a.required ? -1 : 1));
-  for (const qp of sortedQuery) {
-    pushParam(
-      renderParam(qp.name, qp.type, qp.required, method.startsWith('list') && qp.name === 'limit'),
-      propertyName(qp.name),
-    );
-  }
-
-  // Parameter group params (sealed class types)
-  for (const group of op.parameterGroups ?? []) {
-    const sealedName = sealedGroupName(group.name);
-    const prop = groupParamNames.get(group.name)!;
-    if (group.optional) {
-      pushParam(`    ${prop}: ${sealedName}? = null`, prop);
-    } else {
-      pushParam(`    ${prop}: ${sealedName}`, prop);
-    }
-  }
+  const sortedBodyFields = [...bodyFields].sort((a, b) => (a.required === b.required ? 0 : a.required ? -1 : 1));
 
   // PATCH operations use PatchField<T> for optional body fields so callers
   // can distinguish "omit" (Absent) from "clear" (Present(null)).
   const isPatch = httpMethod === 'PATCH';
 
-  const sortedBodyFields = [...bodyFields].sort((a, b) => (a.required === b.required ? 0 : a.required ? -1 : 1));
-  for (const bf of sortedBodyFields) {
-    if (sharedQueryBodyParams.has(bf.name)) continue;
-    if (isPatch && !bf.required) {
-      const baseType = mapTypeRef(bf.type);
-      imports.add('com.workos.common.http.PatchField');
+  // Every required parameter precedes every defaulted one: a required param
+  // after a `= null` default can't be bound positionally (generated tests call
+  // methods positionally) and defeats the `@JvmOverloads` overloads for Java
+  // callers. Within each pass the order is query → parameter groups → body.
+  for (const required of [true, false]) {
+    for (const qp of sortedQuery) {
+      if (qp.required !== required) continue;
       pushParam(
-        `    ${bodyParamNames.get(bf.name)!}: PatchField<${baseType}> = PatchField.Absent`,
-        bodyParamNames.get(bf.name)!,
+        renderParam(qp.name, qp.type, qp.required, method.startsWith('list') && qp.name === 'limit'),
+        propertyName(qp.name),
+        { kind: 'query', param: qp },
       );
-    } else {
-      pushParam(renderParamNamed(bodyParamNames.get(bf.name)!, bf.type, bf.required), bodyParamNames.get(bf.name)!);
+    }
+
+    // Parameter group params (sealed class types)
+    for (const group of op.parameterGroups ?? []) {
+      if (group.optional === required) continue;
+      const sealedName = sealedGroupName(group);
+      const prop = groupParamNames.get(group.name)!;
+      pushParam(required ? `    ${prop}: ${sealedName}` : `    ${prop}: ${sealedName}? = null`, prop, {
+        kind: 'group',
+        group,
+      });
+    }
+
+    for (const bf of sortedBodyFields) {
+      if (bf.required !== required || sharedQueryBodyParams.has(bf.name)) continue;
+      if (isPatch && !bf.required) {
+        const baseType = mapTypeRef(bf.type);
+        pushParam(
+          `    ${bodyParamNames.get(bf.name)!}: PatchField<${baseType}> = PatchField.Absent`,
+          bodyParamNames.get(bf.name)!,
+          { kind: 'body', field: bf, patch: true },
+        );
+      } else {
+        pushParam(renderParamNamed(bodyParamNames.get(bf.name)!, bf.type, bf.required), bodyParamNames.get(bf.name)!, {
+          kind: 'body',
+          field: bf,
+          patch: false,
+        });
+      }
     }
   }
 
   // Per-request options trailer (always optional)
-  pushParam('    requestOptions: RequestOptions? = null', 'requestOptions');
+  pushParam('    requestOptions: RequestOptions? = null', 'requestOptions', { kind: 'requestOptions' });
+
+  // Keep the shipped signature's positional slots (the api-surface baseline
+  // sdk-generate.sh passes for a live checkout); every newer parameter goes
+  // after them, so a positional call written against the previous release
+  // keeps its meaning or fails to compile.
+  const apiClass = resolveApiClassName(mountName, buildExportedClassNameSet(ctx));
+  const baseline = methodBaselineParams(ctx, apiClass, method);
+  const ordered = preserveParameterOrder(planned, baseline, {
+    language: 'kotlin',
+    label: `${apiClass}.${method}`,
+    // Only the order is pinned: a parameter the schema relaxed keeps its slot
+    // and its new default, since Kotlin binds positional arguments by slot
+    // whether or not later parameters are defaulted. Kotlin also accepts a
+    // required parameter after defaulted ones: callers name it or pass every
+    // argument, and `@JvmOverloads` is dropped below.
+    allowRequiredAfterOptional: true,
+  });
+  // `@JvmOverloads` emits one overload per defaulted parameter, omitting it
+  // and every defaulted parameter after it. Two baseline changes make an old
+  // Java call bind a different slot through those overloads: a parameter that
+  // is required now but was defaulted or absent in the baseline (a short call
+  // reaches it), and a baseline-required parameter the schema relaxed behind
+  // an earlier defaulted one (the short call that omitted the earlier one now
+  // keeps it instead). Such methods make Java callers pass every argument. A
+  // required-after-defaulted order the baseline itself shipped keeps the
+  // overloads it shipped with.
+  // A pinned prefix has the baseline's slots, but may use new acronym casing.
+  const baselineOptional = new Map(
+    (ordered.pinned ? (baseline ?? []) : []).map((p, i) => [ordered.params[i].name, p.optional]),
+  );
+  const nowRequired = (p: { name: string; optional: boolean }) => !p.optional && (baselineOptional.get(p.name) ?? true);
+  const relaxedBehindDefault = (p: { name: string; optional: boolean }, i: number) =>
+    p.optional && baselineOptional.get(p.name) === false && ordered.params.slice(0, i).some((q) => q.optional);
+  const jvmOverloads = !ordered.pinned || !ordered.params.some((p, i) => nowRequired(p) || relaxedBehindDefault(p, i));
+
+  return {
+    plan,
+    defaults,
+    inferFromClient,
+    httpMethod,
+    pathParams,
+    hasGroups,
+    queryParams,
+    bodyFields,
+    sortedQuery,
+    sortedBodyFields,
+    bodyParamNames,
+    groupParamNames,
+    isPatch,
+    params: ordered.params,
+    jvmOverloads,
+  };
+}
+
+/**
+ * Render a single SDK method for an operation.
+ */
+function renderMethod(
+  mountName: string,
+  method: string,
+  op: Operation,
+  ctx: EmitterContext,
+  resolvedOp: ResolvedOperation | undefined,
+  imports: Set<string>,
+): string {
+  const {
+    plan,
+    defaults,
+    inferFromClient,
+    httpMethod,
+    pathParams,
+    hasGroups,
+    queryParams,
+    bodyFields,
+    sortedQuery,
+    sortedBodyFields,
+    bodyParamNames,
+    groupParamNames,
+    isPatch,
+    params: planned,
+    jvmOverloads,
+  } = planKotlinMethod(mountName, method, op, ctx, resolvedOp);
+
+  // Track imports we need
+  for (const p of [...pathParams, ...queryParams]) registerTypeImports(p.type, imports, ctx);
+  for (const f of bodyFields) registerTypeImports(f.type, imports, ctx);
+  const paginatedItemName = resolvePaginatedItemName(plan.paginatedItemModelName, ctx);
+  if (plan.responseModelName && !plan.isPaginated) {
+    imports.add(`com.workos.models.${className(plan.responseModelName)}`);
+  }
+  if (paginatedItemName) {
+    imports.add(`com.workos.models.${className(paginatedItemName)}`);
+    imports.add('com.fasterxml.jackson.core.type.TypeReference');
+  }
+  if (planned.some((p) => p.source.kind === 'body' && p.source.patch)) {
+    imports.add('com.workos.common.http.PatchField');
+  }
+
+  const suspendParams: SuspendParam[] = planned.map(({ decl, name }) => ({ decl, name }));
+  const params = suspendParams.map((p) => p.decl);
 
   const returnType = resolveReturnType(plan, imports, ctx);
   const isPaginated = plan.isPaginated && paginatedItemName !== null;
@@ -427,8 +568,9 @@ function renderMethod(
   const lines: string[] = [];
   const kdocLines = buildMethodKdoc(op, pathParams, sortedQuery, sortedBodyFields, bodyParamNames, plan);
   for (const ln of kdocLines) lines.push(ln);
-  if (op.deprecated) lines.push('  @Deprecated("Deprecated operation")');
-  lines.push('  @JvmOverloads');
+  const deprecation = op.deprecated ? deprecatedAnnotation(operationDoc(op), 'operation') : undefined;
+  if (deprecation) lines.push(`  ${deprecation}`);
+  if (jvmOverloads) lines.push('  @JvmOverloads');
   // Omit explicit `: Unit` to keep ktlint happy.
   const returnClause = returnType === 'Unit' ? '' : `: ${returnType}`;
   if (params.length === 1) {
@@ -475,6 +617,7 @@ function renderMethod(
       .filter((bf) => bf.name !== 'grant_type' && bf.name !== 'client_id' && bf.name !== 'client_secret')
       .map((bf) => `      ${ktLiteral(bf.name)} to ${bodyParamNames.get(bf.name)!}`);
     lines.push(`    return authenticate(`);
+    lines.push(`      caller = ${ktLiteral(method)},`);
     lines.push(`      grantType = ${ktLiteral(grantType)},`);
     lines.push(`      requestOptions = requestOptions,`);
     for (let i = 0; i < entryLines.length; i++) {
@@ -483,7 +626,7 @@ function renderMethod(
     }
     lines.push(`    )`);
     lines.push('  }');
-    appendSuspendVariantLines(lines, method, suspendParams, returnType, op.deprecated);
+    appendSuspendVariantLines(lines, method, suspendParams, returnType, deprecation);
     return lines.join('\n');
   }
 
@@ -540,7 +683,9 @@ function renderMethod(
         // Client-inferred fields may be nullable (e.g. clientId). Skip when
         // null rather than serializing "null" into the URL.
         for (const k of inferFromClient) {
-          lines.push(`    workos.${clientFieldExpression(k)}?.let { params += ${ktLiteral(k)} to it }`);
+          lines.push(
+            `    workos.${clientFieldExpression(k, ktLiteral(method))}?.let { params += ${ktLiteral(k)} to it }`,
+          );
         }
       }
     }
@@ -560,7 +705,7 @@ function renderMethod(
         bodyEntries.push(`      ${ktLiteral(k)} to ${ktLiteral(v)}`);
       }
       for (const k of inferFromClient) {
-        bodyEntries.push(`      ${ktLiteral(k)} to workos.${clientFieldExpression(k)}`);
+        bodyEntries.push(`      ${ktLiteral(k)} to workos.${clientFieldExpression(k, ktLiteral(method))}`);
       }
       if (bodyEntries.length > 0) {
         // ktlint: "A multiline expression should start on a new line"
@@ -619,7 +764,7 @@ function renderMethod(
   }
 
   lines.push('  }');
-  appendSuspendVariantLines(lines, method, suspendParams, returnType, op.deprecated);
+  appendSuspendVariantLines(lines, method, suspendParams, returnType, deprecation);
 
   // Java-friendly overloads: for each variant of every sealed-class parameter
   // group, emit an additional overload that accepts the variant's flat fields
@@ -630,7 +775,7 @@ function renderMethod(
     canonicalParams: suspendParams,
     groupParamNames,
     returnType,
-    deprecated: op.deprecated,
+    deprecation,
   });
 
   return lines.join('\n');
@@ -648,7 +793,8 @@ interface JavaOverloadCtx {
   canonicalParams: SuspendParam[];
   groupParamNames: Map<string, string>;
   returnType: string;
-  deprecated: boolean | undefined;
+  /** The rendered `@Deprecated(...)` annotation when the operation is deprecated. */
+  deprecation: string | undefined;
 }
 
 /**
@@ -707,7 +853,7 @@ function emitOneJavaOverload(
   variant: import('@workos/oagen').ParameterGroup['variants'][number],
   overloadMethodName: string,
 ): void {
-  const sealedName = sealedGroupName(group.name);
+  const sealedName = sealedGroupName(group);
   const variantClass = className(variant.name);
   const targetGroupProp = ctx.groupParamNames.get(group.name)!;
 
@@ -767,6 +913,10 @@ function emitOneJavaOverload(
       decls.push({ decl: cp.decl, name: cp.name });
     }
   }
+  // Same required-first rule as the canonical method: the variant's required
+  // fields must not trail defaulted params even when they replace an optional
+  // group whose slot sits among the defaults. Stable, so relative order holds.
+  decls.sort((a, b) => Number(a.decl.includes(' = ')) - Number(b.decl.includes(' = ')));
 
   const returnClause = ctx.returnType === 'Unit' ? '' : `: ${ctx.returnType}`;
   const variantArgs = variantArgPairs.map((p) => `${p.sealedField} = ${p.localName}`).join(', ');
@@ -793,7 +943,7 @@ function emitOneJavaOverload(
   lines.push(`   * Accepts the discriminating fields directly so Java callers don't`);
   lines.push(`   * need to construct \`${sealedName}.${variantClass}\` explicitly.`);
   lines.push('   */');
-  if (ctx.deprecated) lines.push('  @Deprecated("Deprecated operation")');
+  if (ctx.deprecation) lines.push(`  ${ctx.deprecation}`);
   // Note: no `@JvmOverloads` here. The synthetic Java overloads `@JvmOverloads`
   // generates (one per trailing optional, with the optional dropped) collide
   // with the canonical method's `@JvmOverloads` permutations whenever the
@@ -826,7 +976,7 @@ function emitOneJavaOverload(
     overloadMethodName,
     decls.map((d) => ({ decl: d.decl, name: d.name })),
     ctx.returnType,
-    ctx.deprecated,
+    ctx.deprecation,
   );
 }
 
@@ -835,10 +985,10 @@ function appendSuspendVariantLines(
   method: string,
   suspendParams: SuspendParam[],
   returnType: string,
-  deprecated: boolean | undefined,
+  deprecation: string | undefined,
 ): void {
   lines.push('');
-  for (const ln of emitSuspendVariant({ methodName: method, params: suspendParams, returnType, deprecated })) {
+  for (const ln of emitSuspendVariant({ methodName: method, params: suspendParams, returnType, deprecation })) {
     lines.push(ln);
   }
 }
@@ -904,7 +1054,7 @@ function buildMethodKdoc(
 ): string[] {
   // Use the operation's description as the KDoc body, split by newline.
   // Escape `*/` sequences to keep KDoc valid.
-  const descriptionRaw = (op.description ?? '').trim();
+  const descriptionRaw = (operationDoc(op) ?? '').trim();
   const textLines: string[] = [];
   if (descriptionRaw) {
     for (const l of descriptionRaw.split('\n')) textLines.push(escapeKdoc(l));
@@ -1011,15 +1161,32 @@ function unwrapArray(t: TypeRef): TypeRef | null {
 /**
  * Serialize a single value expression for a query parameter.  For enums we
  * use `.value` so the wire name is used; for strings the value is already
- * the right type; for everything else `.toString()`.
+ * the right type; a date-time is rendered as an instant (`dateTimeWireExpr`);
+ * for everything else `.toString()`.
  */
 function valueExprForQuery(type: TypeRef): string {
   const inner = type.kind === 'nullable' ? type.inner : type;
   if (inner.kind === 'enum') return 'it.value';
   if (inner.kind === 'primitive' && inner.type === 'string') {
-    return inner.format === 'date-time' ? 'it.toString()' : 'it';
+    return inner.format === 'date-time' ? dateTimeWireExpr('it', type.kind === 'nullable') : 'it';
   }
   return 'it.toString()';
+}
+
+/**
+ * The Kotlin expression that renders an `OffsetDateTime` as the wire string
+ * the API accepts: `Instant.toString()` is `DateTimeFormatter.ISO_INSTANT` —
+ * UTC, a literal `Z`, seconds always present, fractional seconds only when
+ * non-zero (`2025-01-01T00:00:00Z`). `OffsetDateTime.toString()` keeps the
+ * value's own offset (`+02:00`), which the API rejects, and drops the seconds
+ * when they are zero (`2025-01-01T00:00Z`), which fails its pattern
+ * (oagen-emitters#293). A nullable receiver (`OffsetDateTime?`: a required
+ * parameter whose schema admits null, a nullable array item) is converted
+ * through `?.`, as `toInstant()` has no null-safe form; `toString()` on the
+ * resulting `Instant?` then renders `null` as the plain `toString()` did.
+ */
+function dateTimeWireExpr(varName: string, nullable = false): string {
+  return `${varName}${nullable ? '?' : ''}.toInstant().toString()`;
 }
 
 function emitQueryParam(p: Parameter, indent: string, receiverMode = false): string[] {
@@ -1067,14 +1234,14 @@ function emitQueryParam(p: Parameter, indent: string, receiverMode = false): str
   return [`${indent}${prop}?.let { ${addPair(`${ktLiteral(p.name)} to ${queryParamToString(inner, 'it')}`)} }`];
 }
 
-function queryParamToString(type: TypeRef, varName: string): string {
+function queryParamToString(type: TypeRef, varName: string, nullable = false): string {
   if (type.kind === 'enum') return `${varName}.value`;
-  if (type.kind === 'nullable') return queryParamToString(type.inner, varName);
+  if (type.kind === 'nullable') return queryParamToString(type.inner, varName, true);
   // Plain `string` is already the wire type. ISO-8601 strings get promoted to
-  // `OffsetDateTime`, so we need an explicit `.toString()` to serialize them
-  // as the spec-required ISO-8601 representation.
+  // `OffsetDateTime`, which is rendered as a UTC instant (`dateTimeWireExpr`)
+  // so the wire form is the one the API accepts.
   if (type.kind === 'primitive' && type.type === 'string') {
-    return type.format === 'date-time' ? `${varName}.toString()` : varName;
+    return type.format === 'date-time' ? dateTimeWireExpr(varName, nullable) : varName;
   }
   return `${varName}.toString()`;
 }
@@ -1098,6 +1265,7 @@ function pickNamedQueryParam(sorted: Parameter[], name: string): string {
 function generateAuthenticateHelper(): string[] {
   return [
     '  private fun authenticate(',
+    '    caller: String,',
     '    grantType: String,',
     '    requestOptions: RequestOptions?,',
     '    vararg entries: Pair<String, Any?>',
@@ -1107,7 +1275,7 @@ function generateAuthenticateHelper(): string[] {
     '        *entries,',
     '        "grant_type" to grantType,',
     '        "client_id" to workos.clientId,',
-    '        "client_secret" to workos.apiKey',
+    `        "client_secret" to workos.${clientFieldExpression('client_secret', 'caller')}`,
     '      )',
     '    val config =',
     '      RequestConfig(',
@@ -1119,13 +1287,6 @@ function generateAuthenticateHelper(): string[] {
     '    return workos.baseClient.request(config, AuthenticateResponse::class.java)',
     '  }',
   ];
-}
-
-function resolveBodyModel(op: Operation, ctx: EmitterContext): Model | null {
-  const body = op.requestBody;
-  if (!body) return null;
-  if (body.kind !== 'model') return null;
-  return ctx.spec.models.find((m) => m.name === body.name) ?? null;
 }
 
 function registerTypeImports(ref: TypeRef, imports: Set<string>, ctx: EmitterContext): void {
@@ -1229,7 +1390,7 @@ function generateSealedClass(
   bodyFieldTypes?: Map<string, TypeRef>,
 ): string[] {
   const lines: string[] = [];
-  const sealedName = sealedGroupName(group.name);
+  const sealedName = sealedGroupName(group);
 
   // KDoc with Kotlin + Java construction examples. Pick the first variant as
   // a worked example so callers see the variant constructor in both languages
@@ -1302,7 +1463,7 @@ function emitGroupQueryDispatch(
   indent: string,
   receiverMode = false,
 ): string[] {
-  const sealedName = sealedGroupName(group.name);
+  const sealedName = sealedGroupName(group);
   const lines: string[] = [];
 
   if (group.optional) {
@@ -1318,7 +1479,7 @@ function emitGroupQueryDispatch(
 function assignGroupParameterNames(op: Operation, occupiedNames: Set<string>): Map<string, string> {
   const names = new Map<string, string>();
   for (const group of op.parameterGroups ?? []) {
-    const natural = propertyName(sealedGroupName(group.name));
+    const natural = propertyName(sealedGroupName(group));
     const assigned = reserveUniqueGroupParameterName(natural, occupiedNames);
     names.set(group.name, assigned);
   }
@@ -1382,7 +1543,7 @@ function emitWhenBlock(
 
 /** Emit `when` dispatch that serializes a parameter group into the request body map. */
 function emitGroupBodyDispatch(group: import('@workos/oagen').ParameterGroup, prop: string, indent: string): string[] {
-  const sealedName = sealedGroupName(group.name);
+  const sealedName = sealedGroupName(group);
   const lines: string[] = [];
 
   if (group.optional) {
@@ -1395,8 +1556,11 @@ function emitGroupBodyDispatch(group: import('@workos/oagen').ParameterGroup, pr
   return lines;
 }
 
-function sealedGroupName(name: string): string {
-  const resolved = className(name);
+export function sealedGroupName(group: import('@workos/oagen').ParameterGroup): string {
+  // groupTypeBaseName, not group.name: where two operations' declarations of one
+  // group diverge, oagen qualifies the base name so each gets its own sealed
+  // type instead of both collapsing onto one that fits only one of them.
+  const resolved = className(groupTypeBaseName(group));
   if (resolved === 'Password') return 'CreateUserPassword';
   if (resolved === 'Role') return 'CreateUserRole';
   return resolved;

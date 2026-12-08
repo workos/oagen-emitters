@@ -1,3 +1,7 @@
+import { phpStringLiteral } from './strings.js';
+import { resolveRequestBodyModel } from '../shared/request-body.js';
+import { baselineMethodParams, preserveParameterOrder } from '../shared/baseline-params.js';
+import type { ApiParam } from '@workos/oagen/compat';
 import type {
   Service,
   Operation,
@@ -8,9 +12,18 @@ import type {
   Parameter,
   ParameterGroupVariant,
 } from '@workos/oagen';
-import { planOperation, toCamelCase, toPascalCase } from '@workos/oagen';
+import { planOperation } from '@workos/oagen';
 import { mapTypeRef, mapTypeRefForPHPDoc } from './type-map.js';
-import { className, fieldName, resolveMethodName, buildExportedClassNameSet, resolveServiceTarget } from './naming.js';
+import {
+  className,
+  fieldName,
+  guardEnumCaseName,
+  resolveMethodName,
+  buildExportedClassNameSet,
+  resolveServiceTarget,
+  toCamelCase,
+  toPascalCase,
+} from './naming.js';
 import { isListWrapperModel } from './models.js';
 import {
   scopedMountGroups,
@@ -20,10 +33,13 @@ import {
   getOpInferFromClient,
   collectGroupedParamNames,
   collectBodyFieldTypes,
+  groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import { generateWrapperMethods } from './wrappers.js';
 import { phpDocComment } from './utils.js';
+import { dateTimeWireExpr } from './runtime.js';
 import { buildPhpPathExpression } from './path-expression.js';
+import { operationDoc } from '../shared/operation-doc.js';
 
 /**
  * Resolve the resource class name for a service (used by client.ts).
@@ -206,7 +222,7 @@ function generateParameterGroupFiles(
 
   for (const group of op.parameterGroups ?? []) {
     for (const variant of group.variants) {
-      const variantClass = groupVariantClassName(group.name, variant.name);
+      const variantClass = groupVariantClassName(groupTypeBaseName(group), variant.name);
       const lines: string[] = [];
 
       lines.push(`namespace ${ctx.namespacePascal}\\Service;`);
@@ -254,7 +270,7 @@ function generateGroupDispatch(op: Operation, indent: string, target: '$query' |
 
     for (let vi = 0; vi < group.variants.length; vi++) {
       const variant = group.variants[vi];
-      const variantClass = groupVariantClassName(group.name, variant.name);
+      const variantClass = groupVariantClassName(groupTypeBaseName(group), variant.name);
       const keyword = vi === 0 ? 'if' : 'elseif';
 
       lines.push(`${indent}${keyword} ($${phpParamName} instanceof ${variantClass}) {`);
@@ -266,10 +282,10 @@ function generateGroupDispatch(op: Operation, indent: string, target: '$query' |
         if (optionalNames.has(param.name)) {
           // Optional members stay off the wire when unset rather than being sent as null.
           lines.push(`${indent}    if (${accessor} !== null) {`);
-          lines.push(`${indent}        ${target}['${param.name}'] = ${accessor};`);
+          lines.push(`${indent}        ${target}[${phpStringLiteral(param.name)}] = ${accessor};`);
           lines.push(`${indent}    }`);
         } else {
-          lines.push(`${indent}    ${target}['${param.name}'] = ${accessor};`);
+          lines.push(`${indent}    ${target}[${phpStringLiteral(param.name)}] = ${accessor};`);
         }
       }
 
@@ -300,12 +316,20 @@ function generateMethod(
 
   const isRedirect = isRedirectEndpoint(op, resolvedOp);
   const materializeQueryDefaults = !isRedirect;
-  const params = buildMethodParams(op, plan, modelMap, ctx, hiddenParams, { materializeQueryDefaults });
+  const bodyModel = plan.hasBody ? resolveRequestBodyModel(op, [...modelMap.values()], 'PHP') : null;
+  const resourceName = className(resolveServiceTarget(service.name, buildExportedClassNameSet(ctx)));
+  const baseline = baselineMethodParams(ctx, resourceName, method);
+  const params = preserveMethodParameters(
+    buildMethodParams(op, bodyModel, ctx, hiddenParams, { materializeQueryDefaults }),
+    baseline,
+    `${resourceName}.${method}`,
+  );
   const returnType = isRedirect ? 'string' : getReturnType(plan, ctx);
 
   // PHPDoc block
   const docParts: string[] = [];
-  if (op.description) docParts.push(op.description);
+  const doc = operationDoc(op);
+  if (doc) docParts.push(doc);
   const seenDocParams = new Set<string>();
 
   // @param for path params
@@ -321,22 +345,19 @@ function generateMethod(
 
   // @param for body fields
   const groupedParamNames = collectGroupedParamNames(op);
-  if (plan.hasBody && op.requestBody?.kind === 'model') {
-    const bodyModel = modelMap.get(op.requestBody.name);
-    if (bodyModel) {
-      const bodyParamMap = buildBodyParamMap(op, bodyModel);
-      for (const field of bodyModel.fields) {
-        if (hiddenParams.has(field.name)) continue;
-        if (groupedParamNames.has(field.name)) continue;
-        const docType = mapTypeRefForPHPDoc(field.type);
-        const phpName = bodyParamMap.get(field.name) ?? fieldName(field.name);
-        if (seenDocParams.has(phpName)) continue;
-        seenDocParams.add(phpName);
-        const nullSuffix = !field.required && !docType.endsWith('|null') ? '|null' : '';
-        const prefix = field.deprecated ? '(deprecated) ' : '';
-        const desc = field.description ? ` ${prefix}${field.description}` : field.deprecated ? ' (deprecated)' : '';
-        docParts.push(`@param ${docType}${nullSuffix} $${phpName}${desc}`);
-      }
+  if (bodyModel) {
+    const bodyParamMap = buildBodyParamMap(op, bodyModel, hiddenParams);
+    for (const field of bodyModel.fields) {
+      if (hiddenParams.has(field.name)) continue;
+      if (groupedParamNames.has(field.name)) continue;
+      const docType = mapTypeRefForPHPDoc(field.type);
+      const phpName = bodyParamMap.get(field.name) ?? fieldName(field.name);
+      if (seenDocParams.has(phpName)) continue;
+      seenDocParams.add(phpName);
+      const nullSuffix = !field.required && !docType.endsWith('|null') ? '|null' : '';
+      const prefix = field.deprecated ? '(deprecated) ' : '';
+      const desc = field.description ? ` ${prefix}${field.description}` : field.deprecated ? ' (deprecated)' : '';
+      docParts.push(`@param ${docType}${nullSuffix} $${phpName}${desc}`);
     }
   }
 
@@ -345,18 +366,18 @@ function generateMethod(
     const phpName = fieldName(group.name);
     if (seenDocParams.has(phpName)) continue;
     seenDocParams.add(phpName);
-    const variantTypes = group.variants.map((v) => groupVariantClassName(group.name, v.name));
+    const variantTypes = group.variants.map((v) => groupVariantClassName(groupTypeBaseName(group), v.name));
     const unionDocType = variantTypes.join('|');
     const nullPrefix = group.optional ? 'null|' : '';
     docParts.push(`@param ${nullPrefix}${unionDocType} $${phpName}`);
   }
 
   // @param for query params (skip grouped params — they appear as group union params)
+  const queryParamMap = buildParamNames(op, bodyModel, hiddenParams).query;
   for (const q of op.queryParams) {
-    if (hiddenParams.has(q.name)) continue;
-    if (groupedParamNames.has(q.name)) continue;
+    const phpName = queryParamMap.get(q.name);
+    if (!phpName) continue;
     const docType = mapTypeRefForPHPDoc(q.type);
-    const phpName = fieldName(q.name);
     if (seenDocParams.has(phpName)) continue;
     seenDocParams.add(phpName);
     // Spec-defaulted enum params on HTTP calls are non-nullable because the
@@ -416,39 +437,28 @@ function generateMethod(
 
   if (isRedirect) {
     // Redirect endpoint: construct URL client-side instead of making HTTP request
-    const queryLines = buildQueryArray(op, hiddenParams, { materializeQueryDefaults });
+    const query = buildQueryArray(op, hiddenParams, {
+      materializeQueryDefaults,
+      namespace: ctx.namespacePascal,
+    });
     const hasDefaults = Object.keys(getOpDefaults(resolvedOp)).length > 0;
     const hasInferred = getOpInferFromClient(resolvedOp).length > 0;
     const hasGroups = (op.parameterGroups?.length ?? 0) > 0;
-    const needsQuery = queryLines.length > 0 || hasDefaults || hasInferred || hasGroups;
+    const needsQuery = query.lines.length > 0 || hasDefaults || hasInferred || hasGroups;
 
     if (needsQuery) {
-      const groupedParams = collectGroupedParamNames(op);
-      const hasOptionalQuery = op.queryParams.some(
-        (q) => !q.required && !hiddenParams.has(q.name) && !groupedParams.has(q.name),
-      );
-      if (hasOptionalQuery) {
-        lines.push('        $query = array_filter([');
-      } else if (queryLines.length > 0) {
-        lines.push('        $query = [');
-      } else {
-        lines.push('        $query = [');
-      }
-      for (const q of queryLines) {
+      lines.push(queryArrayOpen(query.nullable));
+      for (const q of query.lines) {
         lines.push(`            ${q}`);
       }
       // Inject constant defaults
       for (const [key, value] of Object.entries(getOpDefaults(resolvedOp))) {
-        lines.push(`            '${key}' => ${phpLiteral(value)},`);
+        lines.push(`            ${phpStringLiteral(key)} => ${phpLiteral(value)},`);
       }
-      if (hasOptionalQuery) {
-        lines.push('        ], fn ($v) => $v !== null);');
-      } else {
-        lines.push('        ];');
-      }
+      lines.push(queryArrayClose(query.nullable));
       // Inject fields from client config
       for (const clientField of getOpInferFromClient(resolvedOp)) {
-        lines.push(`        $query['${clientField}'] = ${clientFieldExpression(clientField)};`);
+        lines.push(`        $query[${phpStringLiteral(clientField)}] = ${clientFieldExpression(clientField)};`);
       }
       // Inject parameter group dispatch (instanceof checks)
       lines.push(...generateGroupDispatch(op, '        '));
@@ -457,16 +467,16 @@ function generateMethod(
       lines.push(`        return $this->client->buildUrl(path: ${path}, query: [], options: $options);`);
     }
   } else if (plan.isPaginated) {
-    const queryLines = buildQueryArray(op);
+    const query = buildQueryArray(op, undefined, { namespace: ctx.namespacePascal });
     const hasGroups = (op.parameterGroups?.length ?? 0) > 0;
-    const needsQuery = queryLines.length > 0 || hasGroups;
+    const needsQuery = query.lines.length > 0 || hasGroups;
     if (needsQuery) {
-      if (queryLines.length > 0) {
-        lines.push('        $query = array_filter([');
-        for (const q of queryLines) {
+      if (query.lines.length > 0) {
+        lines.push(queryArrayOpen(query.nullable));
+        for (const q of query.lines) {
           lines.push(`            ${q}`);
         }
-        lines.push('        ], fn ($v) => $v !== null);');
+        lines.push(queryArrayClose(query.nullable));
       } else {
         lines.push('        $query = [];');
       }
@@ -498,8 +508,7 @@ function generateMethod(
   } else if (plan.isDelete) {
     // Build body if the operation has a request body (e.g., DELETE with criteria)
     if (plan.hasBody) {
-      const bodyModel = op.requestBody?.kind === 'model' ? modelMap.get(op.requestBody.name) : null;
-      const bodyParamMap = buildBodyParamMap(op, bodyModel ?? null);
+      const bodyParamMap = buildBodyParamMap(op, bodyModel ?? null, hiddenParams);
       const deleteGroupedParams = collectGroupedParamNames(op);
       const visibleFields =
         bodyModel?.fields.filter((f) => !hiddenParams.has(f.name) && !deleteGroupedParams.has(f.name)) ?? [];
@@ -515,13 +524,13 @@ function generateMethod(
         const valueExpr = isEnumType(field.type)
           ? `$${phpName}${nullsafe}->value`
           : isDateTimeType(field.type)
-            ? `$${phpName}${nullsafe}->format(\\DateTimeInterface::RFC3339_EXTENDED)`
+            ? dateTimeWireExpr(ctx.namespacePascal, `$${phpName}`)
             : `$${phpName}`;
-        lines.push(`            '${field.name}' => ${valueExpr},`);
+        lines.push(`            ${phpStringLiteral(field.name)} => ${valueExpr},`);
       }
       // Inject constant defaults
       for (const [key, value] of Object.entries(getOpDefaults(resolvedOp))) {
-        lines.push(`            '${key}' => ${phpLiteral(value)},`);
+        lines.push(`            ${phpStringLiteral(key)} => ${phpLiteral(value)},`);
       }
       if (hasOptionalFields) {
         lines.push('        ], fn ($v) => $v !== null);');
@@ -530,7 +539,7 @@ function generateMethod(
       }
       // Inject fields from client config
       for (const clientField of getOpInferFromClient(resolvedOp)) {
-        lines.push(`        $body['${clientField}'] = ${clientFieldExpression(clientField)};`);
+        lines.push(`        $body[${phpStringLiteral(clientField)}] = ${clientFieldExpression(clientField)};`);
       }
       // Inject parameter group dispatch into body
       if ((op.parameterGroups?.length ?? 0) > 0) {
@@ -538,13 +547,14 @@ function generateMethod(
       }
     }
     // Build query params if present
-    const deleteQueryLines = buildQueryArray(op);
+    const deleteQuery = buildQueryArray(op, undefined, { bodyModel, namespace: ctx.namespacePascal });
+    const deleteQueryLines = deleteQuery.lines;
     if (deleteQueryLines.length > 0) {
-      lines.push('        $query = array_filter([');
+      lines.push(queryArrayOpen(deleteQuery.nullable));
       for (const q of deleteQueryLines) {
         lines.push(`            ${q}`);
       }
-      lines.push('        ], fn ($v) => $v !== null);');
+      lines.push(queryArrayClose(deleteQuery.nullable));
     }
 
     lines.push('        $this->client->request(');
@@ -559,8 +569,7 @@ function generateMethod(
     lines.push('            options: $options,');
     lines.push('        );');
   } else if (plan.hasBody) {
-    const bodyModel = op.requestBody?.kind === 'model' ? modelMap.get(op.requestBody.name) : null;
-    const bodyParamMap = buildBodyParamMap(op, bodyModel ?? null);
+    const bodyParamMap = buildBodyParamMap(op, bodyModel ?? null, hiddenParams);
     const bodyGroupedParams = collectGroupedParamNames(op);
     const visibleFields =
       bodyModel?.fields.filter((f) => !hiddenParams.has(f.name) && !bodyGroupedParams.has(f.name)) ?? [];
@@ -576,13 +585,13 @@ function generateMethod(
       const valueExpr = isEnumType(field.type)
         ? `$${phpName}${nullsafe}->value`
         : isDateTimeType(field.type)
-          ? `$${phpName}${nullsafe}->format(\\DateTimeInterface::RFC3339_EXTENDED)`
+          ? dateTimeWireExpr(ctx.namespacePascal, `$${phpName}`)
           : `$${phpName}`;
-      lines.push(`            '${field.name}' => ${valueExpr},`);
+      lines.push(`            ${phpStringLiteral(field.name)} => ${valueExpr},`);
     }
     // Inject constant defaults
     for (const [key, value] of Object.entries(getOpDefaults(resolvedOp))) {
-      lines.push(`            '${key}' => ${phpLiteral(value)},`);
+      lines.push(`            ${phpStringLiteral(key)} => ${phpLiteral(value)},`);
     }
     if (hasOptionalFields) {
       lines.push('        ], fn ($v) => $v !== null);');
@@ -591,17 +600,25 @@ function generateMethod(
     }
     // Inject fields from client config
     for (const clientField of getOpInferFromClient(resolvedOp)) {
-      lines.push(`        $body['${clientField}'] = ${clientFieldExpression(clientField)};`);
+      lines.push(`        $body[${phpStringLiteral(clientField)}] = ${clientFieldExpression(clientField)};`);
     }
     // Inject parameter group dispatch into body so sensitive fields
     // (passwords, role slugs) never leak into the URL query string.
     if ((op.parameterGroups?.length ?? 0) > 0) {
       lines.push(...generateGroupDispatch(op, '        ', '$body'));
     }
+    const query = buildQueryArray(op, hiddenParams, { bodyModel, namespace: ctx.namespacePascal });
+    const queryLines = query.lines;
+    if (queryLines.length > 0) {
+      lines.push(queryArrayOpen(query.nullable));
+      for (const q of queryLines) lines.push(`            ${q}`);
+      lines.push(queryArrayClose(query.nullable));
+    }
     lines.push('        $response = $this->client->request(');
     lines.push(`            method: '${httpMethod}',`);
     lines.push(`            path: ${path},`);
     lines.push('            body: $body,');
+    if (queryLines.length > 0) lines.push('            query: $query,');
     lines.push('            options: $options,');
     lines.push('        );');
 
@@ -616,39 +633,25 @@ function generateMethod(
       lines.push('        return $response;');
     }
   } else {
-    const queryLines = buildQueryArray(op, hiddenParams);
+    const query = buildQueryArray(op, hiddenParams, { namespace: ctx.namespacePascal });
     const hasDefaults = Object.keys(getOpDefaults(resolvedOp)).length > 0;
     const hasInferred = getOpInferFromClient(resolvedOp).length > 0;
     const hasGroups = (op.parameterGroups?.length ?? 0) > 0;
-    const needsQuery = queryLines.length > 0 || hasDefaults || hasInferred || hasGroups;
+    const needsQuery = query.lines.length > 0 || hasDefaults || hasInferred || hasGroups;
 
     if (needsQuery) {
-      const groupedParams = collectGroupedParamNames(op);
-      const hasOptionalQuery = op.queryParams.some(
-        (q) => !q.required && !hiddenParams.has(q.name) && !groupedParams.has(q.name),
-      );
-      if (hasOptionalQuery) {
-        lines.push('        $query = array_filter([');
-      } else if (queryLines.length > 0) {
-        lines.push('        $query = [');
-      } else {
-        lines.push('        $query = [');
-      }
-      for (const q of queryLines) {
+      lines.push(queryArrayOpen(query.nullable));
+      for (const q of query.lines) {
         lines.push(`            ${q}`);
       }
       // Inject constant defaults
       for (const [key, value] of Object.entries(getOpDefaults(resolvedOp))) {
-        lines.push(`            '${key}' => ${phpLiteral(value)},`);
+        lines.push(`            ${phpStringLiteral(key)} => ${phpLiteral(value)},`);
       }
-      if (hasOptionalQuery) {
-        lines.push('        ], fn ($v) => $v !== null);');
-      } else {
-        lines.push('        ];');
-      }
+      lines.push(queryArrayClose(query.nullable));
       // Inject fields from client config
       for (const clientField of getOpInferFromClient(resolvedOp)) {
-        lines.push(`        $query['${clientField}'] = ${clientFieldExpression(clientField)};`);
+        lines.push(`        $query[${phpStringLiteral(clientField)}] = ${clientFieldExpression(clientField)};`);
       }
       // Inject parameter group dispatch (instanceof checks)
       lines.push(...generateGroupDispatch(op, '        '));
@@ -677,10 +680,27 @@ function generateMethod(
   lines.push('    }');
 }
 
+/**
+ * Keep the baseline's parameter names and positions and append new optional
+ * parameters after them (see `preserveParameterOrder`). PHP deprecates a
+ * required parameter after an optional one, so a method whose baseline the
+ * current contract can no longer honor is emitted from the schema instead.
+ */
+function preserveMethodParameters(params: string[], baseline: ApiParam[] | undefined, method: string): string[] {
+  const declared = params.map((decl) => ({ name: decl.match(/\$(\w+)/)![1], optional: decl.includes(' = '), decl }));
+  return preserveParameterOrder(declared, baseline, {
+    language: 'php',
+    label: method,
+    displayName: (name) => `$${name}`,
+    // Keep previously-required arguments required: a new default must not move their slots.
+    makeRequired: (param) => ({ ...param, optional: false, decl: param.decl.replace(/ = .*$/, '') }),
+    allowRequiredAfterOptional: false,
+  }).params.map((param) => param.decl);
+}
+
 function buildMethodParams(
   op: Operation,
-  plan: ReturnType<typeof planOperation>,
-  modelMap: Map<string, Model>,
+  bodyModel: Model | null,
   ctx: EmitterContext,
   hiddenParams?: Set<string>,
   opts?: { materializeQueryDefaults?: boolean },
@@ -691,7 +711,7 @@ function buildMethodParams(
   const optional: string[] = [];
   const usedNames = new Set<string>();
   const hidden = hiddenParams ?? new Set();
-  const groupedParams = collectGroupedParamNames(op);
+  const names = buildParamNames(op, bodyModel, hidden);
   // Path params (always required)
   for (const p of op.pathParams) {
     const phpType = mapTypeRef(p.type, { qualified: true });
@@ -702,26 +722,16 @@ function buildMethodParams(
   }
 
   // Body fields
-  if (plan.hasBody && op.requestBody?.kind === 'model') {
-    const bodyModel = modelMap.get(op.requestBody.name);
-    if (bodyModel) {
-      for (const field of bodyModel.fields) {
-        if (hidden.has(field.name)) continue;
-        if (groupedParams.has(field.name)) continue;
-        const phpType = mapTypeRef(field.type, { qualified: true });
-        let phpName = fieldName(field.name);
-        if (usedNames.has(phpName)) {
-          // Disambiguate body field from path param with same name
-          phpName = `body${phpName.charAt(0).toUpperCase()}${phpName.slice(1)}`;
-          if (usedNames.has(phpName)) continue; // truly duplicate, skip
-        }
-        usedNames.add(phpName);
-        if (field.required) {
-          required.push(`${phpType} $${phpName}`);
-        } else {
-          const nullableType = phpType.startsWith('?') ? phpType : `?${phpType}`;
-          optional.push(`${nullableType} $${phpName} = null`);
-        }
+  if (bodyModel) {
+    for (const field of bodyModel.fields) {
+      const phpName = names.body.get(field.name);
+      if (!phpName) continue;
+      const phpType = mapTypeRef(field.type, { qualified: true });
+      usedNames.add(phpName);
+      if (field.required) {
+        required.push(`${phpType} $${phpName}`);
+      } else {
+        optional.push(`${nullableTypeHint(phpType)} $${phpName} = null`);
       }
     }
   }
@@ -732,7 +742,7 @@ function buildMethodParams(
     if (usedNames.has(phpName)) continue;
     usedNames.add(phpName);
     // PHP 8.0+ union syntax: VariantA|VariantB $paramName
-    const variantTypes = group.variants.map((v) => groupVariantClassName(group.name, v.name));
+    const variantTypes = group.variants.map((v) => groupVariantClassName(groupTypeBaseName(group), v.name));
     const unionType = variantTypes.join('|');
     if (group.optional) {
       optional.push(`null|${unionType} $${phpName} = null`);
@@ -743,12 +753,9 @@ function buildMethodParams(
 
   // Query params (skip grouped params — they are serialized via group dispatch)
   for (const q of op.queryParams) {
-    if (hidden.has(q.name)) continue;
-    if (groupedParams.has(q.name)) continue;
+    const phpName = names.query.get(q.name);
+    if (!phpName) continue;
     const phpType = mapTypeRef(q.type, { qualified: true });
-    let phpName = fieldName(q.name);
-    if (usedNames.has(phpName)) continue;
-    usedNames.add(phpName);
     if (q.required) {
       required.push(`${phpType} $${phpName}`);
     } else if (shouldMaterializeQueryDefault(q, opts?.materializeQueryDefaults ?? true)) {
@@ -757,7 +764,7 @@ function buildMethodParams(
       // Only enums are safe to default this way — primitives stay nullable so
       // callers can distinguish "unset" from "explicit value".
       const enumType = mapTypeRef(q.type, { qualified: true });
-      const caseName = toPascalCase(String(q.default));
+      const caseName = guardEnumCaseName(toPascalCase(String(q.default)));
       optional.push(`${enumType} $${phpName} = ${enumType}::${caseName}`);
     } else {
       const nullableType = phpType.startsWith('?') ? phpType : `?${phpType}`;
@@ -783,22 +790,9 @@ function getReturnType(plan: ReturnType<typeof planOperation>, ctx: EmitterConte
   return 'mixed';
 }
 
-/**
- * Build a mapping from wire name to PHP variable name for body fields,
- * disambiguating collisions with path param names.
- */
-function buildBodyParamMap(op: Operation, bodyModel: Model | null): Map<string, string> {
-  const map = new Map<string, string>();
-  if (!bodyModel) return map;
-  const pathParamNames = new Set(op.pathParams.map((p) => fieldName(p.name)));
-  for (const field of bodyModel.fields) {
-    let phpName = fieldName(field.name);
-    if (pathParamNames.has(phpName)) {
-      phpName = `body${phpName.charAt(0).toUpperCase()}${phpName.slice(1)}`;
-    }
-    map.set(field.name, phpName);
-  }
-  return map;
+/** Body field wire name -> PHP argument name (see buildParamNames). */
+function buildBodyParamMap(op: Operation, bodyModel: Model | null, hidden?: Set<string>): Map<string, string> {
+  return buildParamNames(op, bodyModel, hidden ?? new Set()).body;
 }
 
 function buildPathString(op: Operation): string {
@@ -821,30 +815,100 @@ function isDateTimeType(ref: import('@workos/oagen').TypeRef): boolean {
   return false;
 }
 
+/**
+ * Allocate PHP argument names for visible body fields and query params, in
+ * signature order (path, body, groups, query). Colliding body fields get a
+ * `body` prefix and colliding query params a `query` prefix; anything still
+ * colliding is omitted. Shared by signatures, PHPDoc, payloads, and tests.
+ */
+export function buildParamNames(
+  op: Operation,
+  bodyModel: Model | null,
+  hidden: Set<string>,
+): { body: Map<string, string>; query: Map<string, string> } {
+  const groupedParams = collectGroupedParamNames(op);
+  const usedNames = new Set<string>();
+  const allocate = (name: string, prefix: string): string | undefined => {
+    let phpName = fieldName(name);
+    if (usedNames.has(phpName)) phpName = `${prefix}${phpName.charAt(0).toUpperCase()}${phpName.slice(1)}`;
+    if (usedNames.has(phpName)) return undefined;
+    usedNames.add(phpName);
+    return phpName;
+  };
+  for (const p of op.pathParams) allocate(p.name, 'path');
+  const body = new Map<string, string>();
+  for (const field of bodyModel?.fields ?? []) {
+    if (hidden.has(field.name) || groupedParams.has(field.name)) continue;
+    const phpName = allocate(field.name, 'body');
+    if (phpName) body.set(field.name, phpName);
+  }
+  for (const group of op.parameterGroups ?? []) usedNames.add(fieldName(group.name));
+  const query = new Map<string, string>();
+  for (const q of op.queryParams) {
+    if (hidden.has(q.name) || groupedParams.has(q.name)) continue;
+    const phpName = allocate(q.name, 'query');
+    if (phpName) query.set(q.name, phpName);
+  }
+  return { body, query };
+}
+
+/** The entries of a `$query` literal, and whether any of them can hold `null`. */
+interface QueryArray {
+  lines: string[];
+  /**
+   * True when at least one entry's value can be `null`, so the literal needs
+   * the `!== null` filter to drop the keys the caller left unset. When every
+   * value is non-nullable the filter is dead code, and PHPStan rejects the
+   * comparison as always true.
+   */
+  nullable: boolean;
+}
+
 function buildQueryArray(
   op: Operation,
   hiddenParams?: Set<string>,
-  opts?: { materializeQueryDefaults?: boolean },
-): string[] {
-  const hidden = hiddenParams ?? new Set();
-  const groupedParams = collectGroupedParamNames(op);
-  return op.queryParams
-    .filter((q) => !hidden.has(q.name) && !groupedParams.has(q.name))
-    .map((q) => {
-      const phpName = fieldName(q.name);
-      if (isEnumType(q.type)) {
-        // Mirrors the signature: only materialized enum defaults are
-        // non-nullable, so other optional enum params use the nullsafe op.
-        const hasEnumDefault = shouldMaterializeQueryDefault(q, opts?.materializeQueryDefaults ?? true);
-        const nullsafe = q.required || hasEnumDefault ? '' : '?';
-        return `'${q.name}' => $${phpName}${nullsafe}->value,`;
-      }
-      if (isDateTimeType(q.type)) {
-        const nullsafe = q.required ? '' : '?';
-        return `'${q.name}' => $${phpName}${nullsafe}->format(\\DateTimeInterface::RFC3339_EXTENDED),`;
-      }
-      return `'${q.name}' => $${phpName},`;
-    });
+  opts?: { materializeQueryDefaults?: boolean; bodyModel?: Model | null; namespace?: string },
+): QueryArray {
+  const queryParamMap = buildParamNames(op, opts?.bodyModel ?? null, hiddenParams ?? new Set()).query;
+  const materializeDefaults = opts?.materializeQueryDefaults ?? true;
+  const visible = op.queryParams.filter((q) => queryParamMap.has(q.name));
+  const lines = visible.map((q) => {
+    const phpName = queryParamMap.get(q.name)!;
+    if (isEnumType(q.type)) {
+      // Mirrors the signature: only materialized enum defaults are
+      // non-nullable, so other optional enum params use the nullsafe op.
+      const hasEnumDefault = shouldMaterializeQueryDefault(q, materializeDefaults);
+      const nullsafe = q.required || hasEnumDefault ? '' : '?';
+      return `${phpStringLiteral(q.name)} => $${phpName}${nullsafe}->value,`;
+    }
+    if (isDateTimeType(q.type)) {
+      // The helper passes `null` through; `array_filter` then drops the key.
+      return `${phpStringLiteral(q.name)} => ${dateTimeWireExpr(opts?.namespace ?? 'WorkOS', `$${phpName}`)},`;
+    }
+    return `${phpStringLiteral(q.name)} => $${phpName},`;
+  });
+  return { lines, nullable: visible.some((q) => queryParamMayBeNull(q, materializeDefaults)) };
+}
+
+/**
+ * Whether the argument a query param is passed as can be `null`. Mirrors the
+ * signature `buildMethodParams` writes: a required param and an enum param
+ * with a materialized default are typed non-nullable; every other optional
+ * param is `?T $x = null`, and a nullable type is `?T` wherever it sits.
+ */
+function queryParamMayBeNull(param: Parameter, materializeDefaults: boolean): boolean {
+  if (param.type.kind === 'nullable') return true;
+  return !param.required && !shouldMaterializeQueryDefault(param, materializeDefaults);
+}
+
+/** Opens a `$query` literal: filtered when an entry can be `null`, plain otherwise. */
+function queryArrayOpen(nullable: boolean): string {
+  return nullable ? '        $query = array_filter([' : '        $query = [';
+}
+
+/** Closes what `queryArrayOpen` opened. */
+function queryArrayClose(nullable: boolean): string {
+  return nullable ? '        ], fn ($v) => $v !== null);' : '        ];';
 }
 
 function shouldMaterializeQueryDefault(param: Parameter, enabled: boolean): boolean {
@@ -852,7 +916,7 @@ function shouldMaterializeQueryDefault(param: Parameter, enabled: boolean): bool
 }
 
 function phpLiteral(value: unknown): string {
-  if (typeof value === 'string') return `'${value}'`;
+  if (typeof value === 'string') return phpStringLiteral(value);
   if (typeof value === 'number') return String(value);
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   return 'null';

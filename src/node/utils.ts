@@ -1,5 +1,4 @@
 import type { Model, EmitterContext, Service, Operation, TypeRef, Field } from '@workos/oagen';
-import { toPascalCase } from '@workos/oagen';
 export {
   collectModelRefs,
   collectEnumRefs,
@@ -15,8 +14,9 @@ import {
   resolveServiceDir,
   resolveMethodName,
   buildServiceNameMap,
+  toPascalCase,
 } from './naming.js';
-import { getMountTarget, groupByMount } from '../shared/resolved-ops.js';
+import { getMountTarget, groupByMount, declaredParams } from '../shared/resolved-ops.js';
 import { assignModelsToServices, collectModelRefs, collectFieldDependencies } from '@workos/oagen';
 import { isNodeOwnedService } from './options.js';
 import { liveSurfaceHasExistingSdk, liveSurfaceHasFile } from './live-surface.js';
@@ -49,7 +49,7 @@ export function relativeImport(fromFile: string, toFile: string): string {
  */
 export function docComment(description: string, indent = 0): string[] {
   const pad = ' '.repeat(indent);
-  const descLines = description.split('\n');
+  const descLines = description.replace(/\*\//g, '*\u200b/').split('\n');
   if (descLines.length === 1) {
     return [`${pad}/** ${descLines[0]} */`];
   }
@@ -352,7 +352,7 @@ function collectServiceModelClosure(service: Service, modelsByName: Map<string, 
   for (const op of service.operations) {
     add(op.requestBody);
     add(op.response);
-    for (const param of [...op.pathParams, ...op.queryParams, ...op.headerParams, ...(op.cookieParams ?? [])]) {
+    for (const param of declaredParams(op)) {
       add(param.type);
     }
     if (op.pagination) add(op.pagination.itemType);

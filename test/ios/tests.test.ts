@@ -52,12 +52,69 @@ describe('ios/tests', () => {
     expect(paths).not.toContain('Tests/WorkOSTests/TransportBehaviorTests.swift');
   });
 
+  it('emits no existence-only reachability test and asserts no API key', () => {
+    // The runtime contract forbids a test that only asserts a symbol exists, and
+    // a public client holds no API key, so no suite may assert one in either mode.
+    for (const mode of [ctx, { ...ctx, publicClient: true }]) {
+      const suite = fileByPath(generateTests(spec, mode), 'Tests/WorkOSTests/OrganizationsTests.swift');
+      expect(suite).not.toContain('resourceIsReachable');
+      expect(suite).not.toContain('configuration.apiKey');
+    }
+  });
+
+  it('emits no file for a mount group whose every operation is unsampleable', () => {
+    const weird: ApiSpec = {
+      ...spec,
+      services: [
+        {
+          name: 'Weird',
+          operations: [
+            {
+              name: 'do_thing',
+              httpMethod: 'post',
+              path: '/weird',
+              pathParams: [],
+              queryParams: [],
+              headerParams: [],
+              requestBody: { kind: 'model', name: 'UnionBody' },
+              response: { kind: 'model', name: 'Organization' },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+          ],
+        },
+      ],
+      models: [
+        ...spec.models,
+        {
+          name: 'UnionBody',
+          fields: [
+            {
+              name: 'payload',
+              type: {
+                kind: 'union',
+                variants: [
+                  { kind: 'model', name: 'A' },
+                  { kind: 'model', name: 'B' },
+                ],
+              },
+              required: true,
+            },
+          ],
+        },
+      ],
+    };
+    const paths = generateTests(weird, { ...ctx, spec: weird }).map((f) => f.path);
+    // No sampleable operation means no tests: emit no file rather than an empty
+    // suite, which would read as coverage while asserting nothing.
+    expect(paths).not.toContain('Tests/WorkOSTests/WeirdTests.swift');
+  });
+
   it('emits a wire-level test per operation in each mount-group suite', () => {
     const files = generateTests(spec, ctx);
     const suite = fileByPath(files, 'Tests/WorkOSTests/OrganizationsTests.swift');
     expect(suite).toContain('import Testing');
     expect(suite).toContain('@Suite struct OrganizationsTests {');
-    expect(suite).toContain('@Test func resourceIsReachable() {');
     // Behavioral test: performs the call and asserts the outgoing request
     // and the decoded response, not just type existence.
     expect(suite).toContain('SendsExpectedRequest() async throws {');
@@ -104,5 +161,42 @@ describe('ios/tests', () => {
     expect(suite).toContain('#expect(items.count == 2)');
     expect(suite).toContain('#expect(recorder.allRequests.count == 2)');
     expect(suite).toContain('#expect(query.contains(URLQueryItem(name: "after", value: "cursor_2")))');
+  });
+});
+
+describe('ios/tests date-time query assertions', () => {
+  // oagen-emitters#293: the generated Swift test pins the exact wire value the
+  // resource renders for a `Date` (UTC ISO 8601 with a `Z` suffix), so a
+  // regression to `"\(date)"` interpolation fails the SDK's own suite.
+  it('asserts the ISO 8601 UTC value of a required date-time query param', () => {
+    const dateSpec: ApiSpec = {
+      ...spec,
+      services: [
+        {
+          name: 'Events',
+          operations: [
+            {
+              name: 'list_events',
+              httpMethod: 'get',
+              path: '/events',
+              pathParams: [],
+              queryParams: [
+                { name: 'range_end', type: { kind: 'primitive', type: 'string', format: 'date-time' }, required: true },
+              ],
+              headerParams: [],
+              response: { kind: 'array', items: { kind: 'model', name: 'Organization' } },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+          ],
+        },
+      ],
+    };
+    const files = generateTests(dateSpec, { ...ctx, spec: dateSpec });
+    const suite = fileByPath(files, 'Tests/WorkOSTests/EventsTests.swift');
+    expect(suite).toContain('rangeEnd: Date(timeIntervalSince1970: 1_672_531_200)');
+    expect(suite).toContain(
+      '#expect(query.contains(URLQueryItem(name: "range_end", value: "2023-01-01T00:00:00.000Z")))',
+    );
   });
 });

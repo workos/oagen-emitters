@@ -123,6 +123,61 @@ describe('kotlin/tests', () => {
     expect(content).toContain('GenericServerException');
   });
 
+  it('passes required body args positionally before an optional parameter group named arg', () => {
+    // Mirrors UserManagement.create: the optional group is declared after the
+    // required body field, so its named arg must trail every positional arg.
+    const groupServices: Service[] = [
+      {
+        name: 'UserManagement',
+        operations: [
+          {
+            name: 'createUser',
+            httpMethod: 'post',
+            path: '/user_management/users',
+            pathParams: [],
+            queryParams: [],
+            headerParams: [],
+            requestBody: { kind: 'model', name: 'CreateUserRequest' },
+            response: { kind: 'primitive', type: 'unknown' },
+            errors: [],
+            injectIdempotencyKey: false,
+            parameterGroups: [
+              {
+                name: 'create_user_password',
+                optional: true,
+                variants: [
+                  {
+                    name: 'Plaintext',
+                    parameters: [{ name: 'password', type: { kind: 'primitive', type: 'string' }, required: true }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const groupSpec: ApiSpec = {
+      ...spec,
+      services: groupServices,
+      models: [
+        ...models,
+        {
+          name: 'CreateUserRequest',
+          fields: [
+            { name: 'email', type: { kind: 'primitive', type: 'string' }, required: true },
+            { name: 'password', type: { kind: 'primitive', type: 'string' }, required: false },
+          ],
+        },
+      ],
+    };
+    const groupCtx: EmitterContext = { ...ctx, spec: groupSpec, resolvedOperations: buildResolvedOps(groupServices) };
+    generateEnums([], groupCtx);
+    const content = generateTests(groupSpec, groupCtx).find((f) => f.path.includes('UserManagementTest.kt'))!.content;
+
+    expect(content).toContain('.create("sample-arg", createUserPassword = CreateUserPassword.Plaintext("sample-arg"))');
+  });
+
   it('generates round-trip test using synthJson for broader coverage', () => {
     generateEnums([], ctx);
     const files = generateTests(spec, ctx);
@@ -132,6 +187,33 @@ describe('kotlin/tests', () => {
     const content = roundTrip!.content;
     expect(content).toContain('Organization round-trips through Jackson');
     expect(content).toContain('assertEquals(tree1, tree2)');
+  });
+
+  it('round-trip fixture spells `number` fields with a decimal point', () => {
+    // `number` maps to Kotlin `Double`, so Jackson reserializes it as `0.0`.
+    // The round-trip test compares parsed JsonNode trees and Jackson's numeric
+    // nodes are type-strict, so an integer literal in the fixture would make
+    // `IntNode(0)` face `DoubleNode(0.0)` and fail. `integer` stays `0`.
+    const numericSpec: ApiSpec = {
+      ...spec,
+      models: [
+        {
+          name: 'SessionSetting',
+          fields: [
+            { name: 'max_age_seconds', type: { kind: 'primitive', type: 'number' }, required: true },
+            { name: 'retry_count', type: { kind: 'primitive', type: 'integer' }, required: true },
+          ],
+        },
+      ],
+    };
+    const numericCtx: EmitterContext = { ...ctx, spec: numericSpec };
+
+    generateEnums([], numericCtx);
+    const files = generateTests(numericSpec, numericCtx);
+    const roundTrip = files.find((f) => f.path.includes('GeneratedModelRoundTripTest.kt'))!;
+
+    expect(roundTrip.content).toContain('\\"max_age_seconds\\": 0.0');
+    expect(roundTrip.content).toContain('\\"retry_count\\": 0');
   });
 
   it('generates forward-compat test with OffsetDateTime round-trip', () => {
@@ -251,6 +333,81 @@ describe('kotlin/tests', () => {
     rmSync(outputDir, { recursive: true, force: true });
   });
 
+  it('scoped run: drops an in-scope model block when the model stops qualifying for a fixture', () => {
+    // Regression (workos-kotlin CI): Organization is IN SCOPE and the current
+    // spec gives it an OPTIONAL field, so the all-fields-required fixture gate
+    // disqualifies it and no fresh block is produced. Its `.kt` IS regenerated
+    // though (now carrying `val provider: String? = null`), so carrying the
+    // prior block over resurrected a fixture that omits the field while Jackson
+    // serializes it as null — `assertEquals(tree1, tree2)` then fails and the
+    // SDK build breaks. The stale in-scope block must be DROPPED; Directory
+    // (out of scope, untouched on disk) must still be carried over.
+    const outputDir = mkdtempSync(join(tmpdir(), 'oagen-rt-'));
+    const rtPath = join(outputDir, 'src/test/kotlin/com/workos/models/GeneratedModelRoundTripTest.kt');
+    mkdirSync(dirname(rtPath), { recursive: true });
+    const method = (cls: string) =>
+      [
+        '  @Test',
+        `  fun \`${cls} round-trips through Jackson\`() {`,
+        '    val json = "{\\"id\\": \\"sample\\", \\"name\\": \\"sample\\"}"',
+        `    val parsed = mapper.readValue(json, ${cls}::class.java)`,
+        '    val reserialized = mapper.writeValueAsString(parsed)',
+        '    val tree1 = mapper.readTree(json)',
+        '    val tree2 = mapper.readTree(reserialized)',
+        '    assertEquals(tree1, tree2)',
+        '  }',
+      ].join('\n');
+    writeFileSync(
+      rtPath,
+      [
+        'package com.workos.models',
+        '',
+        'import com.workos.common.json.ObjectMapperFactory',
+        'import org.junit.jupiter.api.Assertions.assertEquals',
+        'import org.junit.jupiter.api.Test',
+        '',
+        'class GeneratedModelRoundTripTest {',
+        '  private val mapper = ObjectMapperFactory.create()',
+        '',
+        method('Organization'),
+        '',
+        method('Directory'),
+        '}',
+        '',
+      ].join('\n'),
+    );
+
+    const disqualified: Model = {
+      name: 'Organization',
+      fields: [
+        { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'name', type: { kind: 'primitive', type: 'string' }, required: true },
+        // Newly added and OPTIONAL → the model no longer round-trips from a
+        // required-fields-only fixture.
+        { name: 'provider', type: { kind: 'primitive', type: 'string' }, required: false },
+      ],
+    };
+    const scopedSpec: ApiSpec = { ...spec, models: [disqualified, roundTripModel('Directory')] };
+    const scopedCtx: EmitterContext = {
+      ...ctx,
+      spec: scopedSpec,
+      outputDir,
+      resolvedOperations: buildResolvedOps(services),
+      scopedServices: new Set(['Organizations']),
+      scopedModelNames: new Set(['Organization']),
+      priorTargetManifestPaths: new Set(['src/main/kotlin/com/workos/models/Directory.kt']),
+    };
+
+    const roundTrip = generateTests(scopedSpec, scopedCtx).find((f) =>
+      f.path.endsWith('GeneratedModelRoundTripTest.kt'),
+    )!;
+    expect(roundTrip).toBeDefined();
+    expect(roundTrip.content).not.toContain('Organization round-trips through Jackson');
+    expect(roundTrip.content).toContain('Directory round-trips through Jackson');
+
+    rmSync(outputDir, { recursive: true, force: true });
+  });
+
   it('scoped run: does NOT emit the round-trip test when the prior file exists but is unreadable', () => {
     // Guard against silent data loss: if the prior aggregate can't be read, we
     // must not overwrite it with only fresh in-scope blocks (which would drop
@@ -307,5 +464,40 @@ describe('kotlin/tests', () => {
     // Should use ISO-8601 timestamp, not "sample"
     expect(content).toContain('2024-01-01T00:00:00Z');
     expect(content).not.toMatch(/created_at.*"sample"/);
+  });
+});
+
+describe('kotlin/tests date-time query assertions', () => {
+  // oagen-emitters#293: the generated test passes a fixed instant and pins the
+  // exact wire value the resource renders for it (UTC, `Z`, seconds present).
+  it('passes a fixed OffsetDateTime and asserts its ISO instant on the wire', () => {
+    const dateServices: Service[] = [
+      {
+        name: 'Events',
+        operations: [
+          {
+            name: 'listEvents',
+            httpMethod: 'get',
+            path: '/events',
+            pathParams: [],
+            queryParams: [
+              { name: 'range_end', type: { kind: 'primitive', type: 'string', format: 'date-time' }, required: true },
+            ],
+            headerParams: [],
+            response: { kind: 'model', name: 'Organization' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ];
+    const dateSpec: ApiSpec = { ...spec, services: dateServices };
+    const dateCtx: EmitterContext = { ...ctx, spec: dateSpec, resolvedOperations: buildResolvedOps(dateServices) };
+    generateEnums([], dateCtx);
+    const files = generateTests(dateSpec, dateCtx);
+    const content = files.find((f) => f.path.includes('EventsTest.kt'))!.content;
+    expect(content).toContain('OffsetDateTime.parse("2024-01-01T00:00:00Z")');
+    expect(content).not.toContain('OffsetDateTime.now()');
+    expect(content).toContain('.withQueryParam("range_end", matching("2024-01-01T00:00:00Z"))');
   });
 });

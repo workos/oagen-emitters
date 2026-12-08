@@ -1,11 +1,109 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName, lookupResolved, getMountTarget } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, trimMountedResourceFromMethod as trimMountedResource } from '../shared/naming-utils.js';
+import {
+  stripUrnPrefix,
+  trimMountedResourceFromMethod as trimMountedResource,
+  casingFor,
+} from '../shared/naming-utils.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('dotnet');
 
 /** PascalCase class/type name. */
 export function className(name: string): string {
   return toPascalCase(stripUrnPrefix(name));
+}
+
+/**
+ * Type names every generated source reaches unqualified — the BCL,
+ * Newtonsoft / System.Text.Json and OneOf types the emitted code uses, and the
+ * xUnit attributes the generated tests use. A class declared under one of
+ * these names in `namespace WorkOS` is found by enclosing-namespace lookup
+ * before any `using` directive (`WorkOS.List` fails every `List<string>` with
+ * CS0308), so such a model or enum is emitted as `<Name>Model`, as the Python
+ * and PHP emitters already do for their own built-ins. Enum members and
+ * service/property identifiers keep [className]: they cannot shadow a type.
+ */
+const DOTNET_RESERVED_TYPE_NAMES = new Set([
+  'Array',
+  'ArgumentException',
+  'Assert',
+  'BindingFlags',
+  'Buffer',
+  'CancellationToken',
+  'Convert',
+  'DateTime',
+  'DateTimeOffset',
+  'DefaultValueHandling',
+  'Dictionary',
+  'Encoding',
+  'Enum',
+  'EnumMember',
+  'Exception',
+  'Fact',
+  'Guid',
+  'HttpClient',
+  'HttpMethod',
+  'HttpStatusCode',
+  'IAsyncEnumerable',
+  'IEnumerable',
+  'IList',
+  'IReadOnlyDictionary',
+  'IReadOnlyList',
+  'InvalidOperationException',
+  'JArray',
+  'JObject',
+  'JToken',
+  'JTokenType',
+  'JsonConvert',
+  'JsonConverter',
+  'JsonIgnore',
+  'JsonIgnoreCondition',
+  'JsonProperty',
+  'JsonPropertyName',
+  'JsonSerializer',
+  'KeyValuePair',
+  'List',
+  'Math',
+  'Newtonsoft',
+  'Nullable',
+  'Object',
+  'Obsolete',
+  'OneOf',
+  'String',
+  'StringComparer',
+  'System',
+  'Task',
+  'Theory',
+  'TimeSpan',
+  'Tuple',
+  'Type',
+  'Uri',
+]);
+
+let takenTypeNames: ReadonlySet<string> = new Set();
+
+/**
+ * Prime the names a stepped built-in must keep clear of: every model's and
+ * enum's own PascalCase name, so `List` steps to `ListModel2` in a document
+ * that also declares `ListModel`. Called at every emitter entry (cheap and
+ * idempotent); until then the step is the plain `<Name>Model`.
+ */
+export function primeReservedTypeNames(spec: { models: { name: string }[]; enums: { name: string }[] }): void {
+  takenTypeNames = new Set([...spec.models, ...spec.enums].map((d) => className(d.name)));
+}
+
+function stepReservedTypeName(result: string): string {
+  if (!DOTNET_RESERVED_TYPE_NAMES.has(result)) return result;
+  let candidate = `${result}Model`;
+  for (let n = 2; takenTypeNames.has(candidate); n += 1) candidate = `${result}Model${n}`;
+  return candidate;
+}
+
+/** PascalCase type name for a model or enum; a built-in type's name is stepped to `<Name>Model` (see [primeReservedTypeNames]). */
+export function csTypeName(name: string): string {
+  return stepReservedTypeName(className(name));
 }
 
 /** Display name for a model type, including consumer-friendly aliases. */
@@ -15,13 +113,13 @@ export function modelClassName(name: string): string {
     case 'UserlandUser':
       return 'User';
     default:
-      return className(name);
+      return csTypeName(name);
   }
 }
 
-/** PascalCase file name (without extension). */
+/** PascalCase file name (without extension), matching the type it holds. */
 export function fileName(name: string): string {
-  return toPascalCase(stripUrnPrefix(name));
+  return csTypeName(name);
 }
 
 /** snake_case file name for fixtures/test data. */
@@ -155,29 +253,38 @@ export function serviceTypeName(name: string): string {
   return `${className(name)}Service`;
 }
 
-/** camelCase for local variables. */
+/**
+ * camelCase for local variables and parameters. The first word is fully in
+ * lowercase, thus an acronym at the start gives `saml` and not `sAML`.
+ */
 export function localName(name: string): string {
-  const pascal = toPascalCase(name);
-  if (!pascal) return pascal;
-  return pascal.charAt(0).toLowerCase() + pascal.slice(1);
+  return toCamelCase(name);
 }
 
 /** Escape a value as a C# literal. */
 export function csLiteral(value: string | number | boolean): string {
-  if (typeof value === 'string') return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  if (typeof value === 'string') return `"${escapeCsAttributeString(value)}"`;
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   return String(value);
 }
 
-/** Map a wire field name to the WorkOSClient property expression. */
-export function clientFieldExpression(field: string): string {
+/**
+ * C# expression for the value of an inferFromClient field.
+ *
+ * `client_id` is required: `RequireClientId()` fails with a clear error instead
+ * of a 422 from the API. `client_secret` is never read off the client's API
+ * key directly: the hand-written `GetClientSecret()` accessor returns the key,
+ * or throws for a client that has none and cannot make the call. It learns the
+ * calling method's name through `[CallerMemberName]`, so no argument is passed.
+ */
+export function inferredFieldValue(field: string): string {
   switch (field) {
     case 'client_id':
-      return 'ClientId';
+      return 'this.Client.RequireClientId()';
     case 'client_secret':
-      return 'ApiKey';
+      return 'this.Client.GetClientSecret()';
     default:
-      return fieldName(field);
+      return `this.Client.${fieldName(field)} ?? string.Empty`;
   }
 }
 
@@ -229,39 +336,11 @@ export function httpMethodHelperName(method: string): string {
 
 /** Escape XML special characters for use in XML doc comments. */
 export function escapeXml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-/**
- * Distill a deprecation message from a spec description. Looks for common
- * WorkOS patterns ("Deprecated. Use X.", "Use X instead.", etc.) and falls
- * back to a generic message scoped to the item kind.
- *
- * Output is suitable for inlining into `[System.Obsolete("...")]`.
- */
-export function deprecationMessage(
-  description: string | undefined | null,
-  kind: 'field' | 'parameter' | 'operation' | 'value',
-): string {
-  const generic = `This ${kind} is deprecated.`;
-  if (!description) return generic;
-
-  const text = description.replace(/\s+/g, ' ').trim();
-  if (!text) return generic;
-
-  // Match: "Deprecated. Use `foo` instead." / "Deprecated: use Foo."
-  const deprecatedClause = text.match(/Deprecated[.:][\s]*(.*?)(?:\.|$)/i);
-  if (deprecatedClause?.[1]?.trim()) {
-    return `Deprecated. ${deprecatedClause[1].trim().replace(/\.$/, '')}.`;
-  }
-
-  // Match: "Use `foo` instead." anywhere in the description
-  const useInstead = text.match(/Use\s+`?([^`.\s]+)`?\s+instead/i);
-  if (useInstead) {
-    return `${generic.replace(/\.$/, '')} Use \`${useInstead[1]}\` instead.`;
-  }
-
-  return generic;
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/[\r\n\u0085\u2028\u2029]/g, (char) => `&#${char.charCodeAt(0)};`);
 }
 
 /**
@@ -269,7 +348,9 @@ export function deprecationMessage(
  * Doubles embedded quotes and escapes backslashes.
  */
 export function escapeCsAttributeString(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return JSON.stringify(s)
+    .slice(1, -1)
+    .replace(/[\u0085\u2028\u2029]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 /**

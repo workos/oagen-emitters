@@ -1,7 +1,8 @@
 import type { ApiSpec, EmitterContext, Enum, Model, Service } from '@workos/oagen';
-import { assignModelsToServices, collectFieldDependencies, planOperation, walkTypeRef } from '@workos/oagen';
+import { collectFieldDependencies, planOperation, walkTypeRef } from '@workos/oagen';
 import { fileName } from './naming.js';
 import { buildListScaffoldingSkip, detectDiscriminators } from '../shared/model-utils.js';
+import { assignModelsByPrimarySurface, declaredParams, collectErrorOnlyModelNames } from '../shared/resolved-ops.js';
 
 /**
  * Walk every operation across all services and tally, per schema, the set of
@@ -39,7 +40,7 @@ export function findSharedSchemas(spec: ApiSpec): { models: Set<string>; enums: 
     for (const op of service.operations) {
       if (op.requestBody) collect(op.requestBody);
       collect(op.response);
-      for (const p of [...op.pathParams, ...op.queryParams, ...op.headerParams, ...(op.cookieParams ?? [])]) {
+      for (const p of declaredParams(op)) {
         collect(p.type);
       }
       if (op.pagination) collect(op.pagination.itemType);
@@ -132,7 +133,7 @@ export function computeSchemaPlacement(spec: ApiSpec, ctx: EmitterContext): Sche
   const modelsByName = new Map(spec.models.map((m) => [m.name, m]));
   const hintedModels = new Set(Object.keys(ctx.modelHints ?? {}));
 
-  const originalModelToService = assignModelsToServices(spec.models, spec.services, ctx.modelHints);
+  const originalModelToService = assignModelsByPrimarySurface(spec.models, spec.services, ctx.modelHints);
   const originalEnumToService = assignEnumsToServicesNatural(spec.enums, spec.services);
 
   // Precompute Python-specific structural alias maps so the closure can
@@ -270,6 +271,8 @@ interface ModelUsage {
   requestOnly: Set<string>;
   response: Set<string>;
   mixed: Set<string>;
+  /** Models only error responses reach — never a canonical over a live model. */
+  errorOnly: Set<string>;
 }
 
 function collectModelUsage(spec: ApiSpec): ModelUsage {
@@ -295,11 +298,12 @@ function collectModelUsage(spec: ApiSpec): ModelUsage {
   const requestOnly = new Set([...request].filter((name) => !mixed.has(name)));
   const responseOnly = new Set([...response].filter((name) => !mixed.has(name)));
 
-  return { requestOnly, response: responseOnly, mixed };
+  return { requestOnly, response: responseOnly, mixed, errorOnly: collectErrorOnlyModelNames(spec) };
 }
 
 function compareAliasPriority(left: string, right: string, usage: ModelUsage): number {
   const score = (name: string): number => {
+    if (usage.errorOnly.has(name)) return 4;
     if (usage.response.has(name)) return 0;
     if (usage.mixed.has(name)) return 1;
     if (usage.requestOnly.has(name)) return 2;
@@ -476,7 +480,7 @@ function assignEnumsToServicesNatural(enums: Enum[], services: Service[]): Map<s
     for (const op of service.operations) {
       if (op.requestBody) collect(op.requestBody);
       collect(op.response);
-      for (const p of [...op.pathParams, ...op.queryParams, ...op.headerParams, ...(op.cookieParams ?? [])]) {
+      for (const p of declaredParams(op)) {
         collect(p.type);
       }
     }

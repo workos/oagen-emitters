@@ -1,16 +1,20 @@
+import { pythonStringLiteral, pythonDocstring } from './strings.js';
 import type { Model, EmitterContext, GeneratedFile } from '@workos/oagen';
-import { collectFieldDependencies, walkTypeRef } from '@workos/oagen';
+import { collectFieldDependencies } from '@workos/oagen';
 import { mapTypeRef } from './type-map.js';
 import { className, domainFieldName, fileName, buildMountDirMap, dirToModule } from './naming.js';
-import { collectGeneratedEnumSymbolsByDir, collectCompatEnumAliases } from './enums.js';
+import { collectGeneratedEnumSymbolsByDir, collectCompatEnumAliases, compatAliasLiteralName } from './enums.js';
 import { computeSchemaPlacement } from './shared-schemas.js';
 import {
   isModelInScope,
   isEnumInScope,
   fileExistsAfterRun,
+  isScopedRun,
   priorManifestBasenames,
   isMountInScope,
   getMountTarget,
+  forcedModelNames,
+  forcedEnumNamesWithCanonicals,
 } from '../shared/resolved-ops.js';
 
 /**
@@ -34,6 +38,13 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     modelAliases: aliasOf,
   } = placement;
   const mountDirMap = buildMountDirMap(ctx);
+  // A scoped run also writes the canonical an in-scope alias points at and
+  // every model that canonical reaches, under the names it uses — otherwise
+  // the alias module imports a file the run never wrote (see forcedModelNames).
+  const forcedModels = forcedModelNames(models, aliasOf, ctx);
+  // Expanded by enum alias as the enum pass does, so the barrel exports the
+  // canonical a forced alias resolves to.
+  const forcedEnums = forcedEnumNamesWithCanonicals(ctx, (name) => placement.enumAliases.get(name));
   const resolveDir = (irService: string | undefined) =>
     irService ? (mountDirMap.get(irService) ?? 'common') : 'common';
   const files: GeneratedFile[] = [];
@@ -148,29 +159,31 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       // Dispatcher class
       if (model.description) {
         dispLines.push(`class ${modelClassName}:`);
-        dispLines.push(`    """${model.description}"""`);
+        dispLines.push(`    """${pythonDocstring(model.description)}"""`);
       } else {
         dispLines.push(`class ${modelClassName}:`);
-        dispLines.push(`    """Discriminated union dispatcher (discriminated by '${disc.property}')."""`);
+        dispLines.push(
+          `    """Discriminated union dispatcher (discriminated by '${pythonDocstring(disc.property)}')."""`,
+        );
       }
       dispLines.push('');
       dispLines.push(`    _DISPATCH: ClassVar[Dict[str, type]] = {`);
       for (const [value, variantModelName] of Object.entries(disc.mapping).sort(([a], [b]) => a.localeCompare(b))) {
-        dispLines.push(`        "${value}": ${className(variantModelName)},`);
+        dispLines.push(`        ${pythonStringLiteral(value)}: ${className(variantModelName)},`);
       }
       dispLines.push('    }');
       dispLines.push('');
       dispLines.push('    @classmethod');
       dispLines.push(`    def from_dict(cls, data: Dict[str, Any]) -> "${variantTypeName}":`);
       dispLines.push('        """Deserialize from a dictionary, dispatching to the correct variant."""');
-      dispLines.push(`        if "${disc.property}" not in data:`);
+      dispLines.push(`        if ${pythonStringLiteral(disc.property)} not in data:`);
       dispLines.push(
-        `            _raise_deserialize_error("${modelClassName}", ValueError("Missing required field '${disc.property}'"))`,
+        `            _raise_deserialize_error("${modelClassName}", ValueError(${pythonStringLiteral(`Missing required field '${disc.property}'`)}))`,
       );
-      dispLines.push(`        disc_value = data["${disc.property}"]`);
+      dispLines.push(`        disc_value = data[${pythonStringLiteral(disc.property)}]`);
       dispLines.push('        if disc_value is None:');
       dispLines.push(
-        `            _raise_deserialize_error("${modelClassName}", ValueError("${disc.property} must not be None"))`,
+        `            _raise_deserialize_error("${modelClassName}", ValueError(${pythonStringLiteral(`${disc.property} must not be None`)}))`,
       );
       dispLines.push('        dispatch_cls = cls._DISPATCH.get(disc_value)');
       dispLines.push('        if dispatch_cls is not None:');
@@ -181,7 +194,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       // gated on the file existing after the run so out-of-scope models that
       // are already on disk stay exported, but brand-new out-of-scope models
       // (whose file is never emitted) are NOT referenced by the barrel.
-      const dispInScope = isModelInScope(model.name, ctx);
+      const dispInScope = isModelInScope(model.name, ctx) || forcedModels.has(model.name);
       if (dispInScope) {
         files.push({
           path: `src/${ctx.namespace}/${dirName}/models/${fileName(model.name)}.py`,
@@ -236,7 +249,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       }
       lines.push('');
       lines.push(`${modelClassName}: TypeAlias = ${canonicalClassName}`);
-      const aliasInScope = isModelInScope(model.name, ctx);
+      const aliasInScope = isModelInScope(model.name, ctx) || forcedModels.has(model.name);
       const aliasPath = `src/${ctx.namespace}/${dirName}/models/${fileName(model.name)}.py`;
       if (aliasInScope) {
         files.push({
@@ -269,6 +282,12 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     });
     const dedupModel = { ...model, fields: deduplicatedFields };
     const deps = collectFieldDependencies(dedupModel);
+    // The catch-all `additionalProperties` map (oagen pushes it last) is no
+    // wire key: it holds every entry no named field claims. It becomes the
+    // `additional_properties` attribute, read from and written to the top
+    // level of the payload around the named fields.
+    const catchAll = catchAllField(dedupModel);
+    const namedFields = deduplicatedFields.filter((f) => f !== catchAll);
 
     const lines: string[] = [];
 
@@ -279,13 +298,21 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     for (const field of deduplicatedFields) {
       collectTypingImports(field.type, typingImports);
     }
-    const hasOptional = deduplicatedFields.some((f) => isOptionalField(model.name, f, ctx));
+    const hasOptional = namedFields.some((f) => isOptionalField(model.name, f, ctx));
     if (hasOptional) typingImports.add('Optional');
-    const usesDateTime = deduplicatedFields.some((f) => isDateTimeType(f.type));
+    // The catch-all's values are parsed and formatted as a named field's are,
+    // so a date-time map needs the helpers a named date-time field needs.
+    const catchAllValueType = catchAll ? (catchAll.type as { valueType: any }).valueType : undefined;
+    const usesDateTime =
+      namedFields.some((f) => isDateTimeType(f.type)) ||
+      (catchAllValueType ? isDateTimeType(catchAllValueType) : false);
     const usesEnum = deps.enums.size > 0;
 
     lines.push('from __future__ import annotations');
     lines.push('');
+    // `dataclasses.field` by module: a wire field named `field` would shadow
+    // a bare import inside the class body.
+    if (catchAll) lines.push('import dataclasses');
     lines.push('from dataclasses import dataclass');
     if (usesDateTime) {
       lines.push('from datetime import datetime');
@@ -345,7 +372,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     lines.push('@dataclass(slots=True)');
     lines.push(`class ${modelClassName}:`);
     if (model.description) {
-      lines.push(`    """${model.description}"""`);
+      lines.push(`    """${pythonDocstring(model.description)}"""`);
     } else {
       // Generate a default docstring from the class name when the spec
       // doesn't provide a description.
@@ -357,8 +384,8 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     lines.push('');
 
     // Sort fields: required first, then optional
-    const requiredFields = deduplicatedFields.filter((f) => !isOptionalField(model.name, f, ctx));
-    const optionalFields = deduplicatedFields.filter((f) => isOptionalField(model.name, f, ctx));
+    const requiredFields = namedFields.filter((f) => !isOptionalField(model.name, f, ctx));
+    const optionalFields = namedFields.filter((f) => isOptionalField(model.name, f, ctx));
 
     // Rewrite discriminator model references to their Variant union type.
     // E.g. `"ConnectApplication"` → `"ConnectApplicationVariant"`
@@ -381,7 +408,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
         if (field.description) parts.push(field.description);
         if (field.deprecated) parts.push('.. deprecated:: This field is deprecated.');
         lines.push(`    ${pyFieldName}: ${pyType}`);
-        lines.push(`    """${parts.join('\n\n    ')}"""`);
+        lines.push(`    """${pythonDocstring(parts.join('\n\n    '))}"""`);
       } else {
         lines.push(`    ${pyFieldName}: ${pyType}`);
       }
@@ -398,10 +425,21 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
         if (field.description) parts.push(field.description);
         if (field.deprecated) parts.push('.. deprecated:: This field is deprecated.');
         lines.push(`    ${pyFieldName}: ${pyType} = None`);
-        lines.push(`    """${parts.join('\n\n    ')}"""`);
+        lines.push(`    """${pythonDocstring(parts.join('\n\n    '))}"""`);
       } else {
         lines.push(`    ${pyFieldName}: ${pyType} = None`);
       }
+    }
+
+    if (catchAll) {
+      const valueType = (catchAll.type as { valueType: any }).valueType;
+      const pyType = rewriteDiscriminatorType(`Dict[str, ${resolveModelFieldType(valueType)}]`);
+      lines.push(`    ${domainFieldName(catchAll)}: ${pyType} = dataclasses.field(default_factory=dict)`);
+      const text =
+        namedFields.length === 0
+          ? 'The entries of the object, keyed as the API returns them.'
+          : 'The entries of the object that no named field holds, keyed as the API returns them.';
+      lines.push(`    """${pythonDocstring(text)}"""`);
     }
 
     // from_dict class method
@@ -431,9 +469,9 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       if (field.type.kind === 'literal' && isRequired) {
         // Required literal fields have a statically known value; use .get() with a default
         // so deserialization is resilient when the API omits the key.
-        accessor = `data.get("${wireKey}", ${pythonLiteralDefault(field.type.value)})`;
+        accessor = `data.get(${pythonStringLiteral(wireKey)}, ${pythonLiteralDefault(field.type.value)})`;
       } else {
-        accessor = isRequired ? `data["${wireKey}"]` : `data.get("${wireKey}")`;
+        accessor = isRequired ? `data[${pythonStringLiteral(wireKey)}]` : `data.get(${pythonStringLiteral(wireKey)})`;
       }
       // For deserialization expressions, nullable types must always handle None
       // even when the field itself is required (the key must be present, but value can be null).
@@ -441,6 +479,18 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       const walrusVar = `_v_${pyFieldName}`;
       const deserExpr = deserializeField(field.type, accessor, deserRequired, walrusVar);
       fieldAssignmentLines.push(`                ${pyFieldName}=${deserExpr},`);
+    }
+
+    const catchAllCodec = catchAll ? catchAllValueCodec(catchAllValueType, domainFieldName(catchAll)) : undefined;
+    if (catchAll && catchAllCodec) {
+      // Every key no named field claims, each value read as the map's values
+      // are.
+      const namedKeys = namedFields.map((f) => pythonStringLiteral(f.name));
+      const guard = namedKeys.length > 0 ? ` if key not in {${namedKeys.join(', ')}}` : '';
+      preludeLines.push(...catchAllCodec.prelude);
+      fieldAssignmentLines.push(
+        `                ${domainFieldName(catchAll)}={key: ${catchAllCodec.read} for key, value in data.items()${guard}},`,
+      );
     }
 
     for (const preludeLine of preludeLines) lines.push(preludeLine);
@@ -456,6 +506,13 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     lines.push('        """Serialize to a dictionary."""');
     lines.push('        result: Dict[str, Any] = {}');
 
+    if (catchAll && catchAllCodec) {
+      // The catch-all entries first, so a named field written after them wins
+      // its own key.
+      lines.push(`        for key, value in self.${domainFieldName(catchAll)}.items():`);
+      lines.push(`            result[key] = ${catchAllCodec.write}`);
+    }
+
     for (const field of [...requiredFields, ...optionalFields]) {
       // DOMAIN identifier (`self.<attr>`); the wire key below stays `field.name`.
       const pyFieldName = domainFieldName(field);
@@ -466,26 +523,26 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       if (isRequired && !isNullable) {
         // Required non-nullable: always serialize directly
         const serExpr = serializeField(field.type, `self.${pyFieldName}`);
-        lines.push(`        result["${wireKey}"] = ${serExpr}`);
+        lines.push(`        result[${pythonStringLiteral(wireKey)}] = ${serExpr}`);
       } else if (isNullable) {
         // Nullable fields should round-trip explicit None as null, even when optional
         const innerType = (field.type as any).inner;
         const serExpr = serializeField(innerType, `self.${pyFieldName}`);
         lines.push(`        if self.${pyFieldName} is not None:`);
-        lines.push(`            result["${wireKey}"] = ${serExpr}`);
+        lines.push(`            result[${pythonStringLiteral(wireKey)}] = ${serExpr}`);
         lines.push(`        else:`);
-        lines.push(`            result["${wireKey}"] = None`);
+        lines.push(`            result[${pythonStringLiteral(wireKey)}] = None`);
       } else {
         // Optional non-nullable fields should be omitted when unset
         const serExpr = serializeField(field.type, `self.${pyFieldName}`);
         lines.push(`        if self.${pyFieldName} is not None:`);
-        lines.push(`            result["${wireKey}"] = ${serExpr}`);
+        lines.push(`            result[${pythonStringLiteral(wireKey)}] = ${serExpr}`);
       }
     }
 
     lines.push('        return result');
 
-    const regularInScope = isModelInScope(model.name, ctx);
+    const regularInScope = isModelInScope(model.name, ctx) || forcedModels.has(model.name);
     if (regularInScope) {
       files.push({
         path: modelFilePath,
@@ -524,15 +581,37 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   }
 
   // Also include enums in the barrels using the enum emitter's actual output placement.
-  const reachableEnumNames = collectReachableEnumNames(ctx);
-  const emittedEnums = ctx.spec.enums.filter((enumDef) => reachableEnumNames.has(enumDef.name));
+  // Match the enum emitter: aliases still have public files even when no operation uses them directly.
+  const emittedEnums = ctx.spec.enums;
   const enumSymbolsByDir = collectGeneratedEnumSymbolsByDir(emittedEnums, ctx);
   // Map each compat-alias symbol back to its canonical enum so we can gate it by
   // the canonical enum's scope (the alias file is only written when the
   // canonical enum is in scope; see enums.ts).
   const aliasToCanonicalEnum = new Map<string, string>();
+  // Dedup-alias files written by older emitters lack `*Literal`, so a scoped run
+  // may only export it when it rewrites that file.
+  const aliasLiterals = new Set<string>();
+  for (const enumDef of emittedEnums) {
+    if (enumDef.values.length > 0) {
+      const literal = `${enumDef.name}Literal`;
+      symbolToFile.set(literal, fileName(enumDef.name));
+      aliasToCanonicalEnum.set(literal, enumDef.name);
+      if (placement.enumAliases.has(enumDef.name)) aliasLiterals.add(literal);
+    }
+  }
+  const enumsByName = new Map(emittedEnums.map((enumDef) => [enumDef.name, enumDef]));
   for (const [canonical, aliasNames] of collectCompatEnumAliases(emittedEnums, ctx)) {
-    for (const aliasName of aliasNames) aliasToCanonicalEnum.set(aliasName, canonical);
+    for (const aliasName of aliasNames) {
+      aliasToCanonicalEnum.set(aliasName, canonical);
+      // The alias file also defines `<Alias>Literal` (see generateEnums). Files
+      // written by older emitters lack it, so gate it like dedup-alias Literals.
+      const literal = compatAliasLiteralName(aliasName, enumsByName.get(canonical)!);
+      if (literal) {
+        symbolToFile.set(literal, fileName(aliasName));
+        aliasToCanonicalEnum.set(literal, canonical);
+        aliasLiterals.add(literal);
+      }
+    }
   }
   for (const [dirName, names] of enumSymbolsByDir) {
     const key = `src/${ctx.namespace}/${dirName}/models`;
@@ -541,9 +620,13 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       // Reference an enum (or its compat alias) from the barrel only when its
       // per-enum file exists on disk after the run. A brand-new out-of-scope
       // enum whose file is never emitted must NOT be referenced.
-      const enumFilePath = `${key}/${fileName(name)}.py`;
+      const enumFilePath = `${key}/${symbolToFile.get(name) ?? fileName(name)}.py`;
       const scopeName = aliasToCanonicalEnum.get(name) ?? name;
-      if (fileExistsAfterRun(enumFilePath, isEnumInScope(scopeName, ctx), ctx)) {
+      const enumWritten = isEnumInScope(scopeName, ctx) || forcedEnums.has(name) || forcedEnums.has(scopeName);
+      const exists = aliasLiterals.has(name)
+        ? !isScopedRun(ctx) || enumWritten
+        : fileExistsAfterRun(enumFilePath, enumWritten, ctx);
+      if (exists) {
         symbolsByDir.get(key)!.push({ name });
       }
     }
@@ -748,56 +831,6 @@ function collectTypingImports(ref: any, imports: Set<string>): void {
   }
 }
 
-function collectReachableEnumNames(ctx: EmitterContext): Set<string> {
-  const referencedModels = new Set<string>();
-  const referencedEnums = new Set<string>();
-
-  const collectFromTypeRef = (ref: any): void => {
-    walkTypeRef(ref, {
-      model: (r) => referencedModels.add(r.name),
-      enum: (r) => referencedEnums.add(r.name),
-    });
-  };
-
-  for (const service of ctx.spec.services) {
-    for (const op of service.operations) {
-      for (const p of [...op.pathParams, ...op.queryParams, ...op.headerParams, ...(op.cookieParams ?? [])]) {
-        collectFromTypeRef(p.type);
-      }
-      if (op.requestBody) collectFromTypeRef(op.requestBody);
-      collectFromTypeRef(op.response);
-      if (op.pagination) collectFromTypeRef(op.pagination.itemType);
-      for (const err of op.errors) {
-        if (err.type) collectFromTypeRef(err.type);
-      }
-      if (op.successResponses) {
-        for (const sr of op.successResponses) {
-          collectFromTypeRef(sr.type);
-        }
-      }
-    }
-  }
-
-  const modelsByName = new Map(ctx.spec.models.map((m) => [m.name, m]));
-  const visited = new Set<string>();
-  const queue = [...referencedModels];
-  while (queue.length > 0) {
-    const name = queue.pop()!;
-    if (visited.has(name)) continue;
-    visited.add(name);
-    const model = modelsByName.get(name);
-    if (!model) continue;
-    for (const field of model.fields) {
-      collectFromTypeRef(field.type);
-      for (const modelName of referencedModels) {
-        if (!visited.has(modelName)) queue.push(modelName);
-      }
-    }
-  }
-
-  return referencedEnums;
-}
-
 function isOptionalField(modelName: string, field: Model['fields'][number], ctx: EmitterContext): boolean {
   void modelName;
   void ctx;
@@ -813,7 +846,7 @@ function isOptionalField(modelName: string, field: Model['fields'][number], ctx:
 function pythonLiteralDefault(value: string | number | boolean | null): string {
   if (value === null) return 'None';
   if (typeof value === 'boolean') return value ? 'True' : 'False';
-  if (typeof value === 'string') return `"${value}"`;
+  if (typeof value === 'string') return pythonStringLiteral(value);
   return String(value);
 }
 
@@ -881,17 +914,17 @@ function renderDiscriminatedUnionPrelude(
   const dispatchBlock = (innerIndent: string): string[] => {
     const lines: string[] = [];
     lines.push(`${innerIndent}${dataVar} = cast(Dict[str, Any], ${rawVar})`);
-    lines.push(`${innerIndent}${typeVar} = cast(str, ${dataVar}.get("${discProp}"))`);
+    lines.push(`${innerIndent}${typeVar} = cast(str, ${dataVar}.get(${pythonStringLiteral(discProp)}))`);
     lines.push(`${innerIndent}${mapVar}: Dict[str, Any] = {`);
     for (const [value, variantModelName] of entries) {
-      lines.push(`${innerIndent}    "${value}": ${className(variantModelName)},`);
+      lines.push(`${innerIndent}    ${pythonStringLiteral(value)}: ${className(variantModelName)},`);
     }
     lines.push(`${innerIndent}}`);
     lines.push(`${innerIndent}${clsVar} = ${mapVar}.get(${typeVar})`);
     lines.push(`${innerIndent}if ${clsVar} is None:`);
     lines.push(`${innerIndent}    raise ValueError(`);
     lines.push(
-      `${innerIndent}        f"Unknown discriminator '${discProp}' for ${parentClassName}.${pyFieldName}: {${typeVar}!r}. "`,
+      `${innerIndent}        ${pythonStringLiteral(`Unknown discriminator '${discProp}' for ${parentClassName}.${pyFieldName}: `)} f"{${typeVar}!r}. "`,
     );
     lines.push(`${innerIndent}        f"Expected one of {sorted(${mapVar})}."`);
     lines.push(`${innerIndent}    )`);
@@ -900,13 +933,13 @@ function renderDiscriminatedUnionPrelude(
 
   const prelude: string[] = [];
   if (isRequired && !nullable) {
-    prelude.push(`${indent}${rawVar} = data["${wireKey}"]`);
+    prelude.push(`${indent}${rawVar} = data[${pythonStringLiteral(wireKey)}]`);
     prelude.push(...dispatchBlock(indent));
     return { prelude, expr: `${clsVar}.from_dict(${dataVar})` };
   }
 
   // Optional or nullable: handle missing/None explicitly.
-  const accessor = isRequired ? `data["${wireKey}"]` : `data.get("${wireKey}")`;
+  const accessor = isRequired ? `data[${pythonStringLiteral(wireKey)}]` : `data.get(${pythonStringLiteral(wireKey)})`;
   prelude.push(`${indent}${rawVar} = ${accessor}`);
   prelude.push(`${indent}if ${rawVar} is None:`);
   prelude.push(`${indent}    ${valueVar} = None`);
@@ -974,6 +1007,49 @@ function deserializeField(ref: any, accessor: string, isRequired: boolean, walru
   }
 }
 
+/**
+ * How one value of the catch-all map crosses the wire: `read` turns the
+ * wire value `value` into the attribute's value inside `from_dict`, `write`
+ * turns the attribute's value `value` back inside `to_dict`, and `prelude`
+ * is what `read` needs declared first. A discriminated union of models is
+ * dispatched by its discriminator, as a named field is
+ * (`renderDiscriminatedUnionPrelude`): an unknown value is a `KeyError`
+ * inside `from_dict`'s `try`, reported as a deserialize error. A nullable
+ * value keeps `None` both ways. A value the deserializer leaves as it is —
+ * an array of primitives, a nested map, a union with no dispatch — is
+ * written back as it is, so the two directions stay symmetric and
+ * `to_dict` never calls `.to_dict()` on a plain dict.
+ */
+function catchAllValueCodec(valueType: any, pyFieldName: string): { read: string; write: string; prelude: string[] } {
+  const nullable = valueType.kind === 'nullable';
+  const inner = nullable ? valueType.inner : valueType;
+  const prelude: string[] = [];
+  const mapping =
+    inner.kind === 'union' ? (inner.discriminator?.mapping as Record<string, string> | undefined) : undefined;
+  const entries = mapping ? Object.entries(mapping) : [];
+  if (inner.kind === 'union' && entries.length > 0) {
+    const mapVar = `_${pyFieldName}_disc_map`;
+    prelude.push(`            ${mapVar}: Dict[str, Any] = {`);
+    for (const [value, variantModelName] of entries) {
+      prelude.push(`                ${pythonStringLiteral(value)}: ${className(variantModelName)},`);
+    }
+    prelude.push('            }');
+    const discProp = pythonStringLiteral(inner.discriminator.property);
+    const dispatch = `${mapVar}[cast(str, value[${discProp}])].from_dict(cast(Dict[str, Any], value))`;
+    return nullable
+      ? {
+          read: `${dispatch} if value is not None else None`,
+          write: 'value.to_dict() if value is not None else None',
+          prelude,
+        }
+      : { read: dispatch, write: 'value.to_dict()', prelude };
+  }
+  const read = deserializeField(valueType, 'value', !nullable, '_v_value');
+  if (read === 'value') return { read, write: 'value', prelude };
+  const write = serializeField(inner, 'value');
+  return nullable ? { read, write: `${write} if value is not None else None`, prelude } : { read, write, prelude };
+}
+
 function serializeField(ref: any, accessor: string): string {
   if (isDateTimeType(ref)) {
     return `_format_datetime(${accessor})`;
@@ -1017,5 +1093,6 @@ import {
   isListWrapperModel,
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
+  catchAllField,
 } from '../shared/model-utils.js';
 export { isListMetadataModel, isListWrapperModel };

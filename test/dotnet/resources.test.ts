@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { generateResources } from '../../src/dotnet/resources.js';
 import { primeEnumAliases } from '../../src/dotnet/enums.js';
-import type { EmitterContext, ApiSpec, Service, Model } from '@workos/oagen';
+import type { EmitterContext, ApiSpec, Operation, Service, Model } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 
 const emptySpec: ApiSpec = {
@@ -184,7 +184,9 @@ describe('dotnet/resources', () => {
             response: { kind: 'primitive', type: 'unknown' } as const,
             errors: [],
             injectIdempotencyKey: false,
-            security: [{ schemeName: 'access_token', scopes: [] }],
+            // One alternative set, as @workos/oagen 0.31 shapes it; the cast lets the
+            // fixture compile on 0.30's flat list too, which the emitter also reads.
+            security: [[{ schemeName: 'access_token', scopes: [] }]] as unknown as Operation['security'],
           },
           {
             name: 'deleteToken',
@@ -432,7 +434,10 @@ describe('dotnet/resources', () => {
     expect(content).toContain('ListAsync(');
 
     // Auto-pagination method
-    expect(content).toContain('ListAutoPagingAsync');
+    expect(content).toContain(
+      'return this.ListAutoPagingAsync<Organization>("/organizations", options, requestOptions, cancellationToken);',
+    );
+    expect(content).not.toContain('this.Client.ListAutoPagingAsync');
     expect(content).toContain('IAsyncEnumerable<Organization>');
   });
 
@@ -474,6 +479,120 @@ describe('dotnet/resources', () => {
     const serviceFile = files.find((f) => f.path.includes('OrganizationsService.cs'))!;
 
     expect(serviceFile.content).toContain('[System.Obsolete');
+  });
+
+  it('marks every method of a deprecated operation Obsolete, not only the async one', () => {
+    // The compatibility wrapper calls the async method. A call to an obsolete
+    // member from a member that is not obsolete is CS0618, and WorkOS.net.csproj
+    // sets TreatWarningsAsErrors, so an unmarked wrapper fails the SDK build.
+    const models: Model[] = [
+      {
+        name: 'DirectoryUser',
+        fields: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+      },
+      {
+        name: 'DirectoryUserList',
+        fields: [
+          {
+            name: 'data',
+            type: { kind: 'array', items: { kind: 'model', name: 'DirectoryUser' } },
+            required: true,
+          },
+        ],
+      },
+    ];
+
+    const services: Service[] = [
+      {
+        name: 'DirectoryUsers',
+        operations: [
+          {
+            name: 'listDirectoryUsers',
+            description: 'List Directory Users.\n\nDeprecated. Use `GET /directories/{directoryId}/users` instead.',
+            httpMethod: 'get',
+            path: '/directory_users',
+            pathParams: [],
+            queryParams: [
+              { name: 'limit', type: { kind: 'primitive', type: 'integer' }, required: false },
+              { name: 'after', type: { kind: 'primitive', type: 'string' }, required: false },
+            ],
+            headerParams: [],
+            response: { kind: 'model', name: 'DirectoryUserList' },
+            errors: [],
+            injectIdempotencyKey: false,
+            deprecated: true,
+            pagination: {
+              strategy: 'cursor',
+              param: 'after',
+              dataPath: 'data',
+              itemType: { kind: 'model', name: 'DirectoryUser' },
+            },
+          },
+          {
+            name: 'getDirectoryUser',
+            httpMethod: 'get',
+            path: '/directory_users/{id}',
+            pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+            queryParams: [],
+            headerParams: [],
+            response: { kind: 'model', name: 'DirectoryUser' },
+            errors: [],
+            injectIdempotencyKey: false,
+            deprecated: true,
+          },
+          {
+            name: 'deleteDirectoryUser',
+            httpMethod: 'delete',
+            path: '/directory_users/{id}',
+            pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+            queryParams: [],
+            headerParams: [],
+            response: { kind: 'primitive', type: 'unknown' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ];
+
+    primeEnumAliases([]);
+    const ctxWithServices: EmitterContext = {
+      ...ctx,
+      spec: { ...emptySpec, services, models },
+    };
+
+    const files = generateResources(services, ctxWithServices);
+    const content = files.find((f) => f.path.includes('DirectoryUsersService.cs'))!.content;
+    const lines = content.split('\n');
+
+    // Each public method, paired with the line directly above its signature.
+    const methods = lines
+      .map((line, i) => ({ signature: line.trim(), above: (lines[i - 1] ?? '').trim() }))
+      .filter((m) => m.signature.startsWith('public virtual '));
+    const isObsolete = (name: string): boolean => {
+      const method = methods.find((m) => m.signature.includes(` ${name}(`));
+      expect(method, `${name} was not generated`).toBeDefined();
+      return method!.above.startsWith('[System.Obsolete(');
+    };
+
+    // The paginated deprecated operation: async method, wrapper, auto-pager.
+    expect(isObsolete('ListAsync')).toBe(true);
+    expect(isObsolete('List')).toBe(true);
+    expect(isObsolete('ListAutoPagingAsync')).toBe(true);
+
+    // The non-paginated deprecated operation: async method and wrapper.
+    expect(isObsolete('GetAsync')).toBe(true);
+    expect(isObsolete('Get')).toBe(true);
+
+    // The message distilled from the description is the same on all of them.
+    const listAttributes = lines.filter((l) =>
+      l.includes('[System.Obsolete("Deprecated. Use `GET /directories/{directoryId}/users` instead.")]'),
+    );
+    expect(listAttributes).toHaveLength(3);
+
+    // An operation that is not deprecated stays unmarked in the same class.
+    expect(isObsolete('DeleteAsync')).toBe(false);
+    expect(isObsolete('Delete')).toBe(false);
   });
 
   it('generates parameter group abstract base + variant classes and query serialization', () => {
@@ -573,21 +692,21 @@ describe('dotnet/resources', () => {
     const optContent = optionsFile.content;
 
     // Abstract base class (prefixed with service name)
-    expect(optContent).toContain('public abstract class FGAParentResource { }');
+    expect(optContent).toContain('public abstract class FgaParentResource { }');
 
     // Concrete variant: ById
-    expect(optContent).toContain('public class FGAParentResourceById : FGAParentResource');
+    expect(optContent).toContain('public class FgaParentResourceById : FgaParentResource');
     expect(optContent).toContain('public string ParentResourceId { get; set; } = default!;');
 
     // Concrete variant: ByExternalId
-    expect(optContent).toContain('public class FGAParentResourceByExternalId : FGAParentResource');
+    expect(optContent).toContain('public class FgaParentResourceByExternalId : FgaParentResource');
     expect(optContent).toContain('public string ParentResourceTypeSlug { get; set; } = default!;');
     expect(optContent).toContain('public string ParentResourceExternalId { get; set; } = default!;');
 
     // Group property on options class with JsonIgnore
     expect(optContent).toContain('[JsonIgnore]');
     expect(optContent).toContain('[STJS.JsonIgnore]');
-    expect(optContent).toContain('public FGAParentResource ParentResource { get; set; } = default!;');
+    expect(optContent).toContain('public FgaParentResource ParentResource { get; set; } = default!;');
 
     // Grouped params should NOT appear as individual properties
     expect(optContent).not.toMatch(/\[JsonProperty\("parent_resource_id"\)\]/);
@@ -605,6 +724,178 @@ describe('dotnet/resources', () => {
     expect(svcContent).toContain('AddQueryParam("parent_resource_id"');
     expect(svcContent).toContain('AddQueryParam("parent_resource_type_slug"');
     expect(svcContent).toContain('AddQueryParam("parent_resource_external_id"');
+  });
+
+  it.each([
+    ['listResources', 'parent', 'parent_external_id', '/authorization/resources', false],
+    [
+      'listResourcesForMembership',
+      'parent_resource',
+      'parent_resource_external_id',
+      '/authorization/organization_memberships/{id}/resources',
+      true,
+    ],
+  ] as const)('preserves grouped query dispatch in %s auto-paging', (name, group, externalId, path, membership) => {
+    const param = (name: string) => ({
+      name,
+      type: { kind: 'primitive', type: 'string' } as const,
+      required: true,
+    });
+    const services: Service[] = [
+      {
+        name: 'Authorization',
+        operations: [
+          {
+            name,
+            httpMethod: 'get',
+            path,
+            pathParams: membership ? [param('id')] : [],
+            queryParams: [param('parent_resource_id'), param('parent_resource_type_slug'), param(externalId)],
+            headerParams: [],
+            response: { kind: 'model', name: 'ResourceList' },
+            errors: [],
+            injectIdempotencyKey: false,
+            pagination: {
+              strategy: 'cursor',
+              param: 'after',
+              dataPath: 'data',
+              itemType: { kind: 'model', name: 'Resource' },
+            },
+            parameterGroups: [
+              {
+                name: group,
+                optional: !membership,
+                variants: [
+                  { name: 'by_id', parameters: [param('parent_resource_id')] },
+                  { name: 'by_external_id', parameters: [param('parent_resource_type_slug'), param(externalId)] },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const models: Model[] = [
+      { name: 'Resource', fields: [param('id')] },
+      {
+        name: 'ResourceList',
+        fields: [{ name: 'data', type: { kind: 'array', items: { kind: 'model', name: 'Resource' } }, required: true }],
+      },
+    ];
+    primeEnumAliases([]);
+    const files = generateResources(services, { ...ctx, spec: { ...emptySpec, services, models } });
+    const service = files.find((f) => f.path.endsWith('Service.cs'))!.content;
+    const options = files.find((f) => f.path.endsWith('Options.cs'))!.content;
+    const pager = service.slice(service.indexOf('        public virtual IAsyncEnumerable<'));
+    const singlePage = service.slice(0, service.indexOf('        public virtual IAsyncEnumerable<'));
+    const dispatch = (body: string) =>
+      body.slice(
+        body.indexOf('            if (options?.'),
+        body.indexOf('\n            return', body.indexOf('            if (options?.')),
+      );
+    expect(dispatch(pager)).not.toBe('');
+    expect(dispatch(pager)).toBe(dispatch(singlePage));
+    for (const key of ['parent_resource_id', 'parent_resource_type_slug', externalId]) {
+      expect(pager).toContain(`request.AddQueryParam("${key}",`);
+    }
+    expect(pager).toContain('ById byId');
+    expect(pager).toContain('ByExternalId byExternalId');
+    expect(pager).toContain(
+      `options ??= new Authorization${membership ? 'ListResourcesForMembership' : 'ListResources'}Options();`,
+    );
+    expect(pager).toContain('var request = new WorkOSRequest');
+    expect(pager).toContain('Method = HttpMethod.Get,');
+    expect(pager).toContain(
+      membership
+        ? 'Path = $"/authorization/organization_memberships/{Uri.EscapeDataString(id)}/resources",'
+        : 'Path = "/authorization/resources",',
+    );
+    expect(pager).toContain('Options = options,');
+    expect(pager).toContain('RequestOptions = requestOptions,');
+    expect(pager).toContain('return this.Client.ListAutoPagingAsync<Resource>(request, cancellationToken);');
+    expect(pager).not.toContain('return this.ListAutoPagingAsync');
+    // The generic serializer must ignore the union to avoid nested/duplicate query keys.
+    expect(options).toContain('[JsonIgnore]\n        [STJS.JsonIgnore]\n        public AuthorizationParent');
+  });
+
+  it('places grouped params in the body for paginated body operations, matching the single-page method', () => {
+    const str = { kind: 'primitive', type: 'string' } as const;
+    const models: Model[] = [
+      { name: 'Resource', fields: [{ name: 'id', type: str, required: true }] },
+      {
+        name: 'ResourceList',
+        fields: [{ name: 'data', type: { kind: 'array', items: { kind: 'model', name: 'Resource' } }, required: true }],
+      },
+      {
+        name: 'SearchResourcesRequest',
+        fields: [
+          { name: 'parent_resource_id', type: str, required: false },
+          { name: 'parent_resource_type_slug', type: str, required: false },
+          { name: 'parent_external_id', type: str, required: false },
+        ],
+      },
+    ];
+    const services: Service[] = [
+      {
+        name: 'Authorization',
+        operations: [
+          {
+            name: 'searchResources',
+            httpMethod: 'post',
+            path: '/authorization/resources/search',
+            pathParams: [],
+            queryParams: [],
+            headerParams: [],
+            requestBody: { kind: 'model', name: 'SearchResourcesRequest' },
+            response: { kind: 'model', name: 'ResourceList' },
+            errors: [],
+            injectIdempotencyKey: false,
+            pagination: {
+              strategy: 'cursor',
+              param: 'after',
+              dataPath: 'data',
+              itemType: { kind: 'model', name: 'Resource' },
+            },
+            parameterGroups: [
+              {
+                name: 'parent',
+                optional: true,
+                variants: [
+                  { name: 'by_id', parameters: [{ name: 'parent_resource_id', type: str, required: true }] },
+                  {
+                    name: 'by_external_id',
+                    parameters: [
+                      { name: 'parent_resource_type_slug', type: str, required: true },
+                      { name: 'parent_external_id', type: str, required: true },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    primeEnumAliases([]);
+    const files = generateResources(services, { ...ctx, spec: { ...emptySpec, services, models } });
+    const service = files.find((f) => f.path.endsWith('Service.cs'))!.content;
+    const pagerStart = service.indexOf('        public virtual IAsyncEnumerable<');
+    expect(pagerStart).toBeGreaterThan(0);
+    const pager = service.slice(pagerStart);
+    const singlePage = service.slice(0, pagerStart);
+    const dispatch = (body: string) =>
+      body.slice(
+        body.indexOf('            if (options?.'),
+        body.indexOf('\n            return', body.indexOf('            if (options?.')),
+      );
+    expect(dispatch(pager)).not.toBe('');
+    expect(dispatch(pager)).toBe(dispatch(singlePage));
+    for (const key of ['parent_resource_id', 'parent_resource_type_slug', 'parent_external_id']) {
+      expect(pager).toContain(`request.AddBodyParam("${key}",`);
+    }
+    expect(pager).not.toContain('AddQueryParam(');
+    expect(pager).toContain('Method = HttpMethod.Post,');
+    expect(pager).toContain('return this.Client.ListAutoPagingAsync<Resource>(request, cancellationToken);');
   });
 
   it('emits optional variant members as trailing nullable properties omitted from the body when unset', () => {
@@ -802,5 +1093,234 @@ describe('dotnet/resources', () => {
     };
 
     expect(render([])).toBe(render(undefined));
+  });
+
+  it('renames group types that would collide with a generated model', () => {
+    // Mount `AuditLogs` + group `retention` derives `AuditLogsRetention`, which
+    // is also the class generated for the AuditLogsRetention model. Every
+    // generated type shares the one WorkOS namespace, so the group types must
+    // step aside or the SDK fails to compile with CS0101.
+    const models: Model[] = [
+      {
+        name: 'AuditLogsRetention',
+        fields: [{ name: 'retention_period_in_days', type: { kind: 'primitive', type: 'integer' }, required: true }],
+      },
+      {
+        name: 'UpdateAuditLogsRetention',
+        fields: [
+          { name: 'retention_period', type: { kind: 'primitive', type: 'string' }, required: false },
+          { name: 'retention_period_in_days', type: { kind: 'primitive', type: 'integer' }, required: false },
+        ],
+      },
+    ];
+
+    const services: Service[] = [
+      {
+        name: 'AuditLogs',
+        operations: [
+          {
+            name: 'updateAuditLogsRetention',
+            httpMethod: 'put',
+            path: '/organizations/{organizationId}/audit_logs_retention',
+            pathParams: [{ name: 'organizationId', type: { kind: 'primitive', type: 'string' }, required: true }],
+            queryParams: [],
+            headerParams: [],
+            requestBody: { kind: 'model', name: 'UpdateAuditLogsRetention' },
+            response: { kind: 'model', name: 'AuditLogsRetention' },
+            errors: [],
+            injectIdempotencyKey: false,
+            parameterGroups: [
+              {
+                name: 'retention',
+                optional: false,
+                variants: [
+                  {
+                    name: 'period',
+                    parameters: [
+                      { name: 'retention_period', type: { kind: 'primitive', type: 'string' }, required: true },
+                    ],
+                  },
+                  {
+                    name: 'period_in_days',
+                    parameters: [
+                      {
+                        name: 'retention_period_in_days',
+                        type: { kind: 'primitive', type: 'integer' },
+                        required: true,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    primeEnumAliases([]);
+    const files = generateResources(services, { ...ctx, spec: { ...emptySpec, services, models } });
+
+    const optContent = files.find((f) => f.path.includes('Options.cs'))!.content;
+    const svcContent = files.find((f) => f.path.endsWith('Service.cs'))!.content;
+
+    // The base class, the variant subclasses, and the options property all move
+    // to the disambiguated name together.
+    expect(optContent).toContain('public abstract class AuditLogsRetentionGroup { }');
+    expect(optContent).toContain('public class AuditLogsRetentionGroupPeriod : AuditLogsRetentionGroup');
+    expect(optContent).toContain('public class AuditLogsRetentionGroupPeriodInDays : AuditLogsRetentionGroup');
+    expect(optContent).toContain('public AuditLogsRetentionGroup Retention { get; set; } = default!;');
+
+    // Nothing may redeclare the model's name, and the service's pattern matches
+    // have to name the same variant classes the options file declares.
+    expect(optContent).not.toContain('public abstract class AuditLogsRetention { }');
+    expect(svcContent).toContain('is AuditLogsRetentionGroupPeriod ');
+    expect(svcContent).toContain('is AuditLogsRetentionGroupPeriodInDays ');
+  });
+
+  it('keeps a disambiguated group name off another group in the same mount', () => {
+    // `retention` collides with the AuditLogsRetention model and moves to
+    // AuditLogsRetentionGroup — which is what `retention_group` on the sibling
+    // operation derives naturally. Both groups must still get their own
+    // declarations: deduping on the class name rather than the group's identity
+    // would drop the second group's classes while its options property and `is`
+    // patterns went on referencing them.
+    const models: Model[] = [
+      {
+        name: 'AuditLogsRetention',
+        fields: [{ name: 'retention_period_in_days', type: { kind: 'primitive', type: 'integer' }, required: true }],
+      },
+    ];
+
+    const services: Service[] = [
+      {
+        name: 'AuditLogs',
+        operations: [
+          {
+            name: 'setRetention',
+            httpMethod: 'put',
+            path: '/organizations/{organizationId}/audit_logs_retention',
+            pathParams: [{ name: 'organizationId', type: { kind: 'primitive', type: 'string' }, required: true }],
+            queryParams: [],
+            headerParams: [],
+            response: { kind: 'model', name: 'AuditLogsRetention' },
+            errors: [],
+            injectIdempotencyKey: false,
+            parameterGroups: [
+              {
+                name: 'retention',
+                optional: false,
+                variants: [
+                  {
+                    name: 'period',
+                    parameters: [
+                      { name: 'retention_period', type: { kind: 'primitive', type: 'string' }, required: true },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            name: 'setRetentionGroup',
+            httpMethod: 'put',
+            path: '/organizations/{organizationId}/audit_logs_retention_group',
+            pathParams: [{ name: 'organizationId', type: { kind: 'primitive', type: 'string' }, required: true }],
+            queryParams: [],
+            headerParams: [],
+            response: { kind: 'model', name: 'AuditLogsRetention' },
+            errors: [],
+            injectIdempotencyKey: false,
+            parameterGroups: [
+              {
+                name: 'retention_group',
+                optional: false,
+                variants: [
+                  {
+                    name: 'slug',
+                    parameters: [
+                      { name: 'retention_group_slug', type: { kind: 'primitive', type: 'string' }, required: true },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    primeEnumAliases([]);
+    const files = generateResources(services, { ...ctx, spec: { ...emptySpec, services, models } });
+
+    const optContent = files.find((f) => f.path.includes('Options.cs'))!.content;
+    const svcContent = files.find((f) => f.path.endsWith('Service.cs'))!.content;
+
+    // Two distinct base classes, each declared exactly once.
+    const declarations = [...optContent.matchAll(/public abstract class (\w+) \{ \}/g)].map((m) => m[1]);
+    expect(declarations).toHaveLength(new Set(declarations).size);
+    expect(declarations).toHaveLength(2);
+
+    // Every variant class the service pattern-matches on has to be declared.
+    for (const variantClass of [...svcContent.matchAll(/ is (\w+) \w+\)/g)].map((m) => m[1])) {
+      expect(optContent).toContain(`public class ${variantClass} : `);
+    }
+
+    // Each options property points at its own group's base class.
+    const retentionBase = optContent.match(/public (\w+) Retention \{ get; set; \}/)![1];
+    const groupBase = optContent.match(/public (\w+) RetentionGroup \{ get; set; \}/)![1];
+    expect(retentionBase).not.toBe(groupBase);
+    expect(optContent).toContain(`public abstract class ${retentionBase} { }`);
+    expect(optContent).toContain(`public abstract class ${groupBase} { }`);
+  });
+});
+
+describe('dotnet/resources wire-name pinning', () => {
+  it('pins body fields and query params whose C# names do not snake_case back to the wire key', () => {
+    const models: Model[] = [
+      {
+        name: 'CreateConnectionRequest',
+        fields: [
+          { name: 'name', type: { kind: 'primitive', type: 'string' }, required: true },
+          { name: 'oauth_resource_id', type: { kind: 'primitive', type: 'string' }, required: true },
+        ],
+      },
+      {
+        name: 'Connection',
+        fields: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+      },
+    ];
+    const services: Service[] = [
+      {
+        name: 'Connections',
+        operations: [
+          {
+            name: 'createConnection',
+            httpMethod: 'post',
+            path: '/connections',
+            pathParams: [],
+            queryParams: [{ name: 'oauth_scope', type: { kind: 'primitive', type: 'string' }, required: false }],
+            headerParams: [],
+            requestBody: { kind: 'model', name: 'CreateConnectionRequest' },
+            response: { kind: 'model', name: 'Connection' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ];
+
+    primeEnumAliases([]);
+    const files = generateResources(services, { ...ctx, spec: { ...emptySpec, services, models } });
+    const content = files.find((f) => f.path.includes('Options.cs'))!.content;
+
+    expect(content).toContain('[JsonProperty("oauth_resource_id")]');
+    expect(content).toContain('[STJS.JsonPropertyName("oauth_resource_id")]');
+    expect(content).toContain('public string OAuthResourceId { get; set; }');
+    expect(content).toContain('[JsonProperty("oauth_scope")]');
+    expect(content).toContain('[STJS.JsonPropertyName("oauth_scope")]');
+    expect(content).toContain('public string? OAuthScope { get; set; }');
+    // Names that round-trip stay convention-based.
+    expect(content).not.toContain('[JsonProperty("name")]');
   });
 });

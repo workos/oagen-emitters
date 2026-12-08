@@ -21,9 +21,13 @@ import {
 } from './naming.js';
 import { resolveResourceClassName, bodyParamName } from './resources.js';
 import { buildServiceAccessPaths } from './client.js';
-import { generateFixtures, generateModelFixture } from './fixtures.js';
+import { generateFixtures, generateModelFixture, modelHasFixture, catchAllFixtureKey } from './fixtures.js';
 import { isListWrapperModel, isListMetadataModel } from './models.js';
-import { collectNonPaginatedResponseModelNames, collectReferencedListMetadataModels } from '../shared/model-utils.js';
+import {
+  collectNonPaginatedResponseModelNames,
+  collectReferencedListMetadataModels,
+  isCatchAllField,
+} from '../shared/model-utils.js';
 import {
   scopedMountGroups,
   buildResolvedLookup,
@@ -33,11 +37,18 @@ import {
   isScopedRun,
   isModelInScope,
   fileExistsAfterRun,
+  groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
-import { type AggregateBlock, readPriorFile, reconcileScopedBlocks } from '../shared/scoped-aggregate-merge.js';
+import {
+  type AggregateBlock,
+  keysWithInScopeOwner,
+  readPriorFile,
+  reconcileScopedBlocks,
+} from '../shared/scoped-aggregate-merge.js';
 import { pythonLiteral } from './wrappers.js';
 import { computeSchemaPlacement } from './shared-schemas.js';
+import { bearerOverrideScheme } from '../shared/security.js';
 
 /**
  * Resolve the Python class name to use for isinstance checks on paginated items.
@@ -81,6 +92,158 @@ function buildDeleteSuccessResponseSetup(op: Operation): string {
     return 'httpx_mock.add_response(status_code=204)';
   }
   return `httpx_mock.add_response(status_code=${statusCode}, content=b"\\n")`;
+}
+
+// ─── Date-time parameter tests ───────────────────────────────────────
+//
+// Scalar `date-time` query params and body fields are typed
+// `Union[datetime, str]` by resources.ts, and the hand-maintained client is
+// what turns a `datetime` into the API's UTC `Z` string. The emitter's own
+// unit tests only see the generated source, so each such method also gets a
+// pytest case in the target SDK that drives it through the client and asserts
+// the wire value.
+
+/** A scalar `date-time` string, optionally nullable. */
+function isScalarDateTime(ref: TypeRef): boolean {
+  if (ref.kind === 'nullable') return isScalarDateTime(ref.inner);
+  return ref.kind === 'primitive' && ref.type === 'string' && ref.format === 'date-time';
+}
+
+/** A date-time parameter a generated test passes as `value`. */
+interface DatetimeTarget {
+  /** Python keyword argument on the generated method. */
+  kwarg: string;
+  /** Name the value travels under: the query key or the JSON body key. */
+  wireName: string;
+}
+
+/** Scalar date-time query params the method exposes as flat keyword arguments. */
+function datetimeQueryParams(op: Operation, spec: ApiSpec, hiddenParams?: Set<string>): DatetimeTarget[] {
+  const plan = planOperation(op);
+  const groupedParamNames = collectGroupedParamNames(op);
+  const pathParamNames = new Set(op.pathParams.map((p) => fieldName(p.name)));
+  const bodyModel =
+    plan.hasBody && op.requestBody?.kind === 'model'
+      ? spec.models.find((m) => m.name === (op.requestBody as { kind: string; name: string }).name)
+      : undefined;
+  const targets: DatetimeTarget[] = [];
+  for (const param of op.queryParams) {
+    if (!isScalarDateTime(param.type)) continue;
+    if (hiddenParams?.has(param.name) || groupedParamNames.has(param.name)) continue;
+    const kwarg = fieldName(param.name);
+    if (pathParamNames.has(kwarg)) continue;
+    if (bodyModel?.fields.some((field) => bodyParamName(field, pathParamNames) === kwarg)) continue;
+    targets.push({ kwarg, wireName: param.name });
+  }
+  return targets;
+}
+
+/** Scalar date-time request-body fields the method exposes as flat keyword arguments. */
+function datetimeBodyFields(op: Operation, spec: ApiSpec, hiddenParams?: Set<string>): DatetimeTarget[] {
+  const plan = planOperation(op);
+  if (!plan.hasBody || op.requestBody?.kind !== 'model') return [];
+  const bodyModel = spec.models.find((m) => m.name === (op.requestBody as { kind: string; name: string }).name);
+  if (!bodyModel) return [];
+  const groupedParamNames = collectGroupedParamNames(op);
+  const pathParamNames = new Set(op.pathParams.map((p) => fieldName(p.name)));
+  return bodyModel.fields
+    .filter((f) => isScalarDateTime(f.type) && !hiddenParams?.has(f.name) && !groupedParamNames.has(f.name))
+    .map((f) => ({ kwarg: bodyParamName(f, pathParamNames), wireName: f.name }));
+}
+
+function hasDatetimeParams(op: Operation, spec: ApiSpec, hiddenParams?: Set<string>): boolean {
+  return (
+    datetimeQueryParams(op, spec, hiddenParams).length > 0 || datetimeBodyFields(op, spec, hiddenParams).length > 0
+  );
+}
+
+/**
+ * Module-level table shared by every date-time test in the file: an aware UTC
+ * datetime, an aware non-UTC datetime, a naive datetime (the client assumes
+ * UTC), and an already formatted string that must pass through untouched. All
+ * four must reach the wire as DATETIME_PARAM_WIRE.
+ */
+function pushDatetimeParamConstants(lines: string[]): void {
+  lines.push('');
+  lines.push('');
+  lines.push('# A datetime in any timezone, a naive datetime (assumed UTC), and an already');
+  lines.push('# formatted string all reach the wire as the same UTC timestamp with a Z suffix.');
+  lines.push('DATETIME_PARAM_VALUES = [');
+  lines.push('    datetime(2026, 10, 1, 18, 1, 14, 870000, tzinfo=timezone.utc),');
+  lines.push('    datetime(2026, 10, 1, 14, 1, 14, 870000, tzinfo=timezone(timedelta(hours=-4))),');
+  lines.push('    datetime(2026, 10, 1, 18, 1, 14, 870000),');
+  lines.push('    "2026-10-01T18:01:14.870Z",');
+  lines.push(']');
+  lines.push('DATETIME_PARAM_WIRE = "2026-10-01T18:01:14.870Z"');
+}
+
+/**
+ * Method arguments for a date-time test: the usual required stubs, with every
+ * target (required or optional) passed as the parametrized `value`.
+ */
+function buildDatetimeTestArgs(
+  op: Operation,
+  spec: ApiSpec,
+  hiddenParams: Set<string> | undefined,
+  targets: DatetimeTarget[],
+): string {
+  const overrides = new Map(targets.map((t) => [t.kwarg, 'value']));
+  const args = buildTestArgList(op, spec, hiddenParams, overrides);
+  for (const t of targets) {
+    if (!args.some((arg) => arg.startsWith(`${t.kwarg}=`))) args.push(`${t.kwarg}=value`);
+  }
+  return args.join(', ');
+}
+
+/**
+ * Emit one parametrized test per date-time surface (query params, body
+ * fields) that calls the generated method through the hand-maintained client
+ * and asserts the outgoing value is the UTC `Z` form for every input flavor.
+ */
+function emitDatetimeParamTests(
+  lines: string[],
+  op: Operation,
+  spec: ApiSpec,
+  method: string,
+  propName: string,
+  hiddenParams: Set<string> | undefined,
+  isAsync: boolean,
+): void {
+  const plan = planOperation(op);
+  const client = isAsync ? 'async_workos' : 'workos';
+  const surfaces: Array<{ suffix: string; targets: DatetimeTarget[]; assertion: (t: DatetimeTarget) => string }> = [
+    {
+      suffix: 'query_params',
+      targets: datetimeQueryParams(op, spec, hiddenParams),
+      assertion: (t) => `assert request.url.params["${t.wireName}"] == DATETIME_PARAM_WIRE`,
+    },
+    {
+      suffix: 'body_fields',
+      targets: datetimeBodyFields(op, spec, hiddenParams),
+      assertion: (t) => `assert body["${t.wireName}"] == DATETIME_PARAM_WIRE`,
+    },
+  ];
+  for (const { suffix, targets, assertion } of surfaces) {
+    if (targets.length === 0) continue;
+    const args = buildDatetimeTestArgs(op, spec, hiddenParams, targets);
+    lines.push('');
+    lines.push('    @pytest.mark.parametrize("value", DATETIME_PARAM_VALUES)');
+    const def = `    ${isAsync ? 'async ' : ''}def test_${method}_formats_datetime_${suffix}(self, ${client}, httpx_mock, value):`;
+    if (isAsync) {
+      pushAsyncTestDef(lines, def);
+    } else {
+      lines.push(def);
+    }
+    for (const setupLine of buildQueryEncodingResponseSetup(op, plan, spec)) {
+      lines.push(`        ${setupLine}`);
+    }
+    lines.push(`        ${isAsync ? 'await ' : ''}${client}.${propName}.${method}(${args})`);
+    lines.push('        request = httpx_mock.get_request()');
+    if (suffix === 'body_fields') lines.push('        body = json.loads(request.content)');
+    for (const t of targets) {
+      lines.push(`        ${assertion(t)}`);
+    }
+  }
 }
 
 /**
@@ -161,6 +324,9 @@ function generateServiceTest(
   const lines: string[] = [];
 
   lines.push('import json');
+  // Index where `from datetime import ...` is spliced in if any method in this
+  // file takes a date-time parameter.
+  const datetimeImportIndex = lines.length;
   lines.push('');
   lines.push('import pytest');
   lines.push(`from ${ctx.namespace} import WorkOSClient, AsyncWorkOSClient`);
@@ -238,6 +404,22 @@ function generateServiceTest(
         }
       }
     }
+    // Collect model- and enum-typed parameter group members. The body-field
+    // loop above deliberately skips grouped params — they are passed inside the
+    // group's wrapper rather than as flat arguments — but the wrapper's
+    // constructor still names their types in the generated test, so a member
+    // typed `CreateConnectionSAMLOptions` needs that class imported.
+    for (const group of op.parameterGroups ?? []) {
+      for (const variant of group.variants) {
+        for (const p of variant.parameters) {
+          const t = p.type.kind === 'nullable' ? p.type.inner : p.type;
+          if (t.kind === 'model') modelImports.add(t.name);
+          else if (t.kind === 'enum') enumImports.add(t.name);
+          else if (t.kind === 'array' && t.items.kind === 'model') modelImports.add(t.items.name);
+          else if (t.kind === 'array' && t.items.kind === 'enum') enumImports.add(t.items.name);
+        }
+      }
+    }
     // Collect enum-typed query params
     for (const param of op.queryParams) {
       if (param.type.kind === 'enum') enumImports.add(param.type.name);
@@ -299,7 +481,7 @@ function generateServiceTest(
   for (const op of service.operations) {
     for (const group of op.parameterGroups ?? []) {
       for (const variant of group.variants) {
-        groupVariantImports.add(className(`${group.name}_${variant.name}`));
+        groupVariantImports.add(className(`${groupTypeBaseName(group)}_${variant.name}`));
       }
     }
   }
@@ -308,14 +490,24 @@ function generateServiceTest(
     lines.push(`from ${ctx.namespace}.${mountDir}._resource import ${[...groupVariantImports].join(', ')}`);
   }
 
-  lines.push('');
-  lines.push('');
-  lines.push(`class Test${resolvedName}:`);
-
   const resolvedLookup = buildResolvedLookup(ctx);
   // Redirect/urlBuilder ops construct a URL instead of making an HTTP request;
   // the canonical marker is the `urlBuilder` hint on the resolved operation.
   const isRedirectEndpoint = (op: Operation): boolean => lookupResolved(op, resolvedLookup)?.urlBuilder ?? false;
+
+  const needsDatetimeTests = service.operations.some(
+    (op) =>
+      !isRedirectEndpoint(op) && hasDatetimeParams(op, spec, buildHiddenParams(lookupResolved(op, resolvedLookup))),
+  );
+  if (needsDatetimeTests) {
+    lines.splice(datetimeImportIndex, 0, 'from datetime import datetime, timedelta, timezone');
+    pushDatetimeParamConstants(lines);
+  }
+
+  lines.push('');
+  lines.push('');
+  lines.push(`class Test${resolvedName}:`);
+
   const emittedTestMethods = new Set<string>();
   for (const op of service.operations) {
     const plan = planOperation(op);
@@ -433,41 +625,40 @@ function generateServiceTest(
       lines.push('        assert result.startswith("http")');
     } else if (isArrayResponse) {
       // Array response: returns List[Model]
-      const modelClass = className(plan.responseModelName!);
-      const fixtureName = `${fileName(plan.responseModelName!)}.json`;
+      // An array of a discriminated union deserializes each item to a variant.
+      const modelClass = resolvePaginatedItemClass(plan.responseModelName!, spec) ?? className(plan.responseModelName!);
+      const fixtureName = responseFixtureName(plan.responseModelName!, spec);
       const args = buildTestArgs(op, spec, hiddenParams);
       lines.push(`    def test_${method}(self, workos, httpx_mock):`);
-      lines.push(`        httpx_mock.add_response(json=[load_fixture("${fixtureName}")])`);
-      lines.push(`        result = workos.${propName}.${method}(${args})`);
-      lines.push('        assert isinstance(result, list)');
-      lines.push(`        assert len(result) == 1`);
-      lines.push(`        assert isinstance(result[0], ${modelClass})`);
+      if (fixtureName) {
+        lines.push(`        httpx_mock.add_response(json=[load_fixture("${fixtureName}")])`);
+        lines.push(`        result = workos.${propName}.${method}(${args})`);
+        lines.push('        assert isinstance(result, list)');
+        lines.push(`        assert len(result) == 1`);
+        lines.push(`        assert isinstance(result[0], ${modelClass})`);
+      } else {
+        lines.push('        httpx_mock.add_response(json=[])');
+        lines.push(`        result = workos.${propName}.${method}(${args})`);
+        lines.push('        assert result == []');
+      }
     } else if (plan.responseModelName) {
       const modelName = plan.responseModelName;
-      const fixtureName = `${fileName(modelName)}.json`;
       const modelClass = className(modelName);
 
       // For discriminated union responses, resolve to the concrete variant class
       const resolvedClass = resolvePaginatedItemClass(modelName, spec) ?? modelClass;
       // Pick assertable fields from the resolved variant, not the dispatcher
-      const resolvedModelName =
-        resolvedClass !== modelClass
-          ? (() => {
-              const responseModel = spec.models.find((m) => m.name === modelName);
-              const disc = (responseModel as any)?.discriminator as { mapping: Record<string, string> } | undefined;
-              if (disc) {
-                for (const variantName of Object.values(disc.mapping)) {
-                  if (className(variantName) === resolvedClass) return variantName;
-                }
-              }
-              return modelName;
-            })()
-          : modelName;
+      const resolvedModelName = resolveResponseModelName(modelName, spec);
 
+      const fixtureName = responseFixtureName(modelName, spec);
       lines.push(`    def test_${method}(self, workos, httpx_mock):`);
-      lines.push(`        httpx_mock.add_response(`);
-      lines.push(`            json=load_fixture("${fixtureName}"),`);
-      lines.push('        )');
+      if (fixtureName) {
+        lines.push(`        httpx_mock.add_response(`);
+        lines.push(`            json=load_fixture("${fixtureName}"),`);
+        lines.push('        )');
+      } else {
+        lines.push('        httpx_mock.add_response(json={})');
+      }
       const args = buildTestArgs(op, spec, hiddenParams);
       lines.push(`        result = workos.${propName}.${method}(${args})`);
       lines.push(`        assert isinstance(result, ${resolvedClass})`);
@@ -517,7 +708,7 @@ function generateServiceTest(
       const queryArgs = buildQueryEncodingTestArgs(op, spec);
       const queryAssertions = buildQueryEncodingAssertions(op, spec);
       if (queryArgs && queryAssertions.length > 0) {
-        const responseSetup = buildQueryEncodingResponseSetup(op, plan);
+        const responseSetup = buildQueryEncodingResponseSetup(op, plan, spec);
         lines.push('');
         lines.push(`    def test_${method}_encodes_query_params(self, workos, httpx_mock):`);
         for (const setupLine of responseSetup) {
@@ -530,6 +721,10 @@ function generateServiceTest(
         }
       }
     }
+
+    if (!isRedirectEndpoint(op)) {
+      emitDatetimeParamTests(lines, op, spec, method, propName, hiddenParams, false);
+    }
   }
 
   // Generate tests for wrapper (union-split) methods (sync)
@@ -540,7 +735,7 @@ function generateServiceTest(
   if (firstRequestOptionsOp) {
     const roMethod = resolveMethodName(firstRequestOptionsOp, service, ctx);
     const roPlan = planOperation(firstRequestOptionsOp);
-    const roResponseSetup = buildQueryEncodingResponseSetup(firstRequestOptionsOp, roPlan);
+    const roResponseSetup = buildQueryEncodingResponseSetup(firstRequestOptionsOp, roPlan, spec);
     const roArgs = buildTestArgs(
       firstRequestOptionsOp,
       spec,
@@ -747,37 +942,36 @@ function generateServiceTest(
       lines.push('        assert isinstance(result, str)');
       lines.push('        assert result.startswith("http")');
     } else if (isAsyncArrayResponse) {
-      const modelClass = className(plan.responseModelName!);
-      const fixtureName = `${fileName(plan.responseModelName!)}.json`;
+      // An array of a discriminated union deserializes each item to a variant.
+      const modelClass = resolvePaginatedItemClass(plan.responseModelName!, spec) ?? className(plan.responseModelName!);
+      const fixtureName = responseFixtureName(plan.responseModelName!, spec);
       pushAsyncTestDef(lines, `    async def test_${method}(self, async_workos, httpx_mock):`);
-      lines.push(`        httpx_mock.add_response(json=[load_fixture("${fixtureName}")])`);
-      lines.push(`        result = await async_workos.${propName}.${method}(${asyncArgs})`);
-      lines.push('        assert isinstance(result, list)');
-      lines.push(`        assert len(result) == 1`);
-      lines.push(`        assert isinstance(result[0], ${modelClass})`);
+      if (fixtureName) {
+        lines.push(`        httpx_mock.add_response(json=[load_fixture("${fixtureName}")])`);
+        lines.push(`        result = await async_workos.${propName}.${method}(${asyncArgs})`);
+        lines.push('        assert isinstance(result, list)');
+        lines.push(`        assert len(result) == 1`);
+        lines.push(`        assert isinstance(result[0], ${modelClass})`);
+      } else {
+        lines.push('        httpx_mock.add_response(json=[])');
+        lines.push(`        result = await async_workos.${propName}.${method}(${asyncArgs})`);
+        lines.push('        assert result == []');
+      }
     } else if (plan.responseModelName) {
       const modelName = plan.responseModelName;
-      const fixtureName = `${fileName(modelName)}.json`;
       const modelClass = className(modelName);
 
       // For discriminated union responses, resolve to the concrete variant class
       const asyncResolvedClass = resolvePaginatedItemClass(modelName, spec) ?? modelClass;
-      const asyncResolvedModelName =
-        asyncResolvedClass !== modelClass
-          ? (() => {
-              const responseModel = spec.models.find((m) => m.name === modelName);
-              const disc = (responseModel as any)?.discriminator as { mapping: Record<string, string> } | undefined;
-              if (disc) {
-                for (const variantName of Object.values(disc.mapping)) {
-                  if (className(variantName) === asyncResolvedClass) return variantName;
-                }
-              }
-              return modelName;
-            })()
-          : modelName;
+      const asyncResolvedModelName = resolveResponseModelName(modelName, spec);
 
+      const fixtureName = responseFixtureName(modelName, spec);
       pushAsyncTestDef(lines, `    async def test_${method}(self, async_workos, httpx_mock):`);
-      lines.push(`        httpx_mock.add_response(json=load_fixture("${fixtureName}"))`);
+      if (fixtureName) {
+        lines.push(`        httpx_mock.add_response(json=load_fixture("${fixtureName}"))`);
+      } else {
+        lines.push('        httpx_mock.add_response(json={})');
+      }
       lines.push(`        result = await async_workos.${propName}.${method}(${asyncArgs})`);
       lines.push(`        assert isinstance(result, ${asyncResolvedClass})`);
       // Field-value assertions
@@ -805,7 +999,7 @@ function generateServiceTest(
       const queryArgs = buildQueryEncodingTestArgs(op, spec);
       const queryAssertions = buildQueryEncodingAssertions(op, spec);
       if (queryArgs && queryAssertions.length > 0) {
-        const responseSetup = buildQueryEncodingResponseSetup(op, plan);
+        const responseSetup = buildQueryEncodingResponseSetup(op, plan, spec);
         lines.push('');
         pushAsyncTestDef(lines, `    async def test_${method}_encodes_query_params(self, async_workos, httpx_mock):`);
         for (const setupLine of responseSetup) {
@@ -818,6 +1012,10 @@ function generateServiceTest(
         }
       }
     }
+
+    if (!isRedirectEndpoint(op)) {
+      emitDatetimeParamTests(lines, op, spec, method, propName, asyncHiddenParams, true);
+    }
   }
 
   // Generate tests for wrapper (union-split) methods (async)
@@ -828,7 +1026,7 @@ function generateServiceTest(
   if (asyncFirstRequestOptionsOp) {
     const asyncRoMethod = resolveMethodName(asyncFirstRequestOptionsOp, service, ctx);
     const asyncRoPlan = planOperation(asyncFirstRequestOptionsOp);
-    const asyncRoResponseSetup = buildQueryEncodingResponseSetup(asyncFirstRequestOptionsOp, asyncRoPlan);
+    const asyncRoResponseSetup = buildQueryEncodingResponseSetup(asyncFirstRequestOptionsOp, asyncRoPlan, spec);
     const asyncRoArgs = buildTestArgs(
       asyncFirstRequestOptionsOp,
       spec,
@@ -962,7 +1160,7 @@ function emitWrapperTests(
       const resolvedResponseClass = wrapper.responseModelName
         ? (resolvePaginatedItemClass(wrapper.responseModelName, spec) ?? className(wrapper.responseModelName))
         : null;
-      const fixtureName = wrapper.responseModelName ? `${fileName(wrapper.responseModelName)}.json` : null;
+      const fixtureName = wrapper.responseModelName ? responseFixtureName(wrapper.responseModelName, spec) : null;
 
       // Build test args for required wrapper params
       const argParts: string[] = [];
@@ -1016,6 +1214,41 @@ function emitWrapperTests(
 }
 
 /**
+ * The model a response test asserts on: the discriminated-union variant that
+ * `resolvePaginatedItemClass` dispatches the fixture to, else the model itself.
+ */
+function resolveResponseModelName(modelName: string, spec: ApiSpec): string {
+  const resolvedClass = resolvePaginatedItemClass(modelName, spec);
+  if (!resolvedClass || resolvedClass === className(modelName)) return modelName;
+  const model = spec.models.find((m) => m.name === modelName);
+  const disc = (model as any)?.discriminator as { mapping: Record<string, string> } | undefined;
+  if (disc) {
+    for (const variantName of Object.values(disc.mapping)) {
+      if (className(variantName) === resolvedClass) return variantName;
+    }
+  }
+  return modelName;
+}
+
+/**
+ * The fixture a response test loads for `modelName`: the model's own when
+ * `generateFixtures` writes one (see `modelHasFixture`), else the fixture of
+ * the discriminated-union variant the test resolves to, else null — the test
+ * then answers `{}` and asserts only the response type. A model the spec does
+ * not declare keeps its own fixture name, as before.
+ */
+function responseFixtureName(modelName: string, spec: ApiSpec): string | null {
+  const model = spec.models.find((m) => m.name === modelName);
+  if (!model || modelHasFixture(model)) return `${fileName(modelName)}.json`;
+  const variantName = resolveResponseModelName(modelName, spec);
+  if (variantName !== modelName) {
+    const variant = spec.models.find((m) => m.name === variantName);
+    if (variant && modelHasFixture(variant)) return `${fileName(variantName)}.json`;
+  }
+  return null;
+}
+
+/**
  * Pick up to N scalar fields from a model fixture to use for value assertions.
  * Returns tuples of [snake_case_field_name, python_literal_value].
  */
@@ -1036,6 +1269,9 @@ function pickAssertableFields(
     if (results.length >= maxFields) break;
     const val = fixture[f.name];
     if (val === undefined || val === null) continue;
+    // The model parses a `date-time` string into a `datetime` (models.ts), so
+    // the fixture's wire string is not the value `result.<field>` holds.
+    if (isScalarDateTime(f.type)) continue;
     if (typeof val === 'string') {
       // Skip strings containing characters that are hard to represent as Python literals
       if (val.includes('"') || val.includes("'") || val.includes('{') || val.includes('\\') || val.includes('\n'))
@@ -1072,6 +1308,20 @@ function buildExpectedPath(op: Operation): string {
  * Build test arguments string for an operation call.
  */
 function buildTestArgs(op: Operation, spec: ApiSpec, hiddenParams?: Set<string>): string {
+  return buildTestArgList(op, spec, hiddenParams).join(', ');
+}
+
+/**
+ * Required arguments for a generated method as `kwarg=value` (or positional
+ * path) Python fragments. `valueOverrides` replaces the stub literal for the
+ * named keyword arguments.
+ */
+function buildTestArgList(
+  op: Operation,
+  spec: ApiSpec,
+  hiddenParams?: Set<string>,
+  valueOverrides?: Map<string, string>,
+): string[] {
   const args: string[] = [];
 
   // Path params as positional args
@@ -1090,7 +1340,7 @@ function buildTestArgs(op: Operation, spec: ApiSpec, hiddenParams?: Set<string>)
       const reqFields = bodyModel.fields.filter((f) => f.required && !hiddenParams?.has(f.name));
       for (const f of reqFields) {
         const paramName = bodyParamName(f, pathParamNames);
-        args.push(`${paramName}=${generateTestValue(f.type, f.name)}`);
+        args.push(`${paramName}=${valueOverrides?.get(paramName) ?? generateTestValue(f.type, f.name)}`);
       }
     }
   } else if (plan.hasBody && op.requestBody?.kind === 'union') {
@@ -1105,9 +1355,9 @@ function buildTestArgs(op: Operation, spec: ApiSpec, hiddenParams?: Set<string>)
   }
 
   // Per-operation Bearer token auth (e.g., access_token for SSO)
-  const hasBearerOverride = op.security?.some((s) => s.schemeName !== 'bearerAuth') ?? false;
-  if (hasBearerOverride) {
-    const tokenParamName = fieldName(op.security!.find((s) => s.schemeName !== 'bearerAuth')!.schemeName);
+  const bearerOverride = bearerOverrideScheme(op);
+  if (bearerOverride !== null) {
+    const tokenParamName = fieldName(bearerOverride);
     args.push(`${tokenParamName}="test_${tokenParamName}"`);
   }
 
@@ -1115,8 +1365,13 @@ function buildTestArgs(op: Operation, spec: ApiSpec, hiddenParams?: Set<string>)
   const groupedParamNames = collectGroupedParamNames(op);
   for (const group of op.parameterGroups ?? []) {
     const variant = group.variants[0];
-    const variantClass = className(`${group.name}_${variant.name}`);
-    const variantArgs = variant.parameters.map((p) => `${fieldName(p.name)}="test_value"`).join(', ');
+    const variantClass = className(`${groupTypeBaseName(group)}_${variant.name}`);
+    // A group member is not always a string — it can be a model, an enum, or a
+    // list (a connection's `saml_options`, a membership's `role_slugs`). Route
+    // through generateTestValue so the stub matches the declared member type.
+    const variantArgs = variant.parameters
+      .map((p) => `${fieldName(p.name)}=${generateTestValue(p.type, p.name)}`)
+      .join(', ');
     args.push(`${fieldName(group.name)}=${variantClass}(${variantArgs})`);
   }
 
@@ -1138,12 +1393,13 @@ function buildTestArgs(op: Operation, spec: ApiSpec, hiddenParams?: Set<string>)
         if (bodyModel?.fields.some((f) => domainFieldName(f) === fieldName(param.name))) continue;
       }
       if (param.required && !pathParamNames.has(fieldName(param.name))) {
-        args.push(`${fieldName(param.name)}=${generateTestValue(param.type, param.name)}`);
+        const paramName = fieldName(param.name);
+        args.push(`${paramName}=${valueOverrides?.get(paramName) ?? generateTestValue(param.type, param.name)}`);
       }
     }
   }
 
-  return args.join(', ');
+  return args;
 }
 
 function buildQueryEncodingTestArgs(op: Operation, spec: ApiSpec): string {
@@ -1172,7 +1428,7 @@ function buildQueryEncodingTestArgs(op: Operation, spec: ApiSpec): string {
   // Parameter group args — emit first variant constructor
   for (const group of op.parameterGroups ?? []) {
     const variant = group.variants[0];
-    const variantClass = className(`${group.name}_${variant.name}`);
+    const variantClass = className(`${groupTypeBaseName(group)}_${variant.name}`);
     const variantArgs = variant.parameters
       .map((p) => `${fieldName(p.name)}=${generateQueryEncodingValue(p.type, p.name)}`)
       .join(', ');
@@ -1210,7 +1466,11 @@ function buildQueryEncodingTestArgs(op: Operation, spec: ApiSpec): string {
   return args.join(', ');
 }
 
-function buildQueryEncodingResponseSetup(op: Operation, plan: ReturnType<typeof planOperation>): string[] {
+function buildQueryEncodingResponseSetup(
+  op: Operation,
+  plan: ReturnType<typeof planOperation>,
+  spec: ApiSpec,
+): string[] {
   if (plan.isPaginated) {
     return ['httpx_mock.add_response(json={"data": [], "list_metadata": {}})'];
   }
@@ -1218,13 +1478,15 @@ function buildQueryEncodingResponseSetup(op: Operation, plan: ReturnType<typeof 
     return [buildDeleteSuccessResponseSetup(op)];
   }
   if (op.response.kind === 'array') {
-    if (op.response.items.kind === 'model') {
-      return [`httpx_mock.add_response(json=[load_fixture("${fileName(op.response.items.name)}.json")])`];
+    const itemFixture = op.response.items.kind === 'model' ? responseFixtureName(op.response.items.name, spec) : null;
+    if (itemFixture) {
+      return [`httpx_mock.add_response(json=[load_fixture("${itemFixture}")])`];
     }
     return ['httpx_mock.add_response(json=[])'];
   }
-  if (plan.responseModelName) {
-    return [`httpx_mock.add_response(json=load_fixture("${fileName(plan.responseModelName)}.json"))`];
+  const fixture = plan.responseModelName ? responseFixtureName(plan.responseModelName, spec) : null;
+  if (fixture) {
+    return [`httpx_mock.add_response(json=load_fixture("${fixture}"))`];
   }
   return ['httpx_mock.add_response(json={})'];
 }
@@ -1401,6 +1663,15 @@ function buildMinimalModelPayload(model: Model, fixture: Record<string, unknown>
   return payload;
 }
 
+/**
+ * The fixture key a field's value sits under: the wire key, or, for the
+ * catch-all map (no wire key of its own), the key its sample entry is written
+ * under (`catchAllFixtureKey`).
+ */
+function fixtureKey(model: Model, field: Model['fields'][number]): string {
+  return isCatchAllField(model, field) ? catchAllFixtureKey(model)! : field.name;
+}
+
 function buildPayloadWithoutOptionalNonNullableFields(
   model: Model,
   fixture: Record<string, unknown>,
@@ -1408,7 +1679,7 @@ function buildPayloadWithoutOptionalNonNullableFields(
   const payload: Record<string, unknown> = { ...fixture };
   for (const field of model.fields) {
     if (!field.required && field.type.kind !== 'nullable') {
-      delete payload[field.name];
+      delete payload[fixtureKey(model, field)];
     }
   }
   return payload;
@@ -1465,8 +1736,8 @@ const LEGACY_ROUNDTRIP_PATH = 'tests/test_models_round_trip.py';
  * with that dir's regenerated models — replacing the former single wholesale
  * file, which a scoped run skipped entirely and thus left asserting the OLD
  * shape of a model the same run had just regenerated (the failure this fixes).
- * Dirs with no in-scope models are skipped, so untouched services' files are
- * left byte-for-byte alone (scoped runs never prune).
+ * Dirs with no in-scope models are left untouched unless their prior tests
+ * reference a model regenerated elsewhere (scoped runs never prune).
  */
 function generateModelRoundTripTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
   // Collect models used as request bodies only (not returned in responses)
@@ -1506,7 +1777,7 @@ function generateModelRoundTripTests(spec: ApiSpec, ctx: EmitterContext): Genera
 
   // A dir's round-trip file is regenerated only when at least one of its models
   // is in scope (freshly emitted this run); on a full run that is every dir.
-  // Dirs with no in-scope model are left untouched on disk, byte-for-byte.
+  // Other dirs are revisited below only to retire stale in-scope blocks.
   const activeDirs = new Set<string>();
   for (const m of eligible) {
     if (isModelInScope(m.name, ctx)) activeDirs.add(resolveDir(modelToService.get(m.name)));
@@ -1540,10 +1811,20 @@ function generateModelRoundTripTests(spec: ApiSpec, ctx: EmitterContext): Genera
     const file = buildDirRoundTripFile(dirName, dirModels, spec, ctx, modelToService, resolveDir);
     if (file) files.push(file);
   }
+  // A model can move out of a dir with no remaining in-scope models. Reconcile
+  // its prior file too; scoped runs never prune stale generated test files.
+  if (isScopedRun(ctx)) {
+    for (const path of ctx.priorTargetManifestPaths ?? []) {
+      const match = path.match(/^tests\/test_(.+)_models_round_trip\.py$/);
+      if (!match || files.some((file) => file.path === path)) continue;
+      const file = buildDirRoundTripFile(match[1], [], spec, ctx, modelToService, resolveDir);
+      if (file) files.push(file);
+    }
+  }
   return files;
 }
 
-/** Build one service dir's round-trip test file, or null when it has no testable models. */
+/** Build or reconcile one service dir's round-trip test file. */
 function buildDirRoundTripFile(
   dirName: string,
   dirModels: Model[],
@@ -1554,7 +1835,6 @@ function buildDirRoundTripFile(
 ): GeneratedFile | null {
   const roundTripModels = dirModels.filter((m) => m.fields.length > 0 && !(m as any).discriminator);
   const discriminatorModels = dirModels.filter((m) => (m as any).discriminator);
-  if (roundTripModels.length === 0 && discriminatorModels.length === 0) return null;
 
   // Imported classes grouped by their OWN dir: a discriminator's first variant
   // may live in another service's dir, so a single file can import across dirs.
@@ -1572,6 +1852,20 @@ function buildDirRoundTripFile(
   // out-of-scope models to their prior on-disk text (see reconciliation below).
   const roundTripBlocks: AggregateBlock[] = [];
   const discriminatorBlocks: AggregateBlock[] = [];
+  // Local owners take precedence over same-named artifacts in other services.
+  // Only keys with no current local owner can belong to a model that moved away.
+  // Share the keys between both classes so discriminator changes retire the
+  // model's old block too.
+  const testDir = dirName.replace(/\//g, '_');
+  const localModels = new Set(
+    spec.models.filter((m) => resolveDir(modelToService.get(m.name)).replace(/\//g, '_') === testDir),
+  );
+  const localKeys = new Set([...localModels].map((m) => fileName(m.name)));
+  const inScopeKeys = keysWithInScopeOwner(
+    spec.models
+      .filter((m) => localModels.has(m) || !localKeys.has(fileName(m.name)))
+      .map((m) => ({ key: fileName(m.name), inScope: isModelInScope(m.name, ctx) })),
+  );
 
   {
     for (const model of roundTripModels) {
@@ -1627,7 +1921,7 @@ function buildDirRoundTripFile(
         body.push(`        instance = ${modelClass}.from_dict(data)`);
         body.push('        serialized = instance.to_dict()');
         for (const field of dedupFields.filter((field) => !field.required && field.type.kind !== 'nullable')) {
-          body.push(`        assert ${toPythonLiteral(field.name)} not in serialized`);
+          body.push(`        assert ${toPythonLiteral(fixtureKey(dedupModel, field))} not in serialized`);
         }
       }
 
@@ -1721,7 +2015,7 @@ function buildDirRoundTripFile(
   // `load_fixture`-driven test would survive, and only because the fixture is
   // stale in lockstep. Freezing also keeps an unrelated same-delta change to an
   // out-of-scope model out of a scoped batch.
-  const path = `tests/test_${dirName.replace(/\//g, '_')}_models_round_trip.py`;
+  const path = `tests/test_${testDir}_models_round_trip.py`;
   const scoped = isScopedRun(ctx);
   let prior: PriorRoundTripFile = {
     roundTrip: [],
@@ -1743,9 +2037,12 @@ function buildDirRoundTripFile(
       return null;
     }
   }
-  const roundTripMethods = reconcileScopedBlocks(roundTripBlocks, prior.roundTrip, scoped);
-  const discriminatorMethods = reconcileScopedBlocks(discriminatorBlocks, prior.discriminator, scoped);
-  if (roundTripMethods.length === 0 && discriminatorMethods.length === 0) return null;
+  const hasInScopePrior = [...prior.roundTrip, ...prior.discriminator].some((block) => inScopeKeys.has(block.key));
+  if (dirModels.length === 0 && !hasInScopePrior) return null;
+  const roundTripMethods = reconcileScopedBlocks(roundTripBlocks, prior.roundTrip, scoped, inScopeKeys);
+  const discriminatorMethods = reconcileScopedBlocks(discriminatorBlocks, prior.discriminator, scoped, inScopeKeys);
+  // Overwrite a vacated file even when no tests remain; scoped runs won't delete it.
+  if (roundTripMethods.length === 0 && discriminatorMethods.length === 0 && !hasInScopePrior) return null;
 
   const body: string[] = [];
   if (roundTripMethods.length > 0) {
@@ -1813,6 +2110,14 @@ interface PriorRoundTripFile {
  * the next such anchor (or the end of the class). Anchoring on the first method
  * rather than enumerating every suffix keeps the parser correct when a new
  * per-model assertion is added: it lands inside the preceding group.
+ *
+ * The file on disk is ruff-formatted, not what this emitter printed. Once a
+ * signature passes the line length, ruff splits it after the opening
+ * parenthesis (`def test_<name>_round_trip(` / `self,` / `):`), so each anchor
+ * accepts both shapes. An anchor that matched only the one-line form left a
+ * long-named model without a group of its own: its methods rode along in the
+ * PRECEDING model's group, so a scoped run either emitted them twice (that
+ * neighbor frozen, the model itself in scope) or dropped them (the reverse).
  */
 function parsePriorRoundTripFile(content: string | null): PriorRoundTripFile {
   const result: PriorRoundTripFile = {
@@ -1823,10 +2128,11 @@ function parsePriorRoundTripFile(content: string | null): PriorRoundTripFile {
   if (!content) return result;
   const lines = content.split('\n');
 
-  for (const line of lines) {
-    const imp = line.match(/^from (\S+) import (.+)$/);
-    if (!imp || imp[1] === 'tests.generated_helpers') continue;
+  // Ruff wraps long import lists in parentheses across multiple lines.
+  for (const imp of content.matchAll(/^from (\S+) import (\([^)]*\)|[^\n]+)/gm)) {
+    if (imp[1] === 'tests.generated_helpers') continue;
     const names = imp[2]
+      .replace(/[()]/g, '')
       .split(',')
       .map((n) => n.trim())
       .filter((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
@@ -1838,12 +2144,12 @@ function parsePriorRoundTripFile(content: string | null): PriorRoundTripFile {
   const anchors: { cls: string; re: RegExp; into: AggregateBlock[] }[] = [
     {
       cls: 'TestModelRoundTrip',
-      re: /^ {4}def test_(.+)_round_trip\(self\):$/,
+      re: /^ {4}def test_(.+)_round_trip\((?:self\):)?$/,
       into: result.roundTrip,
     },
     {
       cls: 'TestDiscriminatorDispatch',
-      re: /^ {4}def test_(.+)_dispatches_known_variant\(self\):$/,
+      re: /^ {4}def test_(.+)_dispatches_known_variant\((?:self\):)?$/,
       into: result.discriminator,
     },
   ];

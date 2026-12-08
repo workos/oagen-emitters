@@ -1,8 +1,20 @@
-import type { Service, EmitterContext, GeneratedFile, Operation, TypeRef, Parameter, Model } from '@workos/oagen';
+import type {
+  Service,
+  EmitterContext,
+  GeneratedFile,
+  Operation,
+  TypeRef,
+  Parameter,
+  ParameterGroup,
+  Model,
+} from '@workos/oagen';
 import { planOperation } from '@workos/oagen';
 import {
   className,
+  clientSecretExpression,
   fieldName,
+  requestClientSecretExpression,
+  bodyFieldKwargRenames,
   fileName,
   methodName,
   safeParamName,
@@ -21,10 +33,12 @@ import {
   getUrlBuilderClientOverrides,
   buildHiddenParams,
   collectGroupedParamNames,
+  groupTypeBaseName,
 } from '../shared/resolved-ops.js';
-import { isListWrapperModel } from '../shared/model-utils.js';
+import { isListWrapperModel, isPaginatedBareArray } from '../shared/model-utils.js';
 import { generateWrapperMethods, collectWrapperResponseModels } from './wrappers.js';
 import { buildGroupOwnerMap, collectVariantsForMountTarget, emitInlineVariantClass } from './parameter-groups.js';
+import { operationDoc } from '../shared/operation-doc.js';
 
 /**
  * Generate Ruby resource (service) classes from IR services.
@@ -213,7 +227,7 @@ function emitUrlBuilderMethod(args: {
   const lines: string[] = [];
 
   // YARD docs.
-  const summary = op.description ?? `${op.httpMethod.toUpperCase()} ${op.path}`;
+  const summary = operationDoc(op) ?? `${op.httpMethod.toUpperCase()} ${op.path}`;
   lines.push(`    # ${summary.split('\n')[0] ?? ''}`);
   lines.push('    # Builds the URL client-side; no HTTP request is made.');
   if (op.deprecated) lines.push('    # @deprecated');
@@ -312,13 +326,21 @@ function emitUrlBuilderMethod(args: {
   // Fields inferred from client config. Override params are already in the
   // hash when the caller passed them explicitly — only fill when absent.
   for (const fc of inferFromClient) {
-    const clientProp = fc === 'client_secret' ? 'api_key' : fc;
+    if (fc === 'client_secret') {
+      // Resolved once, and not at all when the caller passed a value.
+      const pad = clientOverrides.has(fc) ? '  ' : '';
+      if (clientOverrides.has(fc)) lines.push(`      unless params.key?(${rubyStringLit(fc)})`);
+      lines.push(`      ${pad}client_secret = ${clientSecretExpression(method)}`);
+      lines.push(`      ${pad}params[${rubyStringLit(fc)}] = client_secret unless client_secret.nil?`);
+      if (clientOverrides.has(fc)) lines.push('      end');
+      continue;
+    }
     if (clientOverrides.has(fc)) {
       lines.push(
-        `      params[${rubyStringLit(fc)}] = @client.${clientProp} if !params.key?(${rubyStringLit(fc)}) && !@client.${clientProp}.nil?`,
+        `      params[${rubyStringLit(fc)}] = @client.${fc} if !params.key?(${rubyStringLit(fc)}) && !@client.${fc}.nil?`,
       );
     } else {
-      lines.push(`      params[${rubyStringLit(fc)}] = @client.${clientProp} unless @client.${clientProp}.nil?`);
+      lines.push(`      params[${rubyStringLit(fc)}] = @client.${fc} unless @client.${fc}.nil?`);
     }
   }
 
@@ -363,12 +385,13 @@ function emitMethod(args: {
   void enumNames;
 
   /** Fully-qualified Ruby constant for a variant (e.g. WorkOS::UserManagement::PasswordPlaintext). */
-  const variantClassRef = (group: { name: string }, variantName: string): string => {
+  const variantClassRef = (group: ParameterGroup, variantName: string): string => {
     const owner = groupOwners.get(group.name);
     if (!owner) {
       throw new Error(`No owner mount target found for parameter group '${group.name}'`);
     }
-    return scopedGroupVariantClassName(resolveServiceTarget(owner, exportedClasses), group.name, variantName);
+    const base = groupTypeBaseName(group);
+    return scopedGroupVariantClassName(resolveServiceTarget(owner, exportedClasses), base, variantName);
   };
 
   const plan = planOperation(op);
@@ -385,18 +408,9 @@ function emitMethod(args: {
   // and cause `String#[Symbol]` TypeErrors when the dispatcher reads `:type`.
   const bodyFields = getRequestBodyFields(op, hiddenParams, modelByName).filter((f) => !groupedParamNames.has(f.name));
 
-  // Detect path/body name collisions and build a rename map for body fields.
-  // When a body field's snake_case name matches a path param, prefix with "body_"
-  // so the Ruby method exposes distinct keyword args.
-  const pathParamNames = new Set(pathParams.map((p) => safeParamName(p.name)));
-  const bodyFieldRenames = new Map<string, string>();
-  for (const f of bodyFields) {
-    if (hiddenParams.has(f.name)) continue;
-    const n = fieldName(f.name);
-    if (pathParamNames.has(n)) {
-      bodyFieldRenames.set(f.name, `body_${n}`);
-    }
-  }
+  // A body field whose snake_case name matches a path param is exposed as
+  // `body_<name>`, so the Ruby method has distinct keyword args.
+  const bodyFieldRenames = bodyFieldKwargRenames(pathParams, bodyFields, hiddenParams);
 
   /** Resolve the Ruby kwarg name for a body field, applying renames if needed. */
   const bodyKwargName = (wireName: string): string => {
@@ -596,9 +610,9 @@ function emitMethod(args: {
       bodyEntries.push(`${rubyStringLit(k)} => ${lit}`);
     }
     for (const fc of inferFromClient) {
-      const clientProp = fc === 'client_secret' ? 'api_key' : fc;
-      const optKey = fc === 'client_secret' ? 'api_key' : fc;
-      bodyEntries.push(`${rubyStringLit(fc)} => (request_options[:${optKey}] || @client.${clientProp})`);
+      const value =
+        fc === 'client_secret' ? requestClientSecretExpression(method) : `(request_options[:${fc}] || @client.${fc})`;
+      bodyEntries.push(`${rubyStringLit(fc)} => ${value}`);
     }
     // Track whether any literal entry can be nil — defaults/inferFromClient
     // resolve to non-nil values, so only optional body kwargs are nilable.
@@ -751,20 +765,23 @@ function emitResponseHandling(
         : null;
 
     const cursorLocal = safeParamName('after');
+    const reverseCursorLocal = safeParamName('before');
     const hasCursorInSignature = forwardableParams.includes(cursorLocal);
 
     const out: string[] = [];
 
     if (hasCursorInSignature) {
       // Build a fetch_next lambda that accepts a cursor string and replays
-      // the current call with the new cursor.
+      // the current call with the new cursor. The caller's `before` cursor is
+      // dropped on follow-up pages: re-sending it next to the new `after`
+      // cursor asks the API for a conflicting window.
       out.push(`fetch_next = ->(cursor) {`);
       out.push(`  ${currentMethod}(`);
       const allForwards = [...forwardableParams, 'request_options'];
       for (let i = 0; i < allForwards.length; i++) {
         const param = allForwards[i];
         const sep = i === allForwards.length - 1 ? '' : ',';
-        const value = param === cursorLocal ? 'cursor' : param;
+        const value = param === cursorLocal ? 'cursor' : param === reverseCursorLocal ? 'nil' : param;
         out.push(`    ${param}: ${value}${sep}`);
       }
       out.push(`  )`);
@@ -802,11 +819,12 @@ function emitResponseHandling(
   // Paginated endpoint whose IR response is typed as array (the IR lost the
   // wrapper envelope). When op.pagination exists, the real HTTP response is
   // { data: [...], list_metadata: {...} } — generate ListStruct handling.
-  if (ref.kind === 'array' && op.pagination) {
-    const itemCls =
-      ref.items.kind === 'model' && modelNames.has(ref.items.name) ? `WorkOS::${className(ref.items.name)}` : null;
+  if (isPaginatedBareArray(op)) {
+    const items = op.response.items;
+    const itemCls = items.kind === 'model' && modelNames.has(items.name) ? `WorkOS::${className(items.name)}` : null;
 
     const cursorLocal = safeParamName('after');
+    const reverseCursorLocal = safeParamName('before');
     const hasCursorInSignature = forwardableParams.includes(cursorLocal);
 
     const out: string[] = [];
@@ -818,7 +836,7 @@ function emitResponseHandling(
       for (let i = 0; i < allForwards.length; i++) {
         const param = allForwards[i];
         const sep = i === allForwards.length - 1 ? '' : ',';
-        const value = param === cursorLocal ? 'cursor' : param;
+        const value = param === cursorLocal ? 'cursor' : param === reverseCursorLocal ? 'nil' : param;
         out.push(`    ${param}: ${value}${sep}`);
       }
       out.push(`  )`);
@@ -890,7 +908,7 @@ function findPrimaryResponseModel(ref: TypeRef): string | null {
 }
 
 /** Get the body fields, expanded from model refs. Handles nested/model refs and unions. */
-function getRequestBodyFields(
+export function getRequestBodyFields(
   op: Operation,
   hiddenParams: Set<string>,
   modelByName: Map<string, Model>,
@@ -997,10 +1015,10 @@ function buildYardDoc(
   hiddenParams: Set<string>,
   bodyFieldRenames: Map<string, string> | undefined,
   listWrapperModels: Map<string, Model> | undefined,
-  variantClassRef: (group: { name: string }, variantName: string) => string,
+  variantClassRef: (group: ParameterGroup, variantName: string) => string,
 ): string[] {
   const lines: string[] = [];
-  const summary = op.description ?? `${op.httpMethod.toUpperCase()} ${op.path}`;
+  const summary = operationDoc(op) ?? `${op.httpMethod.toUpperCase()} ${op.path}`;
   const firstLine = summary.split('\n')[0] ?? '';
   lines.push(`# ${firstLine}`);
   if (op.deprecated) {
@@ -1067,8 +1085,9 @@ function buildYardDoc(
         : null;
     const suffix = elementType ? `<${elementType}>` : '';
     lines.push(`# @return [WorkOS::Types::ListStruct${suffix}]`);
-  } else if (ref.kind === 'array' && op.pagination) {
-    const elementType = ref.items.kind === 'model' ? `WorkOS::${className(ref.items.name)}` : null;
+  } else if (isPaginatedBareArray(op)) {
+    const items = op.response.items;
+    const elementType = items.kind === 'model' ? `WorkOS::${className(items.name)}` : null;
     const suffix = elementType ? `<${elementType}>` : '';
     lines.push(`# @return [WorkOS::Types::ListStruct${suffix}]`);
   } else {
@@ -1100,9 +1119,9 @@ function rubyDefaultLiteral(value: unknown): string {
  * interpolates the actual class of the value the caller passed.
  */
 function dispatchErrorLiteral(
-  group: { name: string; variants: { name: string }[] },
+  group: ParameterGroup,
   prop: string,
-  variantClassRef: (group: { name: string }, variantName: string) => string,
+  variantClassRef: (group: ParameterGroup, variantName: string) => string,
 ): string {
   const expected = group.variants.map((v) => variantClassRef(group, v.name)).join(', ');
   return `"expected ${prop} to be one of: ${expected}, got #{${prop}.class}"`;

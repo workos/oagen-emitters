@@ -6,8 +6,11 @@ import {
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
   unwrapListModel,
+  catchAllField,
+  isCatchAllField,
 } from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
+import { conformExample, type ExampleConformer } from '../shared/fixture-examples.js';
 
 /**
  * Prefix mapping for generating realistic ID fixture values.
@@ -41,6 +44,19 @@ export const ID_PREFIXES: Record<string, string> = {
  * of fixtures is skipped entirely on a scoped run, and the per-service tests
  * only reference fixtures for their (in-scope) models.
  */
+/**
+ * Whether `generateFixtures` writes `tests/fixtures/<model>.json` for the
+ * model. A model with no fields gets no fixture: it is a discriminated-union
+ * dispatcher whose hand-maintained `@oagen-ignore` override has required
+ * fields an empty fixture would not satisfy, or a map-shaped schema
+ * (`additionalProperties` only) that deserializes from `{}`. Every generated
+ * test that loads a fixture checks this first, so the test writer and the
+ * fixture writer cannot drift apart (openapi-spec#314).
+ */
+export function modelHasFixture(model: Model): boolean {
+  return model.fields.length > 0;
+}
+
 export function generateFixtures(
   spec: {
     models: Model[];
@@ -72,10 +88,7 @@ export function generateFixtures(
   for (const model of spec.models) {
     if (isListMetadataModel(model) && !listMetadataNeeded.has(model.name)) continue;
     if (isListWrapperModel(model) && !nonPaginatedRefs.has(model.name)) continue;
-    // Skip models with no fields — these are typically discriminated unions
-    // with hand-maintained @oagen-ignore overrides; generated empty fixtures
-    // would not match the override's required fields.
-    if (model.fields.length === 0) continue;
+    if (!modelHasFixture(model)) continue;
     // Scoped run: skip a fixture for a brand-new out-of-scope model.
     if (!fixtureEmitted(`tests/fixtures/${fileName(model.name)}.json`, model.name)) continue;
 
@@ -95,7 +108,7 @@ export function generateFixtures(
         if (itemModel) {
           const unwrapped = unwrapListModel(itemModel, modelMap);
           if (unwrapped) itemModel = unwrapped;
-          if (itemModel.fields.length === 0) continue;
+          if (!modelHasFixture(itemModel)) continue;
           // Scoped run: a list fixture for a brand-new out-of-scope item model
           // would be referenced by no emitted test; gate it on the LIST
           // fixture's own path (not the base model fixture's).
@@ -125,7 +138,21 @@ export function generateModelFixture(
   modelMap: Map<string, Model>,
   enumMap: Map<string, Enum>,
 ): Record<string, any> {
+  // A discriminated union is one variant on the wire, never the merged
+  // superset its own `fields` describe (oagen 0.32 folds every variant's
+  // fields onto the union model). Build the payload from the first mapped
+  // variant alone: a field another variant declares (`metadata`, declared only
+  // for `client_credentials`) beside `auth_method: oauth` is dropped by the
+  // dispatched variant on the way back out, so the round-trip could never match.
+  const variantFixture = discriminatedVariantFixture(model, modelMap, enumMap);
+  if (variantFixture) return variantFixture;
+
   const fixture: Record<string, any> = {};
+  const conformer: ExampleConformer = {
+    modelMap,
+    buildModel: (nested) => generateModelFixture(nested, modelMap, enumMap),
+    normalize: normalizeDateTimeExample,
+  };
 
   // Deduplicate fields by DOMAIN identifier (matching model generation in
   // models.ts, which honors `domainName`); the wire key below stays `field.name`.
@@ -138,29 +165,71 @@ export function generateModelFixture(
   });
 
   for (const field of deduplicatedFields) {
+    // The catch-all map names no wire key: its one sample entry sits at the
+    // top level, under a key no named field claims, as the API writes it.
+    if (isCatchAllField(model, field)) {
+      const valueType = (field.type as { valueType: TypeRef }).valueType;
+      fixture[catchAllFixtureKey(model)!] = generateFieldValue(valueType, 'value', model.name, modelMap, enumMap);
+      continue;
+    }
     // Use the original field name as the wire key (matches from_dict access patterns)
     const wireName = field.name;
     if (field.example !== undefined) {
-      fixture[wireName] = normalizeDateTimeExample(field, field.example);
+      fixture[wireName] = normalizeDateTimeExample(field, conformExample(field.type, field.example, conformer));
     } else {
       fixture[wireName] = generateFieldValue(field.type, field.name, model.name, modelMap, enumMap);
     }
   }
 
-  if (model.discriminator) {
-    const [firstValue, variantName] = Object.entries(model.discriminator.mapping)[0];
-    fixture[model.discriminator.property] = firstValue;
-    const variantModel = modelMap.get(variantName);
-    if (variantModel) {
-      for (const field of variantModel.fields) {
-        fixture[field.name] =
-          field.example !== undefined
-            ? normalizeDateTimeExample(field, field.example)
-            : generateFieldValue(field.type, field.name, variantName, modelMap, enumMap);
-      }
-    }
+  // A union whose first variant the IR never materialized: keep the
+  // discriminator value so dispatch still has something to read.
+  const firstDiscriminatorValue = firstMappedVariant(model)?.[0];
+  if (model.discriminator && firstDiscriminatorValue !== undefined) {
+    fixture[model.discriminator.property] = firstDiscriminatorValue;
   }
 
+  return fixture;
+}
+
+/**
+ * The key the fixture writes the catch-all map's sample entry under: `key`,
+ * or `extra_key`, `extra_key_2`, … when a named field already claims each
+ * earlier one. Undefined for a model with no catch-all field.
+ */
+export function catchAllFixtureKey(model: Model): string | undefined {
+  const catchAll = catchAllField(model);
+  if (!catchAll) return undefined;
+  const named = new Set(model.fields.filter((f) => f !== catchAll).map((f) => f.name));
+  if (!named.has('key')) return 'key';
+  let key = 'extra_key';
+  for (let n = 2; named.has(key); n++) key = `extra_key_${n}`;
+  return key;
+}
+
+/** The first `[value, variantModelName]` of a discriminated union's mapping, if any. */
+function firstMappedVariant(model: Model): [string, string] | undefined {
+  const entry = model.discriminator ? Object.entries(model.discriminator.mapping)[0] : undefined;
+  return entry as [string, string] | undefined;
+}
+
+/**
+ * The fixture of a discriminated union, built from its first mapped variant's
+ * own fields with the discriminator pinned to that variant's value — or
+ * undefined when the model is not a union or the variant has no model.
+ */
+function discriminatedVariantFixture(
+  model: Model,
+  modelMap: Map<string, Model>,
+  enumMap: Map<string, Enum>,
+): Record<string, any> | undefined {
+  if (!model.discriminator) return undefined;
+  const entry = firstMappedVariant(model);
+  if (!entry) return undefined;
+  const [value, variantName] = entry;
+  const variantModel = modelMap.get(variantName);
+  if (!variantModel || variantModel === model) return undefined;
+  const fixture = generateModelFixture(variantModel, modelMap, enumMap);
+  fixture[model.discriminator.property] = value;
   return fixture;
 }
 

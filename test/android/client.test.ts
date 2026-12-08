@@ -66,7 +66,7 @@ describe('android/client', () => {
     expect(accessors.content).toContain('package com.workos.android');
     expect(accessors.content).toContain('public val WorkOSClient.organizations: Organizations');
     expect(accessors.content).toContain('get() = Organizations(transport)');
-    expect(accessors.content).toContain('public val WorkOSClient.sso: SSO');
+    expect(accessors.content).toContain('public val WorkOSClient.sso: Sso');
     expect(accessors.content).toContain('import com.workos.android.resources.Organizations');
   });
 

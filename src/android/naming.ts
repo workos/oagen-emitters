@@ -1,14 +1,18 @@
 import type { EmitterContext, Operation } from '@workos/oagen';
-import { toPascalCase, toCamelCase, resolveOperations } from '@workos/oagen';
+import { resolveOperations } from '@workos/oagen';
 import { buildResolvedLookup, lookupResolved } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, trimMountedResourceFromMethod } from '../shared/naming-utils.js';
+import { stripUrnPrefix, trimMountedResourceFromMethod, casingFor } from '../shared/naming-utils.js';
+import { deprecationMessage } from '../shared/deprecation.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('android');
 
 /**
  * Kotlin identifier naming, reserved-word escaping, package resolution, and
  * operation method-name resolution for the Android/Kotlin emitter.
  *
- * IR names are PascalCase; Kotlin types stay PascalCase (with acronym casing via
- * `toPascalCase`'s built-in ACRONYM_SET), methods/properties are camelCase.
+ * IR names are PascalCase; Kotlin types stay PascalCase (an acronym is a word, the `two-letter`
+ * style of `ACRONYM_STYLE`), methods/properties are camelCase.
  */
 
 /** Source-set roots for an Android library module. */
@@ -174,6 +178,14 @@ export function ktStringLiteral(value: string): string {
     .replace(/\r/g, '\\r')
     .replace(/\t/g, '\\t');
   return `"${escaped}"`;
+}
+
+/** `@Deprecated("...")` with the message distilled from the spec description, as dotnet and rust do. */
+export function deprecatedAnnotation(
+  description: string | undefined | null,
+  kind: 'field' | 'parameter' | 'operation' | 'value',
+): string {
+  return `@Deprecated(${ktStringLiteral(deprecationMessage(description, kind))})`;
 }
 
 /**

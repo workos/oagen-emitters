@@ -1,3 +1,4 @@
+import { pythonStringLiteral, pythonDocstring } from './strings.js';
 import type {
   Service,
   Operation,
@@ -9,10 +10,11 @@ import type {
   Parameter,
   Model,
 } from '@workos/oagen';
+import { operationDoc } from '../shared/operation-doc.js';
 
 /** Extend Parameter with `explode` until @workos/oagen publishes the field. */
 type ParameterExt = Parameter & { explode?: boolean };
-import { planOperation, toPascalCase, toSnakeCase, collectModelRefs, collectEnumRefs } from '@workos/oagen';
+import { planOperation, toSnakeCase, collectModelRefs, collectEnumRefs } from '@workos/oagen';
 import { mapTypeRefUnquoted } from './type-map.js';
 import {
   className,
@@ -25,6 +27,7 @@ import {
   relativeImportPrefix,
   buildExportedClassNameSet,
   resolveServiceTarget,
+  toPascalCase,
 } from './naming.js';
 import {
   buildResolvedLookup,
@@ -37,15 +40,17 @@ import {
   buildHiddenParams as buildHiddenParamsShared,
   collectGroupedParamNames,
   collectBodyFieldTypes,
+  groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import {
   generateSyncWrapperMethods,
   generateAsyncWrapperMethods,
   pythonLiteral,
-  clientFieldExpression,
+  inferredFieldLines,
 } from './wrappers.js';
 import { buildPythonPathExpression } from './path-expression.js';
 import { computeSchemaPlacement } from './shared-schemas.js';
+import { bearerOverrideScheme } from '../shared/security.js';
 
 /**
  * Compute the Python parameter name for a body field, prefixing with `body_` if it
@@ -103,7 +108,7 @@ function generateParameterGroupDataclasses(
     const bodyFieldTypes = collectBodyFieldTypes(op, models);
     for (const group of op.parameterGroups ?? []) {
       for (const variant of group.variants) {
-        const variantClass = groupVariantClassName(group.name, variant.name);
+        const variantClass = groupVariantClassName(groupTypeBaseName(group), variant.name);
         if (emitted.has(variantClass)) continue;
         emitted.add(variantClass);
 
@@ -156,7 +161,7 @@ export function collectParameterGroupClassNames(operations: Operation[]): string
   for (const op of operations) {
     for (const group of op.parameterGroups ?? []) {
       for (const variant of group.variants) {
-        const cls = groupVariantClassName(group.name, variant.name);
+        const cls = groupVariantClassName(groupTypeBaseName(group), variant.name);
         if (!seen.has(cls)) {
           seen.add(cls);
           names.push(cls);
@@ -169,18 +174,37 @@ export function collectParameterGroupClassNames(operations: Operation[]): string
 
 // ─── Shared method-emission helpers ──────────────────────────────────
 
+/**
+ * Type hint for a request-body field or scalar query parameter.
+ *
+ * A scalar `date-time` string widens to `Union[datetime, str]`: callers may
+ * pass a native `datetime`, which the hand-maintained client serializes to
+ * the API's UTC `Z` form, or a pre-formatted string that passes through
+ * untouched. Path parameters and array items deliberately keep `str`: the
+ * generated code stringifies those with `str()` (URL building, comma-joined
+ * `explode=false` arrays) before the client's encoder can format them.
+ */
+function methodParamType(ref: TypeRef, specEnumNames: Set<string>): string {
+  if (ref.kind === 'nullable') return `Optional[${methodParamType(ref.inner, specEnumNames)}]`;
+  if (ref.kind === 'primitive' && ref.type === 'string' && ref.format === 'date-time') return 'Union[datetime, str]';
+  return mapTypeRefUnquoted(ref, specEnumNames, true);
+}
+
 /** Metadata returned by emitMethodSignature, consumed by docstring & body emitters. */
 interface SignatureMetadata {
+  /** Python method name, as emitted in the signature. */
+  method: string;
   returnType: string;
   pathParamNames: Set<string>;
   isArrayResponse: boolean;
   isRedirect: boolean;
-  hasBearerOverride: boolean;
+  /** Scheme used in place of the client's bearer auth, or null. */
+  bearerOverride: string | null;
 }
 
 function emitDocArg(lines: string[], name: string, desc?: string): void {
   const fallback = `The ${name.replace(/_/g, ' ')}.`;
-  const description = desc ?? fallback;
+  const description = pythonDocstring(desc ?? fallback);
   const descLines = description
     .split('\n')
     .map((line) => line.trim())
@@ -248,7 +272,7 @@ function emitMethodSignature(
         (f) => !f.required && !hiddenParams.has(f.name) && !groupedBodyParamNames.has(f.name),
       );
       for (const f of reqFields) {
-        const fieldType = mapTypeRefUnquoted(f.type, specEnumNames, true);
+        const fieldType = methodParamType(f.type, specEnumNames);
         if (usesClientCredentialDefaults && (f.name === 'client_id' || f.name === 'client_secret')) {
           lines.push(`        ${bodyParamName(f, pathParamNames)}: Optional[${fieldType}] = None,`);
         } else {
@@ -256,10 +280,7 @@ function emitMethodSignature(
         }
       }
       for (const f of optFields) {
-        const innerType =
-          f.type.kind === 'nullable'
-            ? mapTypeRefUnquoted(f.type.inner, specEnumNames, true)
-            : mapTypeRefUnquoted(f.type, specEnumNames, true);
+        const innerType = methodParamType(f.type.kind === 'nullable' ? f.type.inner : f.type, specEnumNames);
         if (isClearableBodyField(f)) {
           lines.push(`        ${bodyParamName(f, pathParamNames)}: Union[${innerType}, None, NotGiven] = NOT_GIVEN,`);
         } else {
@@ -302,7 +323,7 @@ function emitMethodSignature(
         );
         if (bodyModel?.fields.some((f) => bodyParamName(f, pathParamNames) === paramName)) continue;
       }
-      const paramType = mapTypeRefUnquoted(param.type, specEnumNames, true);
+      const paramType = methodParamType(param.type, specEnumNames);
       if (clientOverrides.has(param.name)) {
         lines.push(`        ${paramName}: Optional[${paramType}] = None,`);
       } else if (usesClientCredentialDefaults && (param.name === 'client_id' || param.name === 'client_secret')) {
@@ -340,7 +361,7 @@ function emitMethodSignature(
       if (hiddenParams.has(param.name)) continue;
       if (groupedParamNames.has(param.name)) continue;
       const paramName = fieldName(param.name);
-      const paramType = mapTypeRefUnquoted(param.type, specEnumNames, true);
+      const paramType = methodParamType(param.type, specEnumNames);
       if (param.required) {
         lines.push(`        ${paramName}: ${paramType},`);
       } else {
@@ -351,7 +372,7 @@ function emitMethodSignature(
 
   // Parameter group union kwargs
   for (const group of op.parameterGroups ?? []) {
-    const variantClasses = group.variants.map((v) => groupVariantClassName(group.name, v.name));
+    const variantClasses = group.variants.map((v) => groupVariantClassName(groupTypeBaseName(group), v.name));
     const unionType = `Union[${variantClasses.join(', ')}]`;
     const paramName = fieldName(group.name);
     if (group.optional) {
@@ -367,10 +388,9 @@ function emitMethodSignature(
   }
 
   // Per-operation Bearer token auth (e.g., SSO.get_profile uses access_token instead of API key)
-  const hasBearerOverride = op.security?.some((s) => s.schemeName !== 'bearerAuth') ?? false;
-  if (hasBearerOverride) {
-    const tokenParamName = op.security!.find((s) => s.schemeName !== 'bearerAuth')!.schemeName;
-    lines.push(`        ${fieldName(tokenParamName)}: str,`);
+  const bearerOverride = bearerOverrideScheme(op);
+  if (bearerOverride !== null) {
+    lines.push(`        ${fieldName(bearerOverride)}: str,`);
   }
 
   lines.push('        request_options: Optional[RequestOptions] = None,');
@@ -410,7 +430,7 @@ function emitMethodSignature(
 
   lines.push(`    ) -> ${returnType}:`);
 
-  return { returnType, pathParamNames, isArrayResponse, isRedirect, hasBearerOverride };
+  return { method, returnType, pathParamNames, isArrayResponse, isRedirect, bearerOverride };
 }
 
 /**
@@ -427,15 +447,16 @@ function emitMethodDocstring(
   ctx: EmitterContext,
   resolvedOp?: ResolvedOperation,
 ): void {
-  const { returnType, pathParamNames, hasBearerOverride } = meta;
+  const { returnType, pathParamNames, bearerOverride } = meta;
   const isPaginated = plan.isPaginated;
   const hiddenParams = buildHiddenParams(resolvedOp);
   const clientOverrides = getUrlBuilderClientOverrides(op, resolvedOp);
   for (const field of clientOverrides) hiddenParams.delete(field);
 
   // Description — indent continuation lines to align with the opening `"""`
-  if (op.description) {
-    const descLines = op.description.split('\n');
+  const doc = operationDoc(op);
+  if (doc) {
+    const descLines = pythonDocstring(doc).split('\n');
     const indentedDesc = descLines
       .map((line, i) => (i === 0 ? line : line.trim() === '' ? '' : `        ${line}`))
       .join('\n');
@@ -538,7 +559,7 @@ function emitMethodDocstring(
 
   // Add parameter group docs
   for (const group of op.parameterGroups ?? []) {
-    const variantClasses = group.variants.map((v) => groupVariantClassName(group.name, v.name));
+    const variantClasses = group.variants.map((v) => groupVariantClassName(groupTypeBaseName(group), v.name));
     const readableGroup = group.name.replace(/_/g, ' ');
     const desc = `Identifies the ${readableGroup}. One of: ${variantClasses.join(', ')}.`;
     allParams.push({ name: fieldName(group.name), desc });
@@ -550,9 +571,8 @@ function emitMethodDocstring(
   }
 
   // Add bearer override parameter to docs (e.g., access_token for SSO)
-  if (hasBearerOverride) {
-    const tokenParamName = fieldName(op.security!.find((s) => s.schemeName !== 'bearerAuth')!.schemeName);
-    allParams.push({ name: tokenParamName, desc: 'The bearer token for authentication.' });
+  if (bearerOverride !== null) {
+    allParams.push({ name: fieldName(bearerOverride), desc: 'The bearer token for authentication.' });
   }
 
   if (allParams.length > 0 || isPaginated) {
@@ -569,7 +589,7 @@ function emitMethodDocstring(
   if (returnType !== 'None') {
     lines.push('');
     lines.push('        Returns:');
-    lines.push(`            ${returnType}`);
+    lines.push(`            ${pythonDocstring(returnType)}`);
   }
 
   // Per-operation error documentation from spec error responses
@@ -577,7 +597,7 @@ function emitMethodDocstring(
   lines.push('');
   lines.push('        Raises:');
   for (const line of errorRaises) {
-    lines.push(`            ${line}`);
+    lines.push(`            ${pythonDocstring(line)}`);
   }
   if (op.deprecated) {
     lines.push('');
@@ -601,7 +621,7 @@ function emitMethodBody(
   ctx: EmitterContext,
   resolvedOp?: ResolvedOperation,
 ): void {
-  const { pathParamNames, isArrayResponse, isRedirect, hasBearerOverride } = meta;
+  const { method, pathParamNames, isArrayResponse, isRedirect, bearerOverride } = meta;
   const isPaginated = plan.isPaginated;
   const awaitPrefix = isAsync ? 'await ' : '';
   const usesClientCredentialDefaults = false;
@@ -621,8 +641,8 @@ function emitMethodBody(
   const httpMethod = op.httpMethod;
 
   // Emit auth override for per-operation Bearer token security
-  if (hasBearerOverride) {
-    const tokenParamName = fieldName(op.security!.find((s) => s.schemeName !== 'bearerAuth')!.schemeName);
+  if (bearerOverride !== null) {
+    const tokenParamName = fieldName(bearerOverride);
     lines.push(`        request_options = request_options or {}`);
     lines.push(
       `        request_options = {**request_options, "extra_headers": {**(request_options.get("extra_headers") or {}), "Authorization": f"Bearer {${tokenParamName}}"}}`,
@@ -658,13 +678,13 @@ function emitMethodBody(
         const value = param
           ? serializeParameterValue(param.type, entry.varName, false, (param as ParameterExt).explode)
           : entry.varName;
-        lines.push(`            "${entry.key}": ${value},`);
+        lines.push(`            ${pythonStringLiteral(entry.key)}: ${value},`);
       }
       lines.push('        }.items() if v is not None}');
       // Inject constant defaults
       if (Object.keys(opDefaults).length > 0) {
         for (const [key, value] of Object.entries(opDefaults)) {
-          lines.push(`        params["${key}"] = ${pythonLiteral(value)}`);
+          lines.push(`        params[${pythonStringLiteral(key)}] = ${pythonLiteral(value)}`);
         }
       }
       // Inject fields from client config. Fields surfaced as optional
@@ -672,13 +692,7 @@ function emitMethodBody(
       // caller passed them explicitly — only fill from config when absent.
       if (opInferFromClient.length > 0) {
         for (const field of opInferFromClient) {
-          const expr = clientFieldExpression(field);
-          if (clientOverrides.has(field)) {
-            lines.push(`        if "${field}" not in params and ${expr} is not None:`);
-          } else {
-            lines.push(`        if ${expr} is not None:`);
-          }
-          lines.push(`            params["${field}"] = ${expr}`);
+          lines.push(...inferredFieldLines(field, 'params', method, clientOverrides.has(field)));
         }
       }
       if (usesClientCredentialDefaults) {
@@ -718,21 +732,19 @@ function emitMethodBody(
       if (paginatedGroupedParams.has(param.name)) continue;
       const pn = fieldName(param.name);
       const value = serializeParameterValue(param.type, pn, param.required, (param as ParameterExt).explode);
-      lines.push(`            "${param.name}": ${value},`);
+      lines.push(`            ${pythonStringLiteral(param.name)}: ${value},`);
     }
     lines.push('        }.items() if v is not None}');
     // Inject constant defaults
     if (Object.keys(opDefaults).length > 0) {
       for (const [key, value] of Object.entries(opDefaults)) {
-        lines.push(`        params["${key}"] = ${pythonLiteral(value)}`);
+        lines.push(`        params[${pythonStringLiteral(key)}] = ${pythonLiteral(value)}`);
       }
     }
     // Inject fields from client config
     if (opInferFromClient.length > 0) {
       for (const field of opInferFromClient) {
-        const expr = clientFieldExpression(field);
-        lines.push(`        if ${expr} is not None:`);
-        lines.push(`            params["${field}"] = ${expr}`);
+        lines.push(...inferredFieldLines(field, 'params', method));
       }
     }
     // isinstance dispatch for parameter groups
@@ -776,15 +788,13 @@ function emitMethodBody(
         // Inject constant defaults into body
         if (Object.keys(opDefaults).length > 0) {
           for (const [key, value] of Object.entries(opDefaults)) {
-            lines.push(`        body["${key}"] = ${pythonLiteral(value)}`);
+            lines.push(`        body[${pythonStringLiteral(key)}] = ${pythonLiteral(value)}`);
           }
         }
         // Inject fields from client config into body
         if (opInferFromClient.length > 0) {
           for (const field of opInferFromClient) {
-            const expr = clientFieldExpression(field);
-            lines.push(`        if ${expr} is not None:`);
-            lines.push(`            body["${field}"] = ${expr}`);
+            lines.push(...inferredFieldLines(field, 'body', method));
           }
         }
         // isinstance dispatch for parameter groups into body
@@ -822,15 +832,13 @@ function emitMethodBody(
       // Inject constant defaults into body
       if (Object.keys(opDefaults).length > 0) {
         for (const [key, value] of Object.entries(opDefaults)) {
-          lines.push(`        body["${key}"] = ${pythonLiteral(value)}`);
+          lines.push(`        body[${pythonStringLiteral(key)}] = ${pythonLiteral(value)}`);
         }
       }
       // Inject fields from client config into body
       if (opInferFromClient.length > 0) {
         for (const field of opInferFromClient) {
-          const expr = clientFieldExpression(field);
-          lines.push(`        if ${expr} is not None:`);
-          lines.push(`            body["${field}"] = ${expr}`);
+          lines.push(...inferredFieldLines(field, 'body', method));
         }
       }
       // isinstance dispatch for parameter groups into body
@@ -926,7 +934,7 @@ function emitMethodBody(
         for (const param of visibleQueryParams) {
           const pn = fieldName(param.name);
           const value = serializeParameterValue(param.type, pn, param.required, (param as ParameterExt).explode);
-          lines.push(`            "${param.name}": ${value},`);
+          lines.push(`            ${pythonStringLiteral(param.name)}: ${value},`);
         }
         lines.push('        }.items() if v is not None}');
       } else if (visibleQueryParams.length > 0) {
@@ -934,7 +942,7 @@ function emitMethodBody(
         for (const param of visibleQueryParams) {
           const pn = fieldName(param.name);
           const value = serializeParameterValue(param.type, pn, param.required, (param as ParameterExt).explode);
-          lines.push(`            "${param.name}": ${value},`);
+          lines.push(`            ${pythonStringLiteral(param.name)}: ${value},`);
         }
         lines.push('        }');
       } else {
@@ -944,7 +952,7 @@ function emitMethodBody(
       // Inject constant defaults
       if (Object.keys(opDefaults).length > 0) {
         for (const [key, value] of Object.entries(opDefaults)) {
-          lines.push(`        params["${key}"] = ${pythonLiteral(value)}`);
+          lines.push(`        params[${pythonStringLiteral(key)}] = ${pythonLiteral(value)}`);
         }
       }
       // Inject fields from client config. Fields surfaced as optional
@@ -952,13 +960,7 @@ function emitMethodBody(
       // caller passed them explicitly — only fill from config when absent.
       if (opInferFromClient.length > 0) {
         for (const field of opInferFromClient) {
-          const expr = clientFieldExpression(field);
-          if (clientOverrides.has(field)) {
-            lines.push(`        if "${field}" not in params and ${expr} is not None:`);
-          } else {
-            lines.push(`        if ${expr} is not None:`);
-          }
-          lines.push(`            params["${field}"] = ${expr}`);
+          lines.push(...inferredFieldLines(field, 'params', method, clientOverrides.has(field)));
         }
       }
       if (usesClientCredentialDefaults) {
@@ -1042,7 +1044,7 @@ function emitGroupDispatch(
     const indent = group.optional ? '    ' : '';
     let first = true;
     for (const variant of group.variants) {
-      const variantClass = groupVariantClassName(group.name, variant.name);
+      const variantClass = groupVariantClassName(groupTypeBaseName(group), variant.name);
       const keyword = first ? 'if' : 'elif';
       first = false;
       lines.push(`        ${indent}${keyword} isinstance(${groupParam}, ${variantClass}):`);
@@ -1050,16 +1052,20 @@ function emitGroupDispatch(
       for (const param of variant.parameters) {
         const pyField = fieldName(param.name);
         const resolvedType = bodyFieldTypes?.get(param.name) ?? param.type;
-        const effectiveType = resolvedType.kind === 'nullable' ? resolvedType.inner : resolvedType;
-        const isEnum = effectiveType.kind === 'enum';
-        const value = isEnum ? `enum_value(${groupParam}.${pyField})` : `${groupParam}.${pyField}`;
+        // Members are not always scalars: a member can be a model or a list of
+        // models (a connection's `saml_options`), which must reach the wire as a
+        // dict rather than as the dataclass instance. serializeBodyFieldValue is
+        // the same routine flat body fields use, so the two stay consistent.
+        // Passing isRequired=true keeps the expression free of an inline None
+        // check — the optional-member branch below already guards on None.
+        const value = serializeBodyFieldValue(resolvedType, `${groupParam}.${pyField}`, true);
         if (optionalNames.has(param.name)) {
           // Optional variant members are omitted from the wire format when
           // unset rather than sent as null.
           lines.push(`            ${indent}if ${groupParam}.${pyField} is not None:`);
-          lines.push(`                ${indent}${target}["${param.name}"] = ${value}`);
+          lines.push(`                ${indent}${target}[${pythonStringLiteral(param.name)}] = ${value}`);
         } else {
-          lines.push(`            ${indent}${target}["${param.name}"] = ${value}`);
+          lines.push(`            ${indent}${target}[${pythonStringLiteral(param.name)}] = ${value}`);
         }
       }
     }
@@ -1098,6 +1104,9 @@ export function generateResources(services: Service[], ctx: EmitterContext): Gen
     const lines: string[] = [];
     lines.push('from __future__ import annotations');
     lines.push('');
+    // Index where `from datetime import datetime` is spliced in once the
+    // file's methods are emitted and we know whether any parameter needs it.
+    const datetimeImportIndex = lines.length;
     lines.push('from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Type, Union, cast');
 
     lines.push('');
@@ -1420,6 +1429,13 @@ export function generateResources(services: Service[], ctx: EmitterContext): Gen
       }
     }
 
+    // Scalar date-time query params and body fields are typed
+    // `Union[datetime, str]` and need the stdlib import; models import it
+    // separately.
+    if (lines.some((line) => line.includes('Union[datetime, str]'))) {
+      lines.splice(datetimeImportIndex, 0, 'from datetime import datetime');
+    }
+
     files.push({
       path: `src/${ctx.namespace}/${dirName}/_resource.py`,
       content: lines.join('\n'),
@@ -1457,7 +1473,7 @@ function emitQueryParamsDict(
     lines.push('        params: Dict[str, Any] = {k: v for k, v in {');
     for (const param of queryParams) {
       lines.push(
-        `            "${param.name}": ${serializeParameterValue(param.type, fieldName(param.name), param.required, (param as ParameterExt).explode)},`,
+        `            ${pythonStringLiteral(param.name)}: ${serializeParameterValue(param.type, fieldName(param.name), param.required, (param as ParameterExt).explode)},`,
       );
     }
     lines.push('        }.items() if v is not None}');
@@ -1465,7 +1481,7 @@ function emitQueryParamsDict(
     lines.push('        params: Dict[str, Any] = {');
     for (const param of queryParams) {
       lines.push(
-        `            "${param.name}": ${serializeParameterValue(param.type, fieldName(param.name), param.required, (param as ParameterExt).explode)},`,
+        `            ${pythonStringLiteral(param.name)}: ${serializeParameterValue(param.type, fieldName(param.name), param.required, (param as ParameterExt).explode)},`,
       );
     }
     lines.push('        }');
@@ -1499,7 +1515,7 @@ function emitBodyDict(
     lines.push('        body: Dict[str, Any] = {k: v for k, v in {');
     for (const f of literalFields) {
       lines.push(
-        `            "${f.name}": ${serializeBodyFieldValue(f.type, bodyParamName(f, pathParamNames), f.required ?? false)},`,
+        `            ${pythonStringLiteral(f.name)}: ${serializeBodyFieldValue(f.type, bodyParamName(f, pathParamNames), f.required ?? false)},`,
       );
     }
     lines.push('        }.items() if v is not None}');
@@ -1507,7 +1523,7 @@ function emitBodyDict(
     lines.push('        body: Dict[str, Any] = {');
     for (const f of literalFields) {
       lines.push(
-        `            "${f.name}": ${serializeBodyFieldValue(f.type, bodyParamName(f, pathParamNames), f.required ?? false)},`,
+        `            ${pythonStringLiteral(f.name)}: ${serializeBodyFieldValue(f.type, bodyParamName(f, pathParamNames), f.required ?? false)},`,
       );
     }
     lines.push('        }');
@@ -1521,7 +1537,9 @@ function emitBodyDict(
     // type checker narrows `NotGiven` out of the union — required when the
     // value is transformed (e.g. `.to_dict()` on a nullable model/array field).
     lines.push(`        if not isinstance(${varName}, NotGiven):`);
-    lines.push(`            body["${f.name}"] = ${serializeBodyFieldValue(f.type, varName, f.required ?? false)}`);
+    lines.push(
+      `            body[${pythonStringLiteral(f.name)}] = ${serializeBodyFieldValue(f.type, varName, f.required ?? false)}`,
+    );
   }
 }
 

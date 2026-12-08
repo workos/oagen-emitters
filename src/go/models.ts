@@ -1,10 +1,17 @@
+import { goStructTag } from './strings.js';
 import type { Model, EmitterContext, GeneratedFile, TypeRef, Service } from '@workos/oagen';
 import { walkTypeRef } from '@workos/oagen';
 import { mapTypeRef } from './type-map.js';
 import { className, domainFieldName } from './naming.js';
 import { humanize } from './humanize.js';
 import { lowerFirstForDoc, fieldDocComment, articleFor } from '../shared/naming-utils.js';
-import { isModelInScope, isScopedRun } from '../shared/resolved-ops.js';
+import {
+  isModelInScope,
+  isScopedRun,
+  declaredParams,
+  collectErrorOnlyModelNames,
+  preferLiveCanonical,
+} from '../shared/resolved-ops.js';
 import { reconcileFlatBlocks, readPriorFile, parseFlatGoBlocks, type NamedBlock } from './flat-merge.js';
 
 // Import and re-export shared model detection utilities
@@ -50,7 +57,7 @@ function collectRequestBodyOnlyModelNames(services: Service[], models: Model[]):
       }
       collect(op.response, otherReferences);
       if (op.pagination) collect(op.pagination.itemType, otherReferences);
-      for (const p of [...op.pathParams, ...op.queryParams, ...op.headerParams, ...(op.cookieParams ?? [])]) {
+      for (const p of declaredParams(op)) {
         collect(p.type, otherReferences);
       }
       if (op.successResponses) {
@@ -128,11 +135,13 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   const aliasEmitted = (name: string): boolean =>
     !isScopedRun(ctx) || isModelInScope(name, ctx) || priorModelNames.has(className(name));
 
+  // A model only error responses reach never takes a domain model's name.
+  const errorOnly = collectErrorOnlyModelNames({ services: ctx.spec.services, models });
   const aliasOf = new Map<string, string>();
   for (const [hash, names] of hashGroups) {
     if (names.length <= 1) continue;
     if (hash === '') continue;
-    const sorted = [...names].sort();
+    const sorted = [...names].sort(preferLiveCanonical(errorOnly));
     const canonical = sorted[0];
     for (let i = 1; i < sorted.length; i++) {
       aliasOf.set(sorted[i], canonical);
@@ -245,7 +254,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       const isOptional = !field.required;
       const goType = isOptional ? makeOptional(mapTypeRef(field.type)) : mapTypeRef(field.type);
 
-      const jsonTag = field.required ? `json:"${field.name}"` : `json:"${field.name},omitempty"`;
+      const jsonTag = goStructTag({ json: field.name + (field.required ? '' : ',omitempty') });
 
       if (field.description) {
         const fdLines = field.description.split('\n').filter((l) => l.trim());
@@ -259,7 +268,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
         const deprecationReason = extractDeprecationReason(field.description);
         blockLines.push(`\t// Deprecated: ${deprecationReason}`);
       }
-      blockLines.push(`\t${goFieldName} ${goType} \`${jsonTag}\``);
+      blockLines.push(`\t${goFieldName} ${goType} ${jsonTag}`);
     }
 
     blockLines.push('}');

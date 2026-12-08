@@ -1,11 +1,14 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName, getMountTarget } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, applyAcronymFixes } from '../shared/naming-utils.js';
+import { stripUrnPrefix, casingFor } from '../shared/naming-utils.js';
 import {
   buildExportedClassNameSet as buildExportedClassNameSetShared,
   resolveServiceTarget as resolveServiceTargetShared,
 } from '../shared/service-name-collision.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('ruby');
 
 /**
  * Ruby class names that collide with core classes. When a model name resolves
@@ -33,9 +36,33 @@ const RUBY_RESERVED_CLASS_NAMES = new Set([
   'Data',
 ]);
 
+/**
+ * Ruby expression for the `client_secret` an operation sends from client
+ * config. Generated code never reads the client's API key for it directly: the
+ * hand-written `client_secret(method)` accessor returns the API key, returns
+ * nil for a client that has none and may leave the field out, or raises for a
+ * client that cannot make the call at all.
+ *
+ * @param method Ruby method name, used by the accessor in its error message.
+ */
+export function clientSecretExpression(method: string): string {
+  return `@client.client_secret('${method.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')`;
+}
+
+/**
+ * Ruby expression for `client_secret` in a method that takes
+ * `request_options`. A per-request `api_key` replaces the client's API key for
+ * that request: the runtime sends it as the bearer token, so it is the client
+ * secret too. `||` short-circuits, so the accessor is not called, and cannot
+ * refuse, when the caller supplied a key.
+ */
+export function requestClientSecretExpression(method: string): string {
+  return `(request_options[:api_key] || ${clientSecretExpression(method)})`;
+}
+
 /** PascalCase class name with acronym preservation. */
 export function className(name: string): string {
-  let result = applyAcronymFixes(toPascalCase(stripUrnPrefix(name)));
+  let result = toPascalCase(stripUrnPrefix(name));
   if (RUBY_RESERVED_CLASS_NAMES.has(result)) {
     result += 'Model';
   }
@@ -124,6 +151,31 @@ const RUBY_RESERVED_WORDS = new Set([
 export function safeParamName(name: string): string {
   const snake = toSnakeCase(name);
   return RUBY_RESERVED_WORDS.has(snake) ? `${snake}_` : snake;
+}
+
+/**
+ * Keyword-argument renames for the request-body fields of one operation,
+ * keyed by wire name. A body field whose snake_case name is also a path
+ * parameter's is exposed as `body_<name>`, so the method takes both.
+ *
+ * The runtime method (resources.ts), its Sorbet signature (rbi.ts) and the
+ * generated test (tests.ts) all describe the same keyword list, so all three
+ * take the renames from here. A signature that drops the renamed keyword
+ * describes a method that cannot be called.
+ */
+export function bodyFieldKwargRenames(
+  pathParams: readonly { name: string }[],
+  bodyFields: readonly { name: string }[],
+  hiddenParams: ReadonlySet<string>,
+): Map<string, string> {
+  const pathParamNames = new Set(pathParams.map((p) => safeParamName(p.name)));
+  const renames = new Map<string, string>();
+  for (const f of bodyFields) {
+    if (hiddenParams.has(f.name)) continue;
+    const n = fieldName(f.name);
+    if (pathParamNames.has(n)) renames.set(f.name, `body_${n}`);
+  }
+  return renames;
 }
 
 /** snake_case module/directory name. */
