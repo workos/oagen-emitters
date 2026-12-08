@@ -1,7 +1,7 @@
 import type { Model, Enum, EmitterContext, GeneratedFile, TypeRef, Field } from '@workos/oagen';
 import { walkTypeRef } from '@workos/oagen';
 import { className, domainFieldName, fileName, buildMountDirMap } from './naming.js';
-import { buildListScaffoldingSkip, enrichModelsFromSpec } from '../shared/model-utils.js';
+import { buildListScaffoldingSkip, enrichModelsFromSpec, catchAllField } from '../shared/model-utils.js';
 import {
   assignModelsByPrimarySurface,
   isModelInScope,
@@ -203,6 +203,14 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       return true;
     });
 
+    // The catch-all `additionalProperties` map (oagen pushes it last) is no
+    // wire key: it holds every entry no named field claims. It keeps its
+    // accessor and its HASH_ATTRS line (so `inspect` shows it), is read from
+    // the top level of the payload, and `to_h` writes its entries back there.
+    const catchAllCandidate = catchAllField(model);
+    const catchAll = catchAllCandidate && fields.includes(catchAllCandidate) ? catchAllCandidate : undefined;
+    const namedFields = fields.filter((f) => f !== catchAll);
+
     const lines: string[] = [];
     lines.push('module WorkOS');
     lines.push(`  class ${cls} < WorkOS::Types::BaseModel`);
@@ -272,9 +280,24 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       // DOMAIN ivar name (honors fieldHints); rawKey is the WIRE key read from the hash.
       const fname = domainFieldName(field);
       const rawKey = field.name;
+      if (field === catchAll) {
+        lines.push(`      ${catchAllAssignment(fname, field.type, namedFields, enumNames, modelNames)}`);
+        continue;
+      }
       lines.push(`      ${deserializeAssignment(fname, rawKey, field.type, field.required, enumNames, modelNames)}`);
     }
     lines.push('    end');
+
+    if (catchAll) {
+      // HashProvider#to_h writes the map under its HASH_ATTRS key. Lift the
+      // entries to the top level; a named field wins its own key.
+      lines.push('');
+      lines.push('    def to_h');
+      lines.push('      hash = super');
+      lines.push(`      entries = hash.delete(${rubySymbolLiteral(catchAll.name)}) || {}`);
+      lines.push('      entries.transform_keys(&:to_sym).merge(hash)');
+      lines.push('    end');
+    }
 
     lines.push('  end');
     lines.push('end');
@@ -310,6 +333,26 @@ function deserializeAssignment(
   const accessor = rubyHashAccessor('hash', rawKey);
   const expr = deserializeExpression(accessor, ref, required, enumNames, modelNames);
   return `@${rubyFieldName} = ${expr}`;
+}
+
+/**
+ * The assignment that fills the catch-all map: every key of the payload that
+ * no named field claims, as a String (the keys are data, not attribute
+ * names), each value deserialized as the map's values are.
+ */
+function catchAllAssignment(
+  rubyFieldName: string,
+  mapType: TypeRef,
+  namedFields: Field[],
+  enumNames: Set<string>,
+  modelNames: Set<string>,
+): string {
+  const valueType = (mapType as { valueType: TypeRef }).valueType;
+  const entries =
+    namedFields.length > 0 ? `hash.except(${namedFields.map((f) => rubySymbolLiteral(f.name)).join(', ')})` : 'hash';
+  const valueExpr = deserializeExpression('value', valueType, true, enumNames, modelNames);
+  if (valueExpr === 'value') return `@${rubyFieldName} = ${entries}.transform_keys(&:to_s)`;
+  return `@${rubyFieldName} = ${entries}.to_h { |key, value| [key.to_s, ${valueExpr}] }`;
 }
 
 /** Build an expression that deserializes a TypeRef from the given accessor. */
@@ -394,13 +437,18 @@ function rubyDoubleQuotedInner(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/#/g, '\\#');
 }
 
-/** Produce a Ruby accessor expression `hash[:foo]` or `hash[:"weird#name"]` for a raw field name. */
-function rubyHashAccessor(accessor: string, name: string): string {
+/** Produce a Ruby symbol literal `:foo` or `:"weird#name"` for a raw field name. */
+function rubySymbolLiteral(name: string): string {
   if (/^[a-z_][a-zA-Z0-9_]*$/.test(name)) {
-    return `${accessor}[:${name}]`;
+    return `:${name}`;
   }
   // Non-simple identifier: quoted symbol literal.
-  return `${accessor}[:"${rubyDoubleQuotedInner(name)}"]`;
+  return `:"${rubyDoubleQuotedInner(name)}"`;
+}
+
+/** Produce a Ruby accessor expression `hash[:foo]` or `hash[:"weird#name"]` for a raw field name. */
+function rubyHashAccessor(accessor: string, name: string): string {
+  return `${accessor}[${rubySymbolLiteral(name)}]`;
 }
 
 /** Produce a Ruby hash key literal (e.g., `foo:` shorthand or `"foo#bar" =>`).
