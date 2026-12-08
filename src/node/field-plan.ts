@@ -18,6 +18,7 @@ import {
   liveSurfaceHasAutogenFile,
 } from './live-surface.js';
 import { isNodeOwnedService } from './options.js';
+import { isModelInScope } from '../shared/resolved-ops.js';
 
 // ---------------------------------------------------------------------------
 // Guard strategy
@@ -68,10 +69,29 @@ function helperExists(helperName: string, depModelName: string, ctx: EmitterCont
   if (siblingPath && liveSurfaceHasFile(siblingPath) && !liveSurfaceHasAutogenFile(siblingPath)) return false;
   const sourceFile = (ctx.apiSurface?.interfaces?.[resolvedName] as { sourceFile?: string } | undefined)?.sourceFile;
   const { resolveDir } = createServiceDirResolver(ctx.spec.models, ctx.spec.services, ctx);
+  const generatedPath = `src/${resolveDir(depService)}/serializers/${fileName(depModelName)}.serializer.ts`;
   const candidate = sourceFile
     ? sourceFile.replace('/interfaces/', '/serializers/').replace('.interface.ts', '.serializer.ts')
-    : `src/${resolveDir(depService)}/serializers/${fileName(depModelName)}.serializer.ts`;
-  if (liveSurfaceHasFile(candidate) && !liveSurfaceHasAutogenFile(candidate)) return false;
+    : generatedPath;
+  if (liveSurfaceHasFile(candidate) && !liveSurfaceHasAutogenFile(candidate)) {
+    // A hand-written file sits where the helper would live, and it does not
+    // export the helper (the first line asked the live surface). One case is
+    // still a yes: `generateSerializers` replaces that very file this run, and
+    // the new file has the `deserialize<X>` half. `buildSerializerImports`
+    // already imports the helper for an owned dep, so the body must call it
+    // too. If it does not, a nested model passes through as wire data the
+    // first time the emitter replaces a legacy file. The `serialize<X>` half
+    // stays a no: `generateSerializers` skips it for a model whose file on
+    // disk has none.
+    const generatedThisRun = (ctx as { _generatedSerializerModels?: Set<string> })._generatedSerializerModels;
+    return (
+      helperName.startsWith('deserialize') &&
+      candidate === generatedPath &&
+      isNodeOwnedService(ctx, depService) &&
+      isModelInScope(depModelName, ctx) &&
+      generatedThisRun?.has(depModelName) === true
+    );
+  }
   if (isNodeOwnedService(ctx, depService)) return true;
   return modelHasNewFields(depModel, ctx);
 }
