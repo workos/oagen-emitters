@@ -1,6 +1,7 @@
 import { phpStringLiteral } from './strings.js';
 import { resolveRequestBodyModel } from '../shared/request-body.js';
 import { baselineMethodParams, preserveParameterOrder } from '../shared/baseline-params.js';
+import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
 import type { ApiParam } from '@workos/oagen/compat';
 import type {
   Service,
@@ -231,14 +232,26 @@ function generateParameterGroupFiles(
       lines.push('{');
       lines.push('    public function __construct(');
       const { ordered, optionalNames } = orderVariantParameters(variant);
-      for (let i = 0; i < ordered.length; i++) {
-        const param = ordered[i];
+      // As for a model: the members that the shipped constructor has keep
+      // their order, and each newer member comes after them (see
+      // `generateModels`).
+      const constructor = preserveConstructorOrder(
+        ordered,
+        baselineConstructorParams(ctx, variantClass, { fieldsAreParameters: true }),
+        {
+          name: (p) => deriveVariantFieldName(p.name, group.name),
+          hasDefault: (p) => optionalNames.has(p.name),
+          defaultsLast: true,
+        },
+      );
+      for (const param of constructor.fields) {
         const effectiveType = bodyFieldTypes.get(param.name) ?? param.type;
         const phpType = mapTypeRef(effectiveType, { qualified: true });
         const phpName = deriveVariantFieldName(param.name, group.name);
         const comma = ',';
         if (optionalNames.has(param.name)) {
-          lines.push(`        public readonly ${nullableTypeHint(phpType)} $${phpName} = null${comma}`);
+          const defaultValue = constructor.withoutDefault.has(param) ? '' : ' = null';
+          lines.push(`        public readonly ${nullableTypeHint(phpType)} $${phpName}${defaultValue}${comma}`);
         } else {
           lines.push(`        public readonly ${phpType} $${phpName}${comma}`);
         }

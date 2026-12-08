@@ -1,4 +1,4 @@
-import { goStructTag } from './strings.js';
+import { goStructTag, optionalJsonTag } from './strings.js';
 import type { Model, EmitterContext, GeneratedFile, TypeRef, Service } from '@workos/oagen';
 import { mapTypeRef } from './type-map.js';
 import { className, domainFieldName } from './naming.js';
@@ -176,7 +176,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       const isOptional = !field.required;
       const goType = isOptional ? makeOptional(mapTypeRef(field.type)) : mapTypeRef(field.type);
 
-      const jsonTag = goStructTag({ json: field.name + (field.required ? '' : ',omitempty') });
+      const jsonTag = goStructTag({ json: isOptional ? optionalJsonTag(field.name, goType) : field.name });
 
       if (field.description) {
         const fdLines = field.description.split('\n').filter((l) => l.trim());

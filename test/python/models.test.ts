@@ -2,6 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { generateModels } from '../../src/python/models.js';
 import type { EmitterContext, ApiSpec, Model, Service } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
+import {
+  constructorSurface,
+  fieldsSurface,
+  stringModel,
+  withBaseline,
+} from '../shared/constructor-baseline-fixture.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -1373,6 +1379,113 @@ describe('generateModels catch-all map field', () => {
       expect(states).toContain('from .key_state import KeyState\n');
       expect(states).toContain('additional_properties={key: KeyState(value) for key, value in data.items()},');
       expect(states).toContain('            result[key] = value.value if isinstance(value, Enum) else value\n');
+    });
+  });
+});
+
+describe('generateModels constructor order', () => {
+  // The fields of a dataclass are the parameters of its `__init__`, in
+  // declaration order, and a caller can pass them by position.
+  const emitContent = (model: Model, baseline?: EmitterContext['apiSurface']): string =>
+    generateModels([model], withBaseline({ ...ctx, spec: { ...emptySpec, models: [model] } }, baseline)).find((f) =>
+      f.path.endsWith('/models/token.py'),
+    )!.content;
+  /** The fields of the dataclass in `content`, in declaration order; `name?` has a default. */
+  const fieldsOf = (content: string): string[] => {
+    const body = content.slice(content.indexOf('class Token:'), content.indexOf('@classmethod'));
+    return [...body.matchAll(/^ {4}(\w+): [^=\n]+?( = .+)?$/gm)].map((m) => `${m[1]}${m[2] ? '?' : ''}`);
+  };
+  const emit = (model: Model, baseline?: EmitterContext['apiSurface']): string[] =>
+    fieldsOf(emitContent(model, baseline));
+
+  // The schema inserted the optional `x` between `a` and `b`.
+  const inserted = stringModel('Token', ['id', 'a?', 'x?', 'b?']);
+
+  it('keeps the schema order without a baseline', () => {
+    expect(emit(inserted)).toEqual(['id', 'a?', 'x?', 'b?']);
+    expect(emit(inserted, constructorSurface('python', 'Other', ['id', 'a?', 'b?']))).toEqual(['id', 'a?', 'x?', 'b?']);
+  });
+
+  it('keeps the schema order when the baseline has sorted fields only', () => {
+    // The Python extractor of oagen 0.42.0 writes the fields of a dataclass
+    // with sorted keys, and no constructor. Sorted keys are not an order.
+    const sorted = fieldsSurface('python', 'Token', ['id', 'b?', 'a?'], { sorted: true });
+    expect(emit(inserted, sorted)).toEqual(['id', 'a?', 'x?', 'b?']);
+  });
+
+  it('puts an optional field that the schema inserted after the baseline fields', () => {
+    expect(emit(inserted, constructorSurface('python', 'Token', ['id', 'a?', 'b?']))).toEqual(['id', 'a?', 'b?', 'x?']);
+  });
+
+  it('keeps the required group first for a new required field', () => {
+    // A dataclass does not accept a field without a default after a field with one.
+    const model = stringModel('Token', ['tenant', 'id', 'a?', 'x?']);
+    expect(emit(model, constructorSurface('python', 'Token', ['id', 'a?']))).toEqual(['id', 'tenant', 'a?', 'x?']);
+  });
+
+  it('keeps a relaxed field in its slot, without a default, while a required one follows it', () => {
+    // `id` was required and is optional now. `name` is still required.
+    const model = stringModel('Token', ['id?', 'name', 'a?']);
+    const content = emitContent(model, constructorSurface('python', 'Token', ['id', 'name', 'a?']));
+    expect(fieldsOf(content)).toEqual(['id', 'name', 'a?']);
+    expect(content).toContain('    id: Optional[str]\n');
+    // `from_dict` passes each argument by keyword, so it does not need the default.
+    expect(content).toContain('id=data.get("id"),');
+  });
+
+  describe('a model with a catch-all field', () => {
+    // The catch-all field is a parameter of `__init__` too, with a default.
+    const withCatchAll = (fields: string[]): Model => ({
+      ...stringModel('Token', fields),
+      fields: [
+        ...stringModel('Token', fields).fields,
+        {
+          name: 'additionalProperties',
+          type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+          required: false,
+        },
+      ],
+    });
+    const model = withCatchAll(['id', 'a?', 'x?', 'b?']);
+    const shipped = constructorSurface('python', 'Token', ['id', 'a?', 'b?', 'additional_properties?']);
+
+    it('keeps the catch-all field last without a baseline', () => {
+      expect(emit(model)).toEqual(['id', 'a?', 'x?', 'b?', 'additional_properties?']);
+    });
+
+    it('keeps the catch-all field in the position it shipped in', () => {
+      // `Token(id, a, b, entries)` must still give `entries` to the catch-all
+      // field. If the new `x` took that position, the call would put the
+      // entries in `x` and leave the map empty.
+      expect(emit(model, shipped)).toEqual(['id', 'a?', 'b?', 'additional_properties?', 'x?']);
+    });
+
+    it('still writes the catch-all field with its dictionary default', () => {
+      const content = emitContent(model, shipped);
+      expect(content).toContain(
+        '    additional_properties: Dict[str, str] = dataclasses.field(default_factory=dict)\n',
+      );
+      expect(content).toContain('import dataclasses');
+    });
+
+    it('does not change the order of the keys that to_dict writes', () => {
+      const keys = (content: string) =>
+        [...content.split('def to_dict(self)')[1].matchAll(/result\["(\w+)"\]/g)].map((m) => m[1]);
+      expect(keys(emitContent(model, shipped))).toEqual(keys(emitContent(model)));
+    });
+
+    it('puts a new required field in the required group, before the catch-all field', () => {
+      const required = withCatchAll(['tenant', 'id', 'a?']);
+      const baseline = constructorSurface('python', 'Token', ['id', 'a?', 'additional_properties?']);
+      expect(emit(required, baseline)).toEqual(['id', 'tenant', 'a?', 'additional_properties?']);
+    });
+
+    it('keeps the default of the catch-all field when a baseline says it has none', () => {
+      // No generated class ships a catch-all field without a default. A
+      // dataclass does not accept a field without a default after a field
+      // with one, so such a baseline must not move the field.
+      const baseline = constructorSurface('python', 'Token', ['additional_properties', 'id', 'a?', 'b?']);
+      expect(emit(model, baseline)).toEqual(['id', 'additional_properties?', 'a?', 'b?', 'x?']);
     });
   });
 });

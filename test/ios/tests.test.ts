@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { EmitterContext, ApiSpec } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 import { generateTests } from '../../src/ios/tests.js';
+import { constructorSurface, stringModel } from '../shared/constructor-baseline-fixture.js';
 
 const spec: ApiSpec = {
   name: 'WorkOS',
@@ -197,6 +198,56 @@ describe('ios/tests date-time query assertions', () => {
     expect(suite).toContain('rangeEnd: Date(timeIntervalSince1970: 1_672_531_200)');
     expect(suite).toContain(
       '#expect(query.contains(URLQueryItem(name: "range_end", value: "2023-01-01T00:00:00.000Z")))',
+    );
+  });
+});
+
+describe('ios/tests model arguments', () => {
+  // Swift takes the labels of a call in declaration order, so the sample of a
+  // model argument must follow the `public init` that the model emitter writes.
+  const bodySpec: ApiSpec = {
+    ...spec,
+    services: [
+      {
+        name: 'Organizations',
+        operations: [
+          {
+            name: 'create_organization',
+            httpMethod: 'post',
+            path: '/organizations',
+            pathParams: [],
+            queryParams: [],
+            headerParams: [],
+            requestBody: { kind: 'model', name: 'CreateOrganization' },
+            response: { kind: 'model', name: 'Organization' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ],
+    models: [
+      ...spec.models,
+      {
+        name: 'CreateOrganization',
+        fields: [{ name: 'settings', type: { kind: 'model', name: 'Settings' }, required: true }],
+      },
+      stringModel('Settings', ['region', 'plan']),
+    ],
+  };
+  const suiteFor = (baseline?: EmitterContext['apiSurface']): string =>
+    fileByPath(
+      generateTests(bodySpec, { ...ctx, spec: bodySpec, apiSurface: baseline }),
+      'Tests/WorkOSTests/OrganizationsTests.swift',
+    );
+
+  it('passes the labels in schema order without a baseline', () => {
+    expect(suiteFor()).toContain('Settings(region: "test_region", plan: "test_plan")');
+  });
+
+  it('passes the labels in the order of the initializer that the baseline states', () => {
+    expect(suiteFor(constructorSurface('ios', 'Settings', ['plan', 'region']))).toContain(
+      'Settings(plan: "test_plan", region: "test_region")',
     );
   });
 });

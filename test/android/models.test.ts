@@ -2,6 +2,12 @@ import { describe, it, expect } from 'vitest';
 import type { EmitterContext, ApiSpec, Model } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 import { generateModels } from '../../src/android/models.js';
+import {
+  constructorSurface,
+  fieldsSurface,
+  stringModel,
+  withBaseline,
+} from '../shared/constructor-baseline-fixture.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -204,5 +210,50 @@ describe('android/models', () => {
           public val externalId: String? = null,
       )"
     `);
+  });
+
+  describe('constructor order', () => {
+    /** The constructor parameters of the data class in `content`, in order; `name?` has a default. */
+    const constructorOf = (content: string): string[] =>
+      [...content.matchAll(/^ {4}public val (\w+): [^=\n]+?( = .+?)?,$/gm)].map((m) => `${m[1]}${m[2] ? '?' : ''}`);
+    const emit = (model: Model, baseline?: EmitterContext['apiSurface']): string[] =>
+      constructorOf(generateModels([model], withBaseline(ctx, baseline))[0].content);
+
+    // The schema inserted the optional `x` between `a` and `b`.
+    const inserted = stringModel('Token', ['id', 'a?', 'x?', 'b?']);
+
+    it('keeps the schema order without a baseline', () => {
+      expect(emit(inserted)).toEqual(['id', 'a?', 'x?', 'b?']);
+      expect(emit(inserted, constructorSurface('android', 'Other', ['id', 'a?', 'b?']))).toEqual([
+        'id',
+        'a?',
+        'x?',
+        'b?',
+      ]);
+    });
+
+    it('keeps the schema order when the baseline has sorted fields only', () => {
+      const sorted = fieldsSurface('android', 'Token', ['id', 'b?', 'a?'], { sorted: true });
+      expect(emit(inserted, sorted)).toEqual(['id', 'a?', 'x?', 'b?']);
+    });
+
+    it('puts an optional property that the schema inserted after the baseline parameters', () => {
+      expect(emit(inserted, constructorSurface('android', 'Token', ['id', 'a?', 'b?']))).toEqual([
+        'id',
+        'a?',
+        'b?',
+        'x?',
+      ]);
+    });
+
+    it('puts a new required property last, so that an old positional call does not compile', () => {
+      const model = stringModel('Token', ['id', 'tenant', 'a?', 'x?']);
+      expect(emit(model, constructorSurface('android', 'Token', ['id', 'a?']))).toEqual(['id', 'a?', 'tenant', 'x?']);
+    });
+
+    it('keeps the slot of a parameter whose requiredness changed', () => {
+      const model = stringModel('Token', ['id?', 'name', 'a']);
+      expect(emit(model, constructorSurface('android', 'Token', ['id', 'name', 'a?']))).toEqual(['id?', 'name', 'a']);
+    });
   });
 });

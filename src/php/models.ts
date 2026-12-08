@@ -13,6 +13,7 @@ import {
   collectReferencedListMetadataModels,
 } from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
+import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
 export { isListMetadataModel, isListWrapperModel };
 
 /**
@@ -79,13 +80,28 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       return true;
     });
 
-    for (let i = 0; i < allFields.length; i++) {
-      const field = allFields[i];
+    // The PHP extractor writes the promoted properties of a class in
+    // constructor order, so the api-surface baseline states the constructor
+    // that the SDK shipped. The parameters that it has keep their order, and
+    // each newer parameter comes after them: a positional call that works
+    // against the shipped class then keeps its meaning. PHP deprecates a
+    // required parameter after an optional one, so the required group stays
+    // first. A parameter that was required and that the schema now lets a
+    // caller omit stays in its slot, without a default while a required
+    // parameter follows it.
+    const constructor = preserveConstructorOrder(
+      allFields,
+      baselineConstructorParams(ctx, name, { fieldsAreParameters: true }),
+      { name: domainFieldName, hasDefault: (f) => !f.required, defaultsLast: true },
+    );
+
+    for (let i = 0; i < constructor.fields.length; i++) {
+      const field = constructor.fields[i];
       // DOMAIN identifier: the promoted constructor property name.
       const phpName = domainFieldName(field);
       const phpType = mapTypeRef(field.type);
       const isOptional = !field.required;
-      const comma = i < allFields.length - 1 ? ',' : ',';
+      const comma = i < constructor.fields.length - 1 ? ',' : ',';
 
       const varDocType = mapTypeRefForPHPDoc(field.type);
       const varNullSuffix = isOptional && !varDocType.endsWith('|null') ? '|null' : '';
@@ -100,7 +116,8 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
 
       if (isOptional) {
         const nullableType = phpType.startsWith('?') ? phpType : `?${phpType}`;
-        lines.push(`        public ${nullableType} $${phpName} = null${comma}`);
+        const defaultValue = constructor.withoutDefault.has(field) ? '' : ' = null';
+        lines.push(`        public ${nullableType} $${phpName}${defaultValue}${comma}`);
       } else {
         lines.push(`        public ${phpType} $${phpName}${comma}`);
       }

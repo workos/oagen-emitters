@@ -10,13 +10,16 @@ import {
 } from './naming.js';
 import { fieldSwiftType } from './type-map.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
+import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
 
 /**
  * Generate one Swift `Codable` struct file per IR model.
  *
  * Each struct gets: a doc comment, `public let` properties (camelCase), a
  * `public init` (required params first, optionals defaulted to `nil`), and a
- * `CodingKeys` enum mapping Swift properties to wire keys.
+ * `CodingKeys` enum mapping Swift properties to wire keys. A struct that the
+ * api-surface baseline states the initializer of keeps that initializer's
+ * parameter order (see `initializerParams`).
  *
  * Scoped (`--services`) runs leave out-of-scope model files untouched on disk.
  * Resources and tests are already scoped, so refreshing every model here would
@@ -30,7 +33,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     .filter((model) => isModelInScope(model.name, ctx))
     .map((model) => ({
       path: `Sources/${module}/Models/${fileName(model.name)}.swift`,
-      content: renderModel(model),
+      content: renderModel(model, ctx),
     }));
 }
 
@@ -57,7 +60,50 @@ function renderedField(field: Field): RenderedField {
   return { prop, type, optional: type.endsWith('?'), field };
 }
 
-function renderModel(model: Model): string {
+/**
+ * The fields of a model as Swift properties. Deduplicate by Swift property
+ * name: flattening discriminated-union variants can repeat a field (same
+ * property from multiple variants), which would emit duplicate
+ * stored-property declarations and CodingKeys cases.
+ */
+function renderedFields(model: Model): RenderedField[] {
+  const seenProps = new Set<string>();
+  return model.fields.map(renderedField).filter((f) => {
+    if (seenProps.has(f.prop)) return false;
+    seenProps.add(f.prop);
+    return true;
+  });
+}
+
+/**
+ * The parameters of the `public init` of a struct, in order: required first,
+ * then optionals (`= nil`).
+ *
+ * Swift takes the labels of a call in declaration order. When the
+ * api-surface baseline states the initializer of the struct, the parameters
+ * that it has keep their order, and each newer parameter comes after them. A
+ * call that compiles against the shipped struct then still compiles when the
+ * schema moves a property or relaxes a required one. Swift accepts a
+ * parameter without a default after a parameter with one.
+ */
+function initializerParams(fields: RenderedField[], structName: string, ctx: EmitterContext): RenderedField[] {
+  const schemaOrder = [...fields].sort((a, b) => Number(a.optional) - Number(b.optional));
+  return preserveConstructorOrder(schemaOrder, baselineConstructorParams(ctx, structName), {
+    name: (f) => f.prop.replace(/`/g, ''),
+    hasDefault: (f) => f.optional,
+    defaultsLast: false,
+  }).fields;
+}
+
+/**
+ * The fields of a model in the order of the parameters of its `public init`.
+ * A generated call passes its labels in this order.
+ */
+export function initializerFieldOrder(model: Model, ctx: EmitterContext): Field[] {
+  return initializerParams(renderedFields(model), typeName(model.name), ctx).map((f) => f.field);
+}
+
+function renderModel(model: Model, ctx: EmitterContext): string {
   const name = typeName(model.name);
   const lines: string[] = [];
   lines.push('import Foundation');
@@ -66,15 +112,7 @@ function renderModel(model: Model): string {
   const doc = docComment(model.description, '');
   if (doc) lines.push(doc);
 
-  // Deduplicate by Swift property name: flattening discriminated-union variants
-  // can repeat a field (same property from multiple variants), which would emit
-  // duplicate stored-property declarations and CodingKeys cases.
-  const seenProps = new Set<string>();
-  const fields = model.fields.map(renderedField).filter((f) => {
-    if (seenProps.has(f.prop)) return false;
-    seenProps.add(f.prop);
-    return true;
-  });
+  const fields = renderedFields(model);
 
   if (fields.length === 0) {
     lines.push(`public struct ${name}: Codable, Sendable, Equatable {`);
@@ -96,8 +134,8 @@ function renderModel(model: Model): string {
   }
   lines.push('');
 
-  // Public memberwise initializer: required first, then optionals (= nil).
-  const initParams = [...fields].sort((a, b) => Number(a.optional) - Number(b.optional));
+  // Public memberwise initializer (see `initializerParams` for its order).
+  const initParams = initializerParams(fields, name, ctx);
   lines.push('    public init(');
   const paramLines = initParams.map((f) => `        ${f.prop}: ${f.type}${f.optional ? ' = nil' : ''}`);
   lines.push(paramLines.join(',\n'));

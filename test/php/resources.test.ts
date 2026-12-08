@@ -3,6 +3,7 @@ import type { EmitterContext, ApiSpec, Service, Model } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 import { generateResources } from '../../src/php/resources.js';
 import { generateWrapperMethods } from '../../src/php/wrappers.js';
+import { fieldsSurface } from '../shared/constructor-baseline-fixture.js';
 
 const models: Model[] = [
   {
@@ -875,6 +876,69 @@ describe('generateResources', () => {
     expect(resource!.content).toContain("$body['password_hash'] = $password->hash;");
     expect(resource!.content).toContain('if ($password->saltPosition !== null) {');
     expect(resource!.content).toContain("            $body['password_salt_position'] = $password->saltPosition;");
+  });
+
+  it('keeps the shipped constructor order of a variant class when the spec inserts a member', () => {
+    const string = { kind: 'primitive', type: 'string' } as const;
+    // The spec inserted the optional `password_pepper` ahead of `password_salt_position`.
+    const hashedMembers = ['password_hash', 'password_hash_type', 'password_pepper', 'password_salt_position'];
+    const variantServices: Service[] = [
+      {
+        name: 'UserManagement',
+        operations: [
+          {
+            name: 'createUser',
+            httpMethod: 'post',
+            path: '/user_management/users',
+            pathParams: [],
+            queryParams: [],
+            headerParams: [],
+            requestBody: { kind: 'model', name: 'CreateUserRequest' },
+            response: { kind: 'model', name: 'User' },
+            errors: [],
+            injectIdempotencyKey: false,
+            parameterGroups: [
+              {
+                name: 'password',
+                optional: true,
+                variants: [
+                  {
+                    name: 'hashed',
+                    parameters: hashedMembers.map((name) => ({ name, type: string, required: false })),
+                    optionalParameters: ['password_pepper', 'password_salt_position'],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const variantSpec: ApiSpec = {
+      ...emptySpec,
+      services: variantServices,
+      models: [
+        { name: 'User', fields: [{ name: 'id', type: string, required: true }] },
+        {
+          name: 'CreateUserRequest',
+          fields: [
+            { name: 'email', type: string, required: true },
+            ...hashedMembers.map((name) => ({ name, type: string, required: false })),
+          ],
+        },
+      ],
+    };
+    const constructorOf = (baseline?: EmitterContext['apiSurface']): string[] => {
+      const content = generateResources(variantServices, { ...ctx, spec: variantSpec, apiSurface: baseline }).find(
+        (file) => file.path === 'lib/Service/PasswordHashed.php',
+      )!.content;
+      return [...content.matchAll(/public readonly \S+ \$(\w+)( = null)?,/g)].map((m) => `${m[1]}${m[2] ? '?' : ''}`);
+    };
+
+    expect(constructorOf()).toEqual(['hash', 'hashType', 'pepper?', 'saltPosition?']);
+    // The baseline as the PHP extractor writes it: the promoted properties, in constructor order.
+    const shipped = fieldsSurface('php', 'PasswordHashed', ['hash', 'hashType', 'saltPosition?'], { sorted: false });
+    expect(constructorOf(shipped)).toEqual(['hash', 'hashType', 'saltPosition?', 'pepper?']);
   });
 
   it('requires inferred client credentials in wrapper methods', () => {
