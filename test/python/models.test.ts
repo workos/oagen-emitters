@@ -1252,7 +1252,7 @@ describe('generateModels catch-all map field', () => {
     expect(py).not.toContain('Optional[');
   });
 
-  it('keeps the named fields out of the catch-all and lets them win their own keys', () => {
+  it('keeps the named fields out of the catch-all when it reads', () => {
     const py = content('mixed');
     expect(py).toContain('    name: str\n');
     expect(py).toContain('    label: Optional[str] = None\n');
@@ -1265,10 +1265,47 @@ describe('generateModels catch-all map field', () => {
         '                label=data.get("label"),\n' +
         '                additional_properties={key: value for key, value in data.items() if key not in {"name", "label"}},\n',
     );
+  });
+
+  it('never writes an entry under the key of a named field, set or absent', () => {
+    // An optional named field that is `None` writes nothing. Without the guard,
+    // `Mixed(name="n", additional_properties={"label": "x"})` would write
+    // `"label": "x"`, and `from_dict` would read it back as the named `label`
+    // field. The guard uses the key set that `from_dict` keeps out of the map.
+    const py = content('mixed');
+    expect(py).toContain(
+      '        result: Dict[str, Any] = {}\n' +
+        '        for key, value in self.additional_properties.items():\n' +
+        '            if key not in {"name", "label"}:\n' +
+        '                result[key] = value\n' +
+        '        result["name"] = self.name\n' +
+        '        if self.label is not None:\n' +
+        '            result["label"] = self.label\n' +
+        '        return result',
+    );
+    // A model that is only the map has no named key to keep out.
+    expect(content('vault_key_metadata_response')).toContain(
+      '        for key, value in self.additional_properties.items():\n' +
+        '            result[key] = value.to_dict()\n' +
+        '        return result',
+    );
+  });
+
+  it('guards the converted entries of a model with named fields the same way', () => {
+    const holder: Model = {
+      name: 'KeyHolder',
+      fields: [
+        { name: 'owner', type: { kind: 'primitive', type: 'string' }, required: false },
+        catchAll({ kind: 'nullable', inner: { kind: 'model', name: 'VaultKey' } }),
+      ],
+    };
+    const holderModels = [vaultKey, holder];
+    const holderFiles = generateModels(holderModels, { ...ctx, spec: { ...emptySpec, models: holderModels } });
+    const py = holderFiles.find((f) => f.path.endsWith('/models/key_holder.py'))!.content;
     expect(py).toContain(
       '        for key, value in self.additional_properties.items():\n' +
-        '            result[key] = value\n' +
-        '        result["name"] = self.name\n',
+        '            if key not in {"owner"}:\n' +
+        '                result[key] = value.to_dict() if value is not None else None\n',
     );
   });
 

@@ -538,10 +538,19 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     lines.push('        result: Dict[str, Any] = {}');
 
     if (catchAll && catchAllCodec) {
-      // The catch-all entries first, so a named field written after them wins
-      // its own key.
+      // An entry never takes the wire key of a named field. The order of the
+      // writes cannot give that: an optional named field that is `None`
+      // writes nothing, so an entry under its key would stay, and `from_dict`
+      // would read it back as the named field. So `to_dict` skips such an
+      // entry, with the same key set that `from_dict` keeps out of the map.
+      const namedKeys = namedFields.map((f) => pythonStringLiteral(f.name));
       lines.push(`        for key, value in self.${domainFieldName(catchAll)}.items():`);
-      lines.push(`            result[key] = ${catchAllCodec.write}`);
+      if (namedKeys.length > 0) {
+        lines.push(`            if key not in {${namedKeys.join(', ')}}:`);
+        lines.push(`                result[key] = ${catchAllCodec.write}`);
+      } else {
+        lines.push(`            result[key] = ${catchAllCodec.write}`);
+      }
     }
 
     for (const field of [...requiredFields, ...optionalFields]) {
