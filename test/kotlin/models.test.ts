@@ -4,6 +4,12 @@ import { generateModels } from '../../src/kotlin/models.js';
 import { generateEnums } from '../../src/kotlin/enums.js';
 import type { EmitterContext, ApiSpec, Model } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
+import {
+  constructorSurface,
+  fieldsSurface,
+  stringModel,
+  withBaseline,
+} from '../shared/constructor-baseline-fixture.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -295,5 +301,117 @@ describe('kotlin/models', () => {
     const content = generateModels([model], ctx)[0].content;
     expect(content).toContain('@Deprecated("Deprecated. Use `domain_data` instead.")');
     expect(content).toContain('@Deprecated("This field is deprecated.")');
+  });
+
+  describe('constructor order', () => {
+    /** The constructor parameters of the data class in `content`, in order; `name?` has a default. */
+    const constructorOf = (content: string): string[] =>
+      [...content.matchAll(/^ {2}(?:override )?val (\w+): [^=\n]+?( = .+?)?,?$/gm)].map(
+        (m) => `${m[1]}${m[2] ? '?' : ''}`,
+      );
+    const emit = (model: Model, baseline?: EmitterContext['apiSurface']): string[] =>
+      constructorOf(generateModels([model], withBaseline(ctx, baseline))[0].content);
+
+    // The schema inserted the optional `x` between `a` and `b`.
+    const inserted = stringModel('Token', ['id', 'a?', 'x?', 'b?']);
+
+    it('keeps the schema order without a baseline', () => {
+      expect(emit(inserted)).toEqual(['id', 'a?', 'x?', 'b?']);
+      expect(emit(stringModel('Token', ['a?', 'id', 'b?']))).toEqual(['id', 'a?', 'b?']);
+    });
+
+    it('keeps the schema order when the baseline does not have the class', () => {
+      expect(emit(inserted, constructorSurface('kotlin', 'Other', ['id', 'a?', 'b?']))).toEqual([
+        'id',
+        'a?',
+        'x?',
+        'b?',
+      ]);
+    });
+
+    it('keeps the schema order when the baseline has sorted fields only', () => {
+      // The Kotlin extractor of oagen 0.42.0 writes the fields of a data class
+      // with sorted keys, and no constructor. Sorted keys are not an order.
+      const sorted = fieldsSurface('kotlin', 'Token', ['id', 'b?', 'a?'], { sorted: true });
+      expect(emit(inserted, sorted)).toEqual(['id', 'a?', 'x?', 'b?']);
+    });
+
+    it('puts an optional field that the schema inserted after the baseline parameters', () => {
+      expect(emit(inserted, constructorSurface('kotlin', 'Token', ['id', 'a?', 'b?']))).toEqual([
+        'id',
+        'a?',
+        'b?',
+        'x?',
+      ]);
+    });
+
+    it('keeps the constructor that workos-kotlin shipped for ApplicationTokenExchangeFailedData', () => {
+      const model = stringModel('ApplicationTokenExchangeFailedData', [
+        'grant_type',
+        'client_id',
+        'issuer',
+        'error',
+        'unverified_email?',
+        'unverified_email_domain?',
+        'signature_verified?',
+      ]);
+      const shipped = constructorSurface('kotlin', 'ApplicationTokenExchangeFailedData', [
+        'grantType',
+        'clientId',
+        'issuer',
+        'error',
+        'unverifiedEmailDomain?',
+        'signatureVerified?',
+      ]);
+      expect(emit(model)).toEqual([
+        'grantType',
+        'clientId',
+        'issuer',
+        'error',
+        'unverifiedEmail?',
+        'unverifiedEmailDomain?',
+        'signatureVerified?',
+      ]);
+      expect(emit(model, shipped)).toEqual([
+        'grantType',
+        'clientId',
+        'issuer',
+        'error',
+        'unverifiedEmailDomain?',
+        'signatureVerified?',
+        'unverifiedEmail?',
+      ]);
+    });
+
+    it('puts a new required field last, so that an old positional call does not compile', () => {
+      const model = stringModel('Token', ['id', 'tenant', 'a?', 'x?']);
+      expect(emit(model, constructorSurface('kotlin', 'Token', ['id', 'a?']))).toEqual(['id', 'a?', 'tenant', 'x?']);
+    });
+
+    it('keeps the slot of a parameter whose requiredness changed', () => {
+      // `id` is optional now and `a` is required now.
+      const model = stringModel('Token', ['id?', 'name', 'a']);
+      expect(emit(model, constructorSurface('kotlin', 'Token', ['id', 'name', 'a?']))).toEqual(['id?', 'name', 'a']);
+    });
+
+    it('keeps the slot of a property after a rename that changes letter case only', () => {
+      const model = stringModel('Token', ['id', 'sso_url?', 'a?']);
+      expect(emit(model, constructorSurface('kotlin', 'Token', ['id', 'a?', 'ssoURL?']))).toEqual([
+        'id',
+        'a?',
+        'ssoUrl?',
+      ]);
+    });
+
+    it('matches a property whose name is a Kotlin keyword', () => {
+      // The emitter writes the property as `object` -> `objectType`, and a
+      // keyword as a name in backticks. The baseline has the bare name.
+      const model = stringModel('Token', ['id', 'in?', 'a?']);
+      const content = generateModels(
+        [model],
+        withBaseline(ctx, constructorSurface('kotlin', 'Token', ['id', 'a?', 'in?'])),
+      )[0].content;
+      expect(content.indexOf('val a:')).toBeLessThan(content.indexOf('val `in`:'));
+    });
   });
 });

@@ -1,5 +1,5 @@
 import { pythonStringLiteral, pythonDocstring } from './strings.js';
-import type { Model, EmitterContext, GeneratedFile } from '@workos/oagen';
+import type { Model, Field, EmitterContext, GeneratedFile } from '@workos/oagen';
 import { collectFieldDependencies } from '@workos/oagen';
 import { mapTypeRef } from './type-map.js';
 import { className, domainFieldName, fileName, buildMountDirMap, dirToModule } from './naming.js';
@@ -16,6 +16,7 @@ import {
   forcedModelNames,
   forcedEnumNamesWithCanonicals,
 } from '../shared/resolved-ops.js';
+import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
 
 /**
  * Generate Python dataclass model files from IR Model definitions.
@@ -399,47 +400,77 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       return typeStr;
     };
 
-    for (const field of requiredFields) {
-      // DOMAIN identifier: the dataclass attribute name (honors `domainName`).
-      const pyFieldName = domainFieldName(field);
-      const pyType = rewriteDiscriminatorType(resolveModelFieldType(field.type));
-      if (field.description || field.deprecated) {
-        const parts: string[] = [];
-        if (field.description) parts.push(field.description);
-        if (field.deprecated) parts.push('.. deprecated:: This field is deprecated.');
-        lines.push(`    ${pyFieldName}: ${pyType}`);
-        lines.push(`    """${pythonDocstring(parts.join('\n\n    '))}"""`);
-      } else {
-        lines.push(`    ${pyFieldName}: ${pyType}`);
-      }
-    }
+    // The fields of a dataclass are the parameters of its `__init__`, in
+    // declaration order, and a caller can pass them by position. When the
+    // api-surface baseline states the constructor of the class, the fields
+    // that it has keep their order, and each newer field comes after them: a
+    // positional call that works against the shipped class then keeps its
+    // meaning. A dataclass does not accept a field without a default after a
+    // field with one, so the required group stays first. A field that was
+    // required and that the schema now lets a caller omit stays in its slot,
+    // without a default while a required field follows it.
+    //
+    // The catch-all field is a parameter of `__init__` too, so it is in the
+    // list. It always has a default. Without a baseline it is thus the last
+    // field, as before. With a baseline it keeps the position it shipped in,
+    // and a newer field comes after it. If it stayed last, a field that the
+    // schema adds would take its position, and a positional call would bind
+    // the entries of the map to that field.
+    const optionalFieldSet = new Set(optionalFields);
+    const hasDefault = (f: Field): boolean => f === catchAll || optionalFieldSet.has(f);
+    const catchAllName = catchAll ? domainFieldName(catchAll).toLowerCase() : undefined;
+    // The generated catch-all always has a default. A baseline that says
+    // otherwise is not of this emitter, and it must not move the field into
+    // the group without defaults: a dataclass does not accept that order.
+    const baselineParams = baselineConstructorParams(ctx, modelClassName)?.map((param) =>
+      param.name.toLowerCase() === catchAllName ? { ...param, optional: true } : param,
+    );
+    const declared = preserveConstructorOrder(
+      [...requiredFields, ...optionalFields, ...(catchAll ? [catchAll] : [])],
+      baselineParams,
+      { name: domainFieldName, hasDefault, defaultsLast: true },
+    );
 
-    for (const field of optionalFields) {
+    for (const field of declared.fields) {
       // DOMAIN identifier: the dataclass attribute name (honors `domainName`).
       const pyFieldName = domainFieldName(field);
+      if (field === catchAll) {
+        const valueType = (catchAll.type as { valueType: any }).valueType;
+        const pyType = rewriteDiscriminatorType(`Dict[str, ${resolveModelFieldType(valueType)}]`);
+        lines.push(`    ${pyFieldName}: ${pyType} = dataclasses.field(default_factory=dict)`);
+        const text =
+          namedFields.length === 0
+            ? 'The entries of the object, keyed as the API returns them.'
+            : 'The entries of the object that no named field holds, keyed as the API returns them.';
+        lines.push(`    """${pythonDocstring(text)}"""`);
+        continue;
+      }
+      if (!optionalFieldSet.has(field)) {
+        const pyType = rewriteDiscriminatorType(resolveModelFieldType(field.type));
+        if (field.description || field.deprecated) {
+          const parts: string[] = [];
+          if (field.description) parts.push(field.description);
+          if (field.deprecated) parts.push('.. deprecated:: This field is deprecated.');
+          lines.push(`    ${pyFieldName}: ${pyType}`);
+          lines.push(`    """${pythonDocstring(parts.join('\n\n    '))}"""`);
+        } else {
+          lines.push(`    ${pyFieldName}: ${pyType}`);
+        }
+        continue;
+      }
       const innerType =
         field.type.kind === 'nullable' ? resolveModelFieldType(field.type.inner) : resolveModelFieldType(field.type);
       const pyType = `Optional[${rewriteDiscriminatorType(innerType)}]`;
+      const defaultValue = declared.withoutDefault.has(field) ? '' : ' = None';
       if (field.description || field.deprecated) {
         const parts: string[] = [];
         if (field.description) parts.push(field.description);
         if (field.deprecated) parts.push('.. deprecated:: This field is deprecated.');
-        lines.push(`    ${pyFieldName}: ${pyType} = None`);
+        lines.push(`    ${pyFieldName}: ${pyType}${defaultValue}`);
         lines.push(`    """${pythonDocstring(parts.join('\n\n    '))}"""`);
       } else {
-        lines.push(`    ${pyFieldName}: ${pyType} = None`);
+        lines.push(`    ${pyFieldName}: ${pyType}${defaultValue}`);
       }
-    }
-
-    if (catchAll) {
-      const valueType = (catchAll.type as { valueType: any }).valueType;
-      const pyType = rewriteDiscriminatorType(`Dict[str, ${resolveModelFieldType(valueType)}]`);
-      lines.push(`    ${domainFieldName(catchAll)}: ${pyType} = dataclasses.field(default_factory=dict)`);
-      const text =
-        namedFields.length === 0
-          ? 'The entries of the object, keyed as the API returns them.'
-          : 'The entries of the object that no named field holds, keyed as the API returns them.';
-      lines.push(`    """${pythonDocstring(text)}"""`);
     }
 
     // from_dict class method
