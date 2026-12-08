@@ -55,6 +55,7 @@ import { resolveRequestBodyModel } from '../shared/request-body.js';
 import { baselineMethodParams, preserveParameterOrder } from '../shared/baseline-params.js';
 import type { ApiParam } from '@workos/oagen/compat';
 import { operationDoc } from '../shared/operation-doc.js';
+import { mountTargetDescription } from '../shared/mount-docs.js';
 
 const KOTLIN_SRC_PREFIX = 'src/main/kotlin/';
 
@@ -250,7 +251,7 @@ function generateApiClass(
   lines.push('');
   for (const line of sealedLines) lines.push(line);
 
-  const serviceDescription = resolveServiceDescription(ctx, mountName, operations);
+  const serviceDescription = resolveServiceDescription(ctx, mountName);
   // Every blocking method on this class also has a `suspend` overload — the
   // suspend variant delegates to the blocking one via
   // `withContext(Dispatchers.IO)` and is safe to call from any coroutine
@@ -296,17 +297,19 @@ function findService(ctx: EmitterContext, op: Operation): Service | undefined {
 }
 
 /**
- * Resolve a human-friendly description for a generated API class. Walks the
- * operations in the mount group, picks the first service whose description
- * is populated, and falls back to `null` when nothing meaningful is
- * available (the caller uses a generic fallback).
+ * The description of a generated API class: the text that the document gives
+ * for the mount target (see `mountTargetDescription`). `null` when the
+ * document gives none, and the caller then prints the generic heading.
+ *
+ * The description of the first operation's service is not used. The Pipes
+ * class got the heading "Manage organizations." that way.
+ *
+ * The services are those of the mount group (`groupByMount`), as in the other
+ * emitters that print a heading.
  */
-function resolveServiceDescription(ctx: EmitterContext, _mountName: string, operations: Operation[]): string | null {
-  for (const op of operations) {
-    const svc = findService(ctx, op);
-    if (svc?.description?.trim()) return svc.description;
-  }
-  return null;
+function resolveServiceDescription(ctx: EmitterContext, mountName: string): string | null {
+  const services = (ctx.resolvedOperations ?? []).filter((r) => r.mountOn === mountName).map((r) => r.service);
+  return mountTargetDescription(ctx, mountName, services) ?? null;
 }
 
 /**
