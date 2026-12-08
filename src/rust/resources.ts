@@ -1143,6 +1143,10 @@ function renderAutoPagingMethod(
 
   const cursorField = fieldName(cursorParam);
   const dataAccessor = fieldName(dataPath);
+  // A caller-supplied opposite cursor (`before` when paging on `after`) only
+  // applies to the first page; replaying it next to the new cursor asks the
+  // API for a conflicting window.
+  const oppositeCursor = oppositeCursorParam(op, resolved, cursorParam);
 
   // Path args are taken by owned `String` so the returned stream borrows
   // nothing but `&self`.
@@ -1161,7 +1165,14 @@ function renderAutoPagingMethod(
   sig.push('    ///     .try_collect()');
   sig.push('    ///     .await?;');
   sig.push('    /// ```');
+  // The closure assigns the cursor fields of the params struct. rustc lints an
+  // assignment to a `#[deprecated]` field, and `cargo clippy -D warnings` then
+  // fails the SDK build.
+  const assignsDeprecatedField = [cursorParam, oppositeCursor].some(
+    (name) => name !== null && op.queryParams.some((p) => p.name === name && p.deprecated),
+  );
   if (op.deprecated) sig.push(...deprecatedDelegatorAttrs(op));
+  else if (assignsDeprecatedField) sig.push('    #[allow(deprecated)]');
 
   const argsAll = ['&self', ...pathArgList, `params: ${paramsType}`];
   const optsSig = `    pub fn ${method}_auto_paging(${argsAll.join(', ')}) -> impl futures_util::Stream<Item = Result<${itemType}, Error>> + '_ {`;
@@ -1179,7 +1190,12 @@ function renderAutoPagingMethod(
   sig.push('        crate::pagination::auto_paginate_pages(move |after| {');
   for (const n of pathArgNames) sig.push(`            let ${n} = ${n}.clone();`);
   sig.push('            let mut params = params.clone();');
-  sig.push(`            params.${cursorField} = after;`);
+  // The runtime gives `None` on the first call. The params of the caller go
+  // out unchanged then, so a cursor that the caller set selects the first page.
+  sig.push('            if after.is_some() {');
+  if (oppositeCursor) sig.push(`                params.${fieldName(oppositeCursor)} = None;`);
+  sig.push(`                params.${cursorField} = after;`);
+  sig.push('            }');
   sig.push('            async move {');
   const callArgs = [...pathArgNames.map((n) => `&${n}`), 'params'].join(', ');
   sig.push(`                let page = self.${method}(${callArgs}).await?;`);
@@ -1189,6 +1205,22 @@ function renderAutoPagingMethod(
   sig.push('    }');
 
   return sig.join('\n');
+}
+
+/**
+ * The optional query param that pages in the opposite direction of `cursorParam`
+ * (`before` for `after` and vice versa), or null when the operation has none.
+ */
+function oppositeCursorParam(op: Operation, resolved: ResolvedOperation, cursorParam: string): string | null {
+  const opposite = cursorParam === 'after' ? 'before' : cursorParam === 'before' ? 'after' : null;
+  if (!opposite) return null;
+  // Same exclusions as `planParamsStruct`: hidden or grouped params have no field.
+  if (Object.keys(resolved.defaults ?? {}).includes(opposite)) return null;
+  if ((resolved.inferFromClient ?? []).includes(opposite)) return null;
+  for (const group of op.parameterGroups ?? []) {
+    if (group.variants.some((v) => v.parameters.some((p) => p.name === opposite))) return null;
+  }
+  return op.queryParams.some((p) => p.name === opposite && !p.required) ? opposite : null;
 }
 
 /** One field of a wrapper method's params struct. */

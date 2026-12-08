@@ -441,9 +441,17 @@ function renderAutoPagingMethod(
   const sigParams = passthrough.map((p) => `        ${p.name}: ${p.type}${p.optional ? ' = nil' : ''}`);
   sigParams.push('        requestOptions: RequestOptions? = nil');
 
-  const callArgs = orderMethodParams(auto.params).map((p) =>
-    p === auto.cursorParam ? `${p.name}: cursor` : `${p.name}: ${p.name}`,
-  );
+  // A caller-supplied opposite cursor (`before` when paging on `after`) only
+  // applies to the first page; replaying it next to the new cursor asks the
+  // API for a conflicting window.
+  const oppositeWire = auto.cursorWire === 'after' ? 'before' : auto.cursorWire === 'before' ? 'after' : null;
+  const callArgs = orderMethodParams(auto.params).map((p) => {
+    if (p === auto.cursorParam) return `${p.name}: cursor`;
+    if (p.kind === 'query' && p.wire === oppositeWire && p.optional) {
+      return `${p.name}: cursor == nil ? ${p.name} : nil`;
+    }
+    return `${p.name}: ${p.name}`;
+  });
   callArgs.push('requestOptions: requestOptions');
 
   const lines: string[] = [];

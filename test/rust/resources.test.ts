@@ -925,6 +925,166 @@ describe('rust/resources', () => {
     expect(f.content).toContain('page.list_metadata.before');
   });
 
+  it('drops the caller-supplied before cursor once auto-paging advances on after', () => {
+    const services: Service[] = [
+      {
+        name: 'Widgets',
+        operations: [
+          {
+            name: 'listWidgets',
+            httpMethod: 'get',
+            path: '/widgets',
+            pathParams: [],
+            queryParams: [
+              {
+                name: 'before',
+                type: { kind: 'primitive', type: 'string' },
+                required: false,
+              },
+              {
+                name: 'after',
+                type: { kind: 'primitive', type: 'string' },
+                required: false,
+              },
+              {
+                name: 'limit',
+                type: { kind: 'primitive', type: 'integer' },
+                required: false,
+              },
+            ],
+            headerParams: [],
+            response: { kind: 'model', name: 'WidgetList' },
+            errors: [],
+            injectIdempotencyKey: false,
+            pagination: {
+              strategy: 'cursor',
+              param: 'after',
+              itemType: { kind: 'model', name: 'WidgetList' },
+            },
+          },
+        ],
+      },
+    ];
+    const baseCtx = ctxWithResolved(services);
+    const ctx: EmitterContext = {
+      ...baseCtx,
+      spec: {
+        ...baseCtx.spec,
+        models: [
+          {
+            name: 'WidgetList',
+            fields: [
+              {
+                name: 'data',
+                type: {
+                  kind: 'array',
+                  items: { kind: 'model', name: 'Widget' },
+                },
+                required: true,
+              },
+              {
+                name: 'list_metadata',
+                type: { kind: 'model', name: 'WidgetListListMetadata' },
+                required: true,
+              },
+            ],
+          },
+          {
+            name: 'WidgetListListMetadata',
+            fields: [
+              {
+                name: 'before',
+                type: { kind: 'primitive', type: 'string' },
+                required: false,
+              },
+              {
+                name: 'after',
+                type: { kind: 'primitive', type: 'string' },
+                required: false,
+              },
+            ],
+          },
+          { name: 'Widget', fields: [] },
+        ],
+      },
+    };
+    const f = generateResources(services, ctx, new UnionRegistry()).find((x) => x.path === 'src/resources/widgets.rs')!;
+    // `before` only applies to the first page (`after` is None there); a
+    // follow-up page that replays it next to the new `after` cursor asks the
+    // API for a conflicting window.
+    expect(f.content).toContain(
+      '            if after.is_some() {\n                params.before = None;\n                params.after = after;\n            }',
+    );
+    // The first call gets `None`. An assignment outside the guard would erase
+    // the `after` that the caller set, and the stream would start at the top.
+    expect(f.content).not.toContain('\n            params.after = after;');
+    // No cursor field is deprecated, so the method needs no lint attribute.
+    expect(f.content).not.toContain('#[allow(deprecated)]\n    pub fn list_widgets_auto_paging(');
+  });
+
+  it('allows the assignment to a deprecated cursor field in a method that is not deprecated', () => {
+    // `renderParamsStruct` marks the field `#[deprecated]`. rustc lints the
+    // `params.<field> = …` assignment in the closure, and the SDK's
+    // `cargo clippy -D warnings` fails the build on it.
+    const listWidgets = (deprecatedParam: 'before' | 'after'): Service[] => [
+      {
+        name: 'Widgets',
+        operations: [
+          {
+            name: 'listWidgets',
+            httpMethod: 'get',
+            path: '/widgets',
+            pathParams: [],
+            queryParams: (['before', 'after'] as const).map((name) => ({
+              name,
+              type: { kind: 'primitive', type: 'string' },
+              required: false,
+              ...(name === deprecatedParam ? { deprecated: true } : {}),
+            })),
+            headerParams: [],
+            response: { kind: 'model', name: 'WidgetList' },
+            errors: [],
+            injectIdempotencyKey: false,
+            pagination: { strategy: 'cursor', param: 'after', itemType: { kind: 'model', name: 'WidgetList' } },
+          },
+        ],
+      },
+    ];
+    for (const deprecatedParam of ['before', 'after'] as const) {
+      const services = listWidgets(deprecatedParam);
+      const baseCtx = ctxWithResolved(services);
+      const ctx: EmitterContext = {
+        ...baseCtx,
+        spec: {
+          ...baseCtx.spec,
+          models: [
+            {
+              name: 'WidgetList',
+              fields: [
+                { name: 'data', type: { kind: 'array', items: { kind: 'model', name: 'Widget' } }, required: true },
+                { name: 'list_metadata', type: { kind: 'model', name: 'WidgetListListMetadata' }, required: true },
+              ],
+            },
+            {
+              name: 'WidgetListListMetadata',
+              fields: [{ name: 'after', type: { kind: 'primitive', type: 'string' }, required: false }],
+            },
+            { name: 'Widget', fields: [] },
+          ],
+        },
+      };
+      const f = generateResources(services, ctx, new UnionRegistry()).find(
+        (x) => x.path === 'src/resources/widgets.rs',
+      )!;
+      expect(f.content).toMatch(
+        new RegExp(`    #\\[deprecated\\(note = "[^"\\n]*"\\)\\]\\n    pub ${deprecatedParam}: Option<String>,`),
+      );
+      // The method itself is not deprecated: it gets the lint attribute alone.
+      expect(f.content).toContain('    /// ```\n    #[allow(deprecated)]\n    pub fn list_widgets_auto_paging(');
+      expect(f.content).not.toMatch(/#\[deprecated[^\n]*\n(\s*#\[allow\(deprecated\)\]\n)?\s*pub (async )?fn /);
+    }
+  });
+
   it('allows the deprecated sibling call inside deprecated delegating methods', () => {
     // `list_widgets` calls `list_widgets_with_options` and `list_widgets_auto_paging`
     // calls `list_widgets`. rustc lints those calls even inside a `#[deprecated]`
@@ -1152,6 +1312,48 @@ describe('rust/resources', () => {
     // Page<T> carries `data` + `list_metadata.after`, so auto-paging works too.
     expect(f.content).toContain('list_memberships_auto_paging');
     expect(f.content).toContain('Ok((page.data, page.list_metadata.after))');
+  });
+
+  it('keeps the caller-supplied cursor on the first auto-paging request', () => {
+    // The runtime calls the closure with `None` first. An unconditional
+    // `params.after = after` erased the `after` that the caller set, so the
+    // stream started at the top of the list.
+    const services: Service[] = [
+      {
+        name: 'Memberships',
+        operations: [
+          {
+            name: 'listMemberships',
+            httpMethod: 'get',
+            path: '/memberships',
+            pathParams: [],
+            queryParams: [{ name: 'after', type: { kind: 'primitive', type: 'string' }, required: false }],
+            headerParams: [],
+            response: { kind: 'array', items: { kind: 'model', name: 'Membership' } },
+            errors: [],
+            injectIdempotencyKey: false,
+            pagination: {
+              strategy: 'cursor',
+              param: 'after',
+              dataPath: 'data',
+              itemType: { kind: 'model', name: 'Membership' },
+            },
+          },
+        ],
+      },
+    ];
+    const baseCtx = ctxWithResolved(services);
+    const ctx: EmitterContext = {
+      ...baseCtx,
+      spec: { ...baseCtx.spec, models: [{ name: 'Membership', fields: [] }] },
+    };
+    const f = generateResources(services, ctx, new UnionRegistry()).find(
+      (x) => x.path === 'src/resources/memberships.rs',
+    )!;
+    // The operation has no `before`, so the guard holds the cursor alone.
+    expect(f.content).toContain(
+      '            let mut params = params.clone();\n            if after.is_some() {\n                params.after = after;\n            }\n            async move {',
+    );
   });
 
   it('keeps Vec<T> for true bare-array responses without an envelope', () => {
