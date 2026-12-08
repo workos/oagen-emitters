@@ -90,6 +90,7 @@ import { mountTargetDescription } from '../shared/mount-docs.js';
 import { buildNodePathExpression } from './path-expression.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { isNodeOwnedService, operationOverrideFor, planOperationFor } from './options.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 /**
  * Check whether the baseline (hand-written) class has a constructor compatible
@@ -470,6 +471,33 @@ function unionEntityType(modelNames: string[], ctx: EmitterContext): string {
 /** HTTP methods that require a body argument even when the spec has no request body. */
 function httpMethodNeedsBody(method: string): boolean {
   return method === 'post' || method === 'put' || method === 'patch';
+}
+
+/**
+ * The client helper that reads the response of a request with no body.
+ * `WorkOS.delete()` resolves when the response arrives and does not read the
+ * body, so a DELETE that returns a model calls `WorkOS.deleteWithResponse()`.
+ * Each other verb has one helper, and that helper reads the body.
+ */
+function responseHelper(op: Operation): string {
+  return op.httpMethod === 'delete' ? 'deleteWithResponse' : op.httpMethod;
+}
+
+/**
+ * Stop the generation for a DELETE operation that has a request body and a
+ * response body. workos-node has no helper that sends the first and reads the
+ * second: `WorkOS.deleteWithBody()` returns nothing, and
+ * `WorkOS.deleteWithResponse()` sends no body. Code that calls one of the two
+ * would not compile, or would drop the response without a sign.
+ */
+export function assertDeleteResponseIsSupported(op: Operation, plan: OperationPlan): void {
+  if (!plan.isDelete || !plan.hasBody || !plan.isModelResponse) return;
+  throw new Error(
+    `node DELETE ${op.path} (${op.name}): the operation has a request body and a response body ` +
+      `(${plan.responseModelName}), and workos-node has no helper that sends the first and reads the second. ` +
+      '`WorkOS.deleteWithBody()` returns nothing, and `WorkOS.deleteWithResponse()` sends no body. ' +
+      'Add a helper for this case to workos-node, then call it from the Node emitter.',
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1334,9 +1362,17 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
           lines.push('');
         }
       }
-    } else if (!optionInfo && !plan.isPaginated && !plan.hasBody && !plan.isDelete && op.queryParams.length > 0) {
+    } else if (
+      !optionInfo &&
+      !plan.isPaginated &&
+      !plan.hasBody &&
+      !isDeleteWithoutResponse(plan) &&
+      op.queryParams.length > 0
+    ) {
       // Non-paginated GET or void methods with query params get a typed options interface
-      // instead of falling back to Record<string, unknown>.
+      // instead of falling back to Record<string, unknown>. A DELETE that
+      // returns nothing takes path parameters only (renderDeleteMethod); a
+      // DELETE that returns a model renders as a GET does, options included.
       // Filter out hidden params (defaults and inferFromClient fields)
       const resolved = lookupResolved(op, resolvedLookup);
       const opHiddenParams = new Set<string>([
@@ -1457,6 +1493,8 @@ function renderMethod(
   specEnumNames?: Set<string>,
   resolvedOp?: ResolvedOperation,
 ): string[] {
+  assertDeleteResponseIsSupported(op, plan);
+
   const lines: string[] = [];
   const responseModel = plan.responseModelName ? resolveInterfaceName(plan.responseModelName, ctx) : null;
 
@@ -1500,7 +1538,7 @@ function renderMethod(
     if (plan.isPaginated) actualParams.add('options');
     // renderGetMethod/renderVoidMethod add options when there are visible non-paginated query params
     const visibleQueryCount = op.queryParams.filter((q) => !hiddenParams.has(q.name)).length;
-    if (!plan.isPaginated && visibleQueryCount > 0 && !plan.isDelete) {
+    if (!plan.isPaginated && visibleQueryCount > 0 && !isDeleteWithoutResponse(plan)) {
       actualParams.add('options');
     }
     validParamNames = actualParams;
@@ -1777,13 +1815,15 @@ function renderMethod(
   } else if (plan.isPaginated && plan.hasBody && responseModel) {
     // Non-GET paginated operation (e.g., PUT with list response) — treat as body method
     renderBodyMethod(lines, op, plan, method, responseModel, pathStr, ctx, specEnumNames);
-  } else if (plan.isDelete && plan.hasBody) {
+  } else if (isDeleteWithoutResponse(plan) && plan.hasBody) {
     renderDeleteWithBodyMethod(lines, op, plan, method, pathStr, ctx, specEnumNames);
-  } else if (plan.isDelete) {
+  } else if (isDeleteWithoutResponse(plan)) {
     renderDeleteMethod(lines, op, plan, method, pathStr, specEnumNames);
   } else if (plan.hasBody && responseModel) {
     renderBodyMethod(lines, op, plan, method, responseModel, pathStr, ctx, specEnumNames);
   } else if (responseModel) {
+    // A DELETE that declares a response model comes here, and returns that
+    // model as a GET does.
     renderGetMethod(lines, op, plan, method, responseModel, pathStr, specEnumNames, resolvedOp);
   } else {
     renderVoidMethod(lines, op, plan, method, pathStr, ctx, specEnumNames, resolvedOp);
@@ -1828,9 +1868,12 @@ function renderOptionsObjectMethod(
     visibleQueryParams.length > 0 ||
     Object.keys(getOpDefaults(resolvedOp)).length > 0 ||
     getOpInferFromClient(resolvedOp).length > 0;
-  const queryOptionsArg = hasQuery
-    ? `, { query: ${renderQueryExprWithOptions(visibleQueryParams, optionParam.optional, resolvedOp)} }`
-    : '';
+  const queryExpr = hasQuery ? renderQueryExprWithOptions(visibleQueryParams, optionParam.optional, resolvedOp) : null;
+  const queryOptionsArg = queryExpr ? `, { query: ${queryExpr} }` : '';
+  // `WorkOS.deleteWithResponse(path, query)` takes the query record itself.
+  // Each other verb takes an options object that holds the record under
+  // `query`.
+  const deleteQueryArg = queryExpr ? `, ${queryExpr}` : '';
 
   if (plan.isPaginated && op.pagination && op.httpMethod === 'get') {
     let itemRawName = op.pagination.itemType.kind === 'model' ? op.pagination.itemType.name : null;
@@ -1888,7 +1931,9 @@ function renderOptionsObjectMethod(
     return true;
   }
 
-  if (plan.isDelete && !plan.hasBody) {
+  // A DELETE that declares a response model does not stop here: it falls
+  // through to the response-model branch below and returns that model.
+  if (isDeleteWithoutResponse(plan) && !plan.hasBody) {
     lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): Promise<void> {`);
     renderOptionsObjectDestructure(lines, pathBindings);
     lines.push(`    await this.workos.delete(${pathStr}${queryOptionsArg});`);
@@ -1917,7 +1962,7 @@ function renderOptionsObjectMethod(
       entityType = requestType;
     }
 
-    if (plan.isDelete) {
+    if (isDeleteWithoutResponse(plan)) {
       lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): Promise<void> {`);
       renderOptionsObjectDestructure(lines, [...pathBindings, ...queryBindings], 'payload');
       const bodyParam = renderOptionsObjectBodyFieldMap(lines, bodyFieldMap);
@@ -1980,9 +2025,8 @@ function renderOptionsObjectMethod(
     // the client signature is `post(path, entity, options?)`, so a body-less
     // call must still pass `{}` or the generated code fails with TS2554.
     const emptyBodyArg = httpMethodNeedsBody(op.httpMethod) ? ', {}' : '';
-    lines.push(
-      `    const { data } = await this.workos.${op.httpMethod}<${wireType}>(${pathStr}${emptyBodyArg}${queryOptionsArg});`,
-    );
+    const requestArgs = plan.isDelete ? deleteQueryArg : `${emptyBodyArg}${queryOptionsArg}`;
+    lines.push(`    const { data } = await this.workos.${responseHelper(op)}<${wireType}>(${pathStr}${requestArgs});`);
     if (override?.returnExpression) {
       lines.push(`    const result = ${returnExpr};`);
       lines.push(`    return ${override.returnExpression};`);
@@ -2350,23 +2394,34 @@ function renderGetMethod(
         queryParts.push(`${field}: ${clientFieldExpression(field)}`);
       }
 
-      lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}>(${pathStr}, {`);
-      lines.push(`      query: { ${queryParts.join(', ')} },`);
-      lines.push('    });');
+      pushQueryCall(lines, op, wireType, pathStr, `{ ${queryParts.join(', ')} }`);
     } else {
-      const queryExpr = renderQueryExpr(visibleQueryParams);
-      lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}>(${pathStr}, {`);
-      lines.push(`      query: ${queryExpr},`);
-      lines.push('    });');
+      pushQueryCall(lines, op, wireType, pathStr, renderQueryExpr(visibleQueryParams));
     }
   } else if (httpMethodNeedsBody(op.httpMethod)) {
     // PUT/PATCH/POST require a body argument even when the spec has no request body
     lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}>(${pathStr}, {});`);
   } else {
-    lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}>(${pathStr});`);
+    lines.push(`    const { data } = await this.workos.${responseHelper(op)}<${wireType}>(${pathStr});`);
   }
   lines.push(`    return ${returnExpr};`);
   lines.push('  }');
+}
+
+/**
+ * A call that sends a query and no body, and reads the response.
+ * `WorkOS.deleteWithResponse(path, query)` takes the query record itself. Each
+ * other verb takes an options object that holds the record under `query`.
+ */
+function pushQueryCall(lines: string[], op: Operation, wireType: string, pathStr: string, queryExpr: string): void {
+  const callee = `const { data } = await this.workos.${responseHelper(op)}<${wireType}>`;
+  if (op.httpMethod === 'delete') {
+    lines.push(`    ${callee}(${pathStr}, ${queryExpr});`);
+    return;
+  }
+  lines.push(`    ${callee}(${pathStr}, {`);
+  lines.push(`      query: ${queryExpr},`);
+  lines.push('    });');
 }
 
 /** Convert a JS value to a TypeScript literal. */
