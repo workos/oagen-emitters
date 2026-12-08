@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.1](https://github.com/workos/oagen-emitters/compare/v0.27.0...v0.27.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* take the heading of a class from the tag with its name ([#344](https://github.com/workos/oagen-emitters/issues/344)) ([0124035](https://github.com/workos/oagen-emitters/commit/01240359774fbdc77bafab625291c9c7a0bf115b))
+
 ## [0.27.0](https://github.com/workos/oagen-emitters/compare/v0.26.0...v0.27.0) (2026-12-08)
 
 
