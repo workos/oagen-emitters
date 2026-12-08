@@ -50,6 +50,7 @@ import { generateWrapperMethods } from './wrappers.js';
 import { resolveRequestBodyModel } from '../shared/request-body.js';
 import { bearerOverrideScheme } from '../shared/security.js';
 import { operationDoc } from '../shared/operation-doc.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 /**
  * Return path params sorted by their first occurrence in the URL template.
@@ -822,7 +823,12 @@ function generateMethod(
 ): string {
   const lines: string[] = [];
   const isPaginated = plan.isPaginated;
+  // `isDelete` is the HTTP method: it says where parameter groups go. Whether
+  // the method returns a value is a different question. A DELETE operation
+  // that declares a response body returns that model, as a GET does.
   const isDelete = plan.isDelete;
+  const deleteWithoutResponse = isDeleteWithoutResponse(plan);
+  const deleteWithResponse = isDelete && !deleteWithoutResponse;
   const hasBody = plan.hasBody && op.requestBody;
   const hasGroups = (op.parameterGroups?.length ?? 0) > 0;
   const optionsParam = planOptionsParam(op, mountName, methodStem, ctx, resolvedOp);
@@ -844,7 +850,7 @@ function generateMethod(
   } else if (isPaginated && op.pagination) {
     const itemType = resolveListItemType(op.pagination.itemType, ctx);
     returnType = `Task<WorkOSList<${itemType}>>`;
-  } else if (isDelete) {
+  } else if (deleteWithoutResponse) {
     returnType = 'Task';
   } else if (plan.responseModelName) {
     const respType = modelClassName(resolveModelName(plan.responseModelName));
@@ -927,8 +933,12 @@ function generateMethod(
   // URL-builders, bearer-override operations, and operations with parameter
   // groups keep the inlined WorkOSRequest form because the Service helpers
   // don't expose BuildRequestUri, AccessToken configuration, or manual
-  // query param injection. Everything else uses the helper one-liners.
-  const needsInlineRequest = isUrlBuilder || (hasBearerOverride && !!bearerParamName) || hasGroups;
+  // query param injection. A DELETE operation that returns a model keeps it
+  // too: the hand-maintained Service has no generic DeleteAsync<T>, only a
+  // DeleteAsync that discards the response. Everything else uses the helper
+  // one-liners.
+  const needsInlineRequest =
+    isUrlBuilder || (hasBearerOverride && !!bearerParamName) || hasGroups || deleteWithResponse;
   const optionsArg = optionsClass ? 'options' : 'null';
 
   if (needsInlineRequest) {
@@ -966,7 +976,7 @@ function generateMethod(
     } else {
       lines.push('            await this.Client.MakeRawAPIRequest(request, cancellationToken);');
     }
-  } else if (isDelete) {
+  } else if (deleteWithoutResponse) {
     // See hasCapturingDeleteAsync in generateServiceFile. A null argument is
     // captured by any two-leading-parameter DeleteAsync in the class; a typed
     // options argument only by this method itself (no other DeleteAsync can
