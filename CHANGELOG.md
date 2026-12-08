@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.27.0](https://github.com/workos/oagen-emitters/compare/v0.26.0...v0.27.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **go:** emit sealed wrappers for discriminated unions ([#224](https://github.com/workos/oagen-emitters/issues/224))
+
+### Features
+
+* **go:** emit sealed wrappers for discriminated unions ([#224](https://github.com/workos/oagen-emitters/issues/224)) ([89def14](https://github.com/workos/oagen-emitters/commit/89def147d0e556b1fa4a72a3a2dee35bd8126f49))
+
+
+### Bug Fixes
+
+* **ios:** drop the existence-only resourceIsReachable test ([#342](https://github.com/workos/oagen-emitters/issues/342)) ([88f6c11](https://github.com/workos/oagen-emitters/commit/88f6c119428f67948e67d8d766dbb9b32b1ba70a))
+
 ## [0.26.0](https://github.com/workos/oagen-emitters/compare/v0.25.14...v0.26.0) (2026-12-08)
 
 
