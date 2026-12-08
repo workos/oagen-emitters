@@ -8,7 +8,8 @@ export interface FlattenOptions {
 
 /**
  * Flatten field-level discriminated unions into a single superset model for
- * the flat-emit languages (Go, Kotlin, Node) that have no native sum type.
+ * the flat-emit languages (Go, Kotlin, Node, iOS, Android) that have no native
+ * sum type.
  *
  * Background: a property like `ApiKey.owner` is a discriminated `oneOf` whose
  * variants are inline objects — `{ type: 'organization', id }` and
@@ -144,6 +145,11 @@ export function flattenDiscriminatedUnionFields(models: Model[], options: Flatte
  *   variant's constant. (Flat-emit type maps collapse a single-typed literal
  *   union to a plain string, so this is a no-op for Go/Kotlin and a precise
  *   `'organization' | 'user'` for Node.)
+ * - A field whose type differs across variants (`value` as `boolean`, `string`
+ *   or `number`, keyed on `value_type`) takes the union of those types. One
+ *   flat model has one field for it, so that union is its exact type; each
+ *   emitter writes it as it writes any untagged union (`boolean | string |
+ *   number` in Node, the open type elsewhere). No variant's value is lost.
  * - Field order follows the first variant, then newly-seen fields from later
  *   variants.
  */
@@ -153,22 +159,18 @@ function mergeVariantFields(variants: Model[], discriminatorProp: string): Field
   const defByName = new Map<string, Field>();
   const presence = new Map<string, number>();
   const requiredCount = new Map<string, number>();
+  // Every distinct type a field has across the variants, in first-seen order.
+  const typesByName = new Map<string, TypeRef[]>();
 
   for (const variant of variants) {
     for (const field of variant.fields) {
-      const seen = defByName.get(field.name);
-      if (!seen) {
+      const types = typesByName.get(field.name);
+      if (!types) {
         defByName.set(field.name, field);
         order.push(field.name);
-      } else if (field.name !== discriminatorProp && !sameTypeRef(seen.type, field.type)) {
-        // Only the first-seen definition is kept, so a shared field whose type
-        // differs across variants would be merged with the wrong type for the
-        // other variants. The discriminator is exempt (it is widened below).
-        throw new Error(
-          `flattenDiscriminatedUnionFields: field "${field.name}" has conflicting types across variants ` +
-            'of a discriminated union; a flat superset model cannot represent both. Align the field type ' +
-            'across variants in the spec.',
-        );
+        typesByName.set(field.name, [field.type]);
+      } else if (!types.some((t) => sameTypeRef(t, field.type))) {
+        types.push(field.type);
       }
       presence.set(field.name, (presence.get(field.name) ?? 0) + 1);
       if (field.required) requiredCount.set(field.name, (requiredCount.get(field.name) ?? 0) + 1);
@@ -187,8 +189,34 @@ function mergeVariantFields(variants: Model[], discriminatorProp: string): Field
     }
 
     const required = presence.get(name) === total && requiredCount.get(name) === total;
+    const types = typesByName.get(name)!;
+    if (types.length > 1) return { ...def, type: unionOfTypes(types), required };
     return required === def.required ? def : { ...def, required };
   });
+}
+
+/**
+ * The one type that admits every given type: their untagged union. A nullable
+ * member makes the whole union nullable, and an untagged union member
+ * contributes its own variants, so the result never nests.
+ */
+function unionOfTypes(types: TypeRef[]): TypeRef {
+  let nullable = false;
+  const variants: TypeRef[] = [];
+  const add = (type: TypeRef): void => {
+    if (type.kind === 'nullable') {
+      nullable = true;
+      add(type.inner);
+    } else if (type.kind === 'union' && !type.discriminator && type.compositionKind !== 'allOf') {
+      for (const variant of type.variants) add(variant);
+    } else if (!variants.some((v) => sameTypeRef(v, type))) {
+      variants.push(type);
+    }
+  };
+  for (const type of types) add(type);
+
+  const inner: TypeRef = variants.length === 1 ? variants[0] : { kind: 'union', variants };
+  return nullable ? { kind: 'nullable', inner } : inner;
 }
 
 /** Structural equality of two TypeRefs (IR refs have a stable, deterministic shape). */

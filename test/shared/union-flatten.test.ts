@@ -155,12 +155,43 @@ describe('flattenDiscriminatedUnionFields', () => {
     expect(() => flattenDiscriminatedUnionFields(models)).toThrow(/first variant of two distinct/);
   });
 
-  it('throws when a field shared across variants has conflicting types', () => {
+  it('gives a field whose type differs across variants the union of those types', () => {
     const models = baseModels(ownerUnion());
     // Make `id` diverge: string on the org variant, number on the user variant.
     const user = models.find((m) => m.name === 'UserApiKeyOwner')!;
     user.fields = user.fields.map((f) => (f.name === 'id' ? { ...f, type: { kind: 'primitive', type: 'number' } } : f));
-    expect(() => flattenDiscriminatedUnionFields(models)).toThrow(/conflicting types/);
+    const out = flattenDiscriminatedUnionFields(models);
+    const id = out.find((m) => m.name === 'ApiKeyOwner')!.fields.find((f) => f.name === 'id')!;
+    // One flat model has one `id`, so its type is the union. A throw here
+    // stopped generation for every flat emitter (Node, Kotlin, iOS, Android).
+    expect(id.type).toEqual({
+      kind: 'union',
+      variants: [
+        { kind: 'primitive', type: 'string' },
+        { kind: 'primitive', type: 'number' },
+      ],
+    });
+    expect(id.required).toBe(true);
+  });
+
+  it('keeps a differing field nullable when one variant makes it nullable', () => {
+    const models = baseModels(ownerUnion());
+    const user = models.find((m) => m.name === 'UserApiKeyOwner')!;
+    user.fields = user.fields.map((f) =>
+      f.name === 'id' ? { ...f, type: { kind: 'nullable', inner: { kind: 'primitive', type: 'number' } } } : f,
+    );
+    const out = flattenDiscriminatedUnionFields(models);
+    const id = out.find((m) => m.name === 'ApiKeyOwner')!.fields.find((f) => f.name === 'id')!;
+    expect(id.type).toEqual({
+      kind: 'nullable',
+      inner: {
+        kind: 'union',
+        variants: [
+          { kind: 'primitive', type: 'string' },
+          { kind: 'primitive', type: 'number' },
+        ],
+      },
+    });
   });
 
   it('does not mutate the input models', () => {
