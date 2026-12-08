@@ -1,4 +1,4 @@
-import type { Model, Field, EmitterContext, GeneratedFile } from '@workos/oagen';
+import type { Model, Field, TypeRef, EmitterContext, GeneratedFile } from '@workos/oagen';
 import {
   typeName,
   fileName,
@@ -8,8 +8,9 @@ import {
   primeReservedTypeNames,
   toCamelCase,
 } from './naming.js';
-import { fieldSwiftType } from './type-map.js';
+import { fieldSwiftType, mapTypeRef } from './type-map.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
+import { dedupedCatchAllField } from '../shared/model-utils.js';
 
 /**
  * Generate one Swift `Codable` struct file per IR model.
@@ -17,6 +18,10 @@ import { isModelInScope } from '../shared/resolved-ops.js';
  * Each struct gets: a doc comment, `public let` properties (camelCase), a
  * `public init` (required params first, optionals defaulted to `nil`), and a
  * `CodingKeys` enum mapping Swift properties to wire keys.
+ *
+ * A model with a catch-all `additionalProperties` map also gets a hand-rolled
+ * `init(from:)` and `encode(to:)`: the map has no wire key of its own, so the
+ * synthesized conformance cannot read or write it (see `renderCatchAllCoding`).
  *
  * Scoped (`--services`) runs leave out-of-scope model files untouched on disk.
  * Resources and tests are already scoped, so refreshing every model here would
@@ -83,6 +88,13 @@ function renderModel(model: Model): string {
     return lines.join('\n');
   }
 
+  // The catch-all `additionalProperties` map (oagen pushes it last) is no wire
+  // key: it holds every entry no named field claims. It stays a stored
+  // property and an initializer parameter, but it has no `CodingKeys` case.
+  const catchAllIr = dedupedCatchAllField(model, (f) => propertyName(f.domainName ?? f.name));
+  const catchAll = fields.find((f) => f.field === catchAllIr);
+  const named = fields.filter((f) => f !== catchAll);
+
   lines.push(`public struct ${name}: Codable, Sendable, Equatable {`);
 
   // Properties (in spec order for deterministic, readable output).
@@ -107,21 +119,102 @@ function renderModel(model: Model): string {
   }
   lines.push('    }');
 
-  // CodingKeys mapping Swift property -> wire key.
-  lines.push('');
-  lines.push('    private enum CodingKeys: String, CodingKey {');
-  for (const f of fields) {
-    const wire = f.field.name;
-    const plain = toCamelCase(f.field.domainName ?? f.field.name);
-    const caseId = escapeReserved(plain);
-    if (plain === wire) {
-      lines.push(`        case ${caseId}`);
-    } else {
-      lines.push(`        case ${caseId} = "${wire}"`);
+  // CodingKeys mapping Swift property -> wire key. A model that is only a
+  // catch-all map has no named key to declare.
+  if (named.length > 0) {
+    lines.push('');
+    lines.push('    private enum CodingKeys: String, CodingKey {');
+    for (const f of named) {
+      const wire = f.field.name;
+      const plain = toCamelCase(f.field.domainName ?? f.field.name);
+      const caseId = escapeReserved(plain);
+      if (plain === wire) {
+        lines.push(`        case ${caseId}`);
+      } else {
+        lines.push(`        case ${caseId} = "${wire}"`);
+      }
     }
+    lines.push('    }');
   }
-  lines.push('    }');
+
+  if (catchAll) lines.push(...renderCatchAllCoding(named, catchAll));
 
   lines.push('}');
   return lines.join('\n');
+}
+
+/** The `CodingKeys` case of a named field, escaped when it is a reserved word. */
+function codingKeyCase(f: RenderedField): string {
+  return escapeReserved(toCamelCase(f.field.domainName ?? f.field.name));
+}
+
+/**
+ * The `init(from:)` and `encode(to:)` of a model with a catch-all map.
+ *
+ * The named fields decode and encode through `CodingKeys` as the synthesized
+ * conformance does: `decode`/`encode` for a required field,
+ * `decodeIfPresent`/`encodeIfPresent` for an optional one. The catch-all then
+ * takes every key that `CodingKeys` does not declare, each value decoded as the
+ * map's value type, through the runtime's `DynamicCodingKey`
+ * (`Internal/RequestBody.swift`). `encode(to:)` writes the entries first, into
+ * the same top-level object, so a named field wins its own key.
+ *
+ * Property reads use `self.` and the local names are fixed, so a property named
+ * `container` or `entries` cannot shadow them.
+ */
+function renderCatchAllCoding(named: RenderedField[], catchAll: RenderedField): string[] {
+  const valueType = mapTypeRef((catchAll.field.type as { valueType: TypeRef }).valueType);
+  const docName = toCamelCase(catchAll.field.domainName ?? catchAll.field.name);
+  const hasNamed = named.length > 0;
+  const unclaimed = hasNamed ? ' where CodingKeys(stringValue: key.stringValue) == nil' : '';
+  const lines: string[] = [];
+
+  lines.push('');
+  if (hasNamed) {
+    lines.push('    /// Decodes the named fields, then every other key as an entry of');
+    lines.push(`    /// \`${docName}\`.`);
+  } else {
+    lines.push(`    /// Decodes every key as an entry of \`${docName}\`.`);
+  }
+  lines.push('    public init(from decoder: Decoder) throws {');
+  if (hasNamed) {
+    lines.push('        let container = try decoder.container(keyedBy: CodingKeys.self)');
+    for (const f of named) {
+      const key = `.${codingKeyCase(f)}`;
+      lines.push(
+        f.optional
+          ? `        self.${f.prop} = try container.decodeIfPresent(${f.type.slice(0, -1)}.self, forKey: ${key})`
+          : `        self.${f.prop} = try container.decode(${f.type}.self, forKey: ${key})`,
+      );
+    }
+  }
+  lines.push('        let entryContainer = try decoder.container(keyedBy: DynamicCodingKey.self)');
+  lines.push(`        var entries: [String: ${valueType}] = [:]`);
+  lines.push(`        for key in entryContainer.allKeys${unclaimed} {`);
+  lines.push(`            entries[key.stringValue] = try entryContainer.decode(${valueType}.self, forKey: key)`);
+  lines.push('        }');
+  lines.push(`        self.${catchAll.prop} = entries`);
+  lines.push('    }');
+
+  lines.push('');
+  if (hasNamed) {
+    lines.push(`    /// Encodes the entries of \`${docName}\` at the top level, then the`);
+    lines.push('    /// named fields, so a named field keeps its own key.');
+  } else {
+    lines.push(`    /// Encodes the entries of \`${docName}\` at the top level.`);
+  }
+  lines.push('    public func encode(to encoder: Encoder) throws {');
+  lines.push('        var entryContainer = encoder.container(keyedBy: DynamicCodingKey.self)');
+  lines.push(`        for (key, value) in self.${catchAll.prop}${catchAll.optional ? ' ?? [:]' : ''} {`);
+  lines.push('            try entryContainer.encode(value, forKey: DynamicCodingKey(stringValue: key))');
+  lines.push('        }');
+  if (hasNamed) {
+    lines.push('        var container = encoder.container(keyedBy: CodingKeys.self)');
+    for (const f of named) {
+      const method = f.optional ? 'encodeIfPresent' : 'encode';
+      lines.push(`        try container.${method}(self.${f.prop}, forKey: .${codingKeyCase(f)})`);
+    }
+  }
+  lines.push('    }');
+  return lines;
 }

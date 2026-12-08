@@ -1,13 +1,22 @@
-import type { Model, Field, EmitterContext, GeneratedFile } from '@workos/oagen';
+import type { Model, Field, TypeRef, EmitterContext, GeneratedFile } from '@workos/oagen';
 import { mapTypeRef, addNil } from './type-map.js';
 import { fullModuleName, moduleName, fileName, fieldName, escapeDoc, escapeString, nsPascal } from './naming.js';
 import { castExpr, dumpExpr, type CastNames } from './casting.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
-import { buildListScaffoldingSkip, getSyntheticEnums, isPartialListMetadataModel } from '../shared/model-utils.js';
+import {
+  buildListScaffoldingSkip,
+  dedupedCatchAllField,
+  getSyntheticEnums,
+  isPartialListMetadataModel,
+} from '../shared/model-utils.js';
 
 /**
  * Generate one Elixir module per IR model: `defstruct` + `@type t` +
  * `from_map/1` (wire → struct, recursive) + `to_map/1` (struct → wire).
+ *
+ * A model's catch-all `additionalProperties` map is the `:additional_properties`
+ * struct key, but it is no wire key: `from_map/1` fills it with every entry no
+ * named field claims and `to_map/1` writes its entries back at the top level.
  */
 export function generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
   const enumNames = new Set([...ctx.spec.enums.map((e) => e.name), ...getSyntheticEnums().map((e) => e.name)]);
@@ -32,8 +41,12 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   return files;
 }
 
-/** Required fields first (stable order within each partition). */
-function orderedFields(model: Model): Field[] {
+/**
+ * The fields of the emitted struct: required first (stable order within each
+ * partition), one per struct key. Exported so the fixture builder judges the
+ * sample key of the catch-all against the same fields the struct has.
+ */
+export function orderedFields(model: Model): Field[] {
   // Deduplicate fields that map to the same snake_case struct key (e.g. a spec
   // exposing both `created_at` and `createdAt`) — first occurrence in spec
   // order wins, matching the Python emitter. Elixir rejects duplicate
@@ -55,6 +68,10 @@ function renderModel(model: Model, ctx: EmitterContext, baseNames: CastNames): s
     typeParamNames: new Set((model.typeParams ?? []).map((p) => p.name)),
   };
   const fields = orderedFields(model);
+  // The catch-all `additionalProperties` map (oagen pushes it last) is no wire
+  // key: it holds every entry no named field claims.
+  const catchAll = dedupedCatchAllField(model, (f) => fieldName(f.name));
+  const named = fields.filter((f) => f !== catchAll);
   const lines: string[] = [];
 
   lines.push(`defmodule ${fullModuleName(ctx, model.name)} do`);
@@ -125,7 +142,10 @@ function renderModel(model: Model, ctx: EmitterContext, baseNames: CastNames): s
   lines.push('  def from_map(map) when is_map(map) do');
   lines.push('    %__MODULE__{');
   for (const field of fields) {
-    const expr = castExpr(field.type, `map["${escapeString(field.name)}"]`, ctx, names);
+    const expr =
+      field === catchAll
+        ? catchAllCastExpr(field, named, ctx, names)
+        : castExpr(field.type, `map["${escapeString(field.name)}"]`, ctx, names);
     lines.push(`      ${fieldName(field.name)}: ${expr},`);
   }
   lines[lines.length - 1] = lines[lines.length - 1].replace(/,$/, '');
@@ -136,15 +156,61 @@ function renderModel(model: Model, ctx: EmitterContext, baseNames: CastNames): s
   lines.push('  @doc false');
   lines.push('  @spec to_map(t()) :: map()');
   lines.push('  def to_map(%__MODULE__{} = struct) do');
-  lines.push(`    ${ns}.Cast.drop_nils(%{`);
-  for (const field of fields) {
-    const expr = dumpExpr(field.type, `struct.${fieldName(field.name)}`, ctx, names);
-    lines.push(`      "${escapeString(field.name)}" => ${expr},`);
+  const namedDump: string[] = [];
+  if (named.length > 0) {
+    namedDump.push(`${ns}.Cast.drop_nils(%{`);
+    for (const field of named) {
+      const expr = dumpExpr(field.type, `struct.${fieldName(field.name)}`, ctx, names);
+      namedDump.push(`  "${escapeString(field.name)}" => ${expr},`);
+    }
+    namedDump[namedDump.length - 1] = namedDump[namedDump.length - 1].replace(/,$/, '');
+    namedDump.push('})');
   }
-  lines[lines.length - 1] = lines[lines.length - 1].replace(/,$/, '');
-  lines.push('    })');
+  if (!catchAll) {
+    lines.push(...namedDump.map((line) => `    ${line}`));
+  } else if (named.length === 0) {
+    lines.push(`    ${catchAllDumpExpr(catchAll, ctx, names)}`);
+  } else {
+    // The entries first: `Map.merge/2` keeps the second map's value for a key
+    // both hold, so a named field wins its own key.
+    lines.push('    Map.merge(');
+    lines.push(`      ${catchAllDumpExpr(catchAll, ctx, names)},`);
+    lines.push(...namedDump.map((line) => `      ${line}`));
+    lines.push('    )');
+  }
   lines.push('  end');
   lines.push('end');
 
   return lines.join('\n');
+}
+
+/**
+ * Expression for the catch-all map inside `from_map/1`: every entry of the
+ * wire map that no named field claims. The cast of each value is the lenient
+ * cast that a named field gets (`Cast.nested/2` and friends). An entry of an
+ * unexpected shape passes through and does not raise: a key that the API adds
+ * later must not break the struct.
+ */
+function catchAllCastExpr(catchAll: Field, named: Field[], ctx: EmitterContext, names: CastNames): string {
+  const ns = nsPascal(ctx);
+  const namedKeys = named.map((f) => `"${escapeString(f.name)}"`);
+  const entries = namedKeys.length > 0 ? `Map.drop(map, [${namedKeys.join(', ')}])` : 'map';
+  const valueCast = castExpr(catchAllValueType(catchAll), 'value', ctx, names);
+  return valueCast === 'value' ? entries : `${ns}.Cast.map_values(${entries}, fn value -> ${valueCast} end)`;
+}
+
+/**
+ * Expression for the catch-all entries inside `to_map/1`. It dumps each value
+ * as `to_map/1` dumps a named field of that type. A caller can build the
+ * struct by hand and leave the key `nil`.
+ */
+function catchAllDumpExpr(catchAll: Field, ctx: EmitterContext, names: CastNames): string {
+  const ns = nsPascal(ctx);
+  const entries = `struct.${fieldName(catchAll.name)} || %{}`;
+  const valueDump = dumpExpr(catchAllValueType(catchAll), 'value', ctx, names);
+  return valueDump === 'value' ? entries : `${ns}.Cast.map_values(${entries}, fn value -> ${valueDump} end)`;
+}
+
+function catchAllValueType(catchAll: Field): TypeRef {
+  return (catchAll.type as { valueType: TypeRef }).valueType;
 }

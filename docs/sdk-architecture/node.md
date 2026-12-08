@@ -93,6 +93,12 @@ Key patterns:
 - Required domain fields may be optional in the response interface
 - Model refs in response use `Response` suffix
 - Nullable fields use `| null`, optional fields use `?`
+- Catch-all map (`additionalProperties` on a component, the last IR field): the
+  domain interface keeps `additionalProperties?: Record<string, T>`. The map
+  names no wire key, so the response interface has an index signature in its
+  place: `[key: string]: TResponse` when the model has no named field, and
+  `[key: string]: unknown` beside named fields (TypeScript makes every named
+  property fit the signature)
 
 ## Enum Pattern
 
@@ -141,6 +147,10 @@ Key patterns:
 - Optional wire fields: spread conditional (`typeof x === 'undefined' ? undefined : { ... }`)
 - Nullable domain fields: `?? null` fallback
 - Default values for optional collections: `?? {}`
+- Catch-all map: the deserializer fills `additionalProperties` with every key of
+  the wire object no named field claims (`Object.entries` → `Object.fromEntries`),
+  each value converted as a named field of that type is. The serializer spreads
+  the entries first, so a named field keeps its own key
 
 ## Resource Pattern
 

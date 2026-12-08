@@ -1,4 +1,4 @@
-import type { Model, TypeRef, Enum, EmitterContext } from '@workos/oagen';
+import type { Model, Field, TypeRef, Enum, EmitterContext } from '@workos/oagen';
 import { wireFieldName, fileName, resolveServiceDir } from './naming.js';
 import { conformExample, type ExampleConformer } from '../shared/fixture-examples.js';
 import { resolveResourceClassName, resolveResourceDir } from './resources.js';
@@ -10,7 +10,9 @@ import {
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
   unwrapListModel,
+  emittedCatchAllField,
 } from './utils.js';
+import { catchAllFixtureKey } from '../shared/model-utils.js';
 
 export const ID_PREFIXES: Record<string, string> = {
   Connection: 'conn_',
@@ -139,6 +141,23 @@ export function generateFixtures(
   return files;
 }
 
+/**
+ * The catch-all map field of a model and the wire key the fixture writes its
+ * one sample entry under, or undefined for a model with no catch-all. The key
+ * differs from the snake_case wire key of each named field: the deserializer
+ * keeps those keys out of the map.
+ */
+export function catchAllSample(model: Model): { field: Field; key: string; valueType: TypeRef } | undefined {
+  const field = emittedCatchAllField(model);
+  if (!field) return undefined;
+  const wireFields = model.fields.map((f) => (f === field ? f : { ...f, name: wireFieldName(f.name) }));
+  return {
+    field,
+    key: catchAllFixtureKey({ fields: wireFields })!,
+    valueType: (field.type as { valueType: TypeRef }).valueType,
+  };
+}
+
 export function generateModelFixture(
   model: Model,
   modelMap: Map<string, Model>,
@@ -151,7 +170,14 @@ export function generateModelFixture(
     buildModel: (nested) => generateModelFixture(nested, modelMap, enumMap),
   };
 
+  const catchAll = catchAllSample(model);
   for (const field of model.fields) {
+    // The catch-all map names no wire key: its one sample entry sits at the
+    // top level, under a key no named field claims, as the API writes it.
+    if (field === catchAll?.field) {
+      fixture[catchAll.key] = generateFieldValue(catchAll.valueType, 'value', model.name, modelMap, enumMap);
+      continue;
+    }
     const wireName = wireFieldName(field.name);
     if (field.example !== undefined) {
       fixture[wireName] = conformExample(field.type, field.example, conformer);

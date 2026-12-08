@@ -18,7 +18,7 @@ import {
   nsPascal,
   escapeString,
 } from './naming.js';
-import { buildFixtureEntries, generateFixtureFiles, fixtureName, roundTripSample } from './fixtures.js';
+import { buildFixtureEntries, catchAllSample, generateFixtureFiles, fixtureName, roundTripSample } from './fixtures.js';
 import {
   buildListScaffoldingSkip,
   getSyntheticEnums,
@@ -147,6 +147,15 @@ function renderRoundTripTests(
     lines.push(`  test "${moduleName(model.name)} round-trips between wire and struct" do`);
     lines.push(`    data = ${elixirTerm(sample)}`);
     lines.push('');
+    // A model with a catch-all map: `from_map/1` reads the top-level entry of
+    // the sample into the map, so the round trip below carries a non-empty map.
+    const catchAll = catchAllSample(model);
+    if (catchAll && catchAll.key in sample) {
+      lines.push(
+        `    assert %{"${escapeString(catchAll.key)}" => _} = ${mod}.from_map(data).${fieldName(catchAll.field.name)}`,
+      );
+      lines.push('');
+    }
     lines.push(`    serialized = data |> ${mod}.from_map() |> ${mod}.to_map()`);
     lines.push('    assert serialized == data');
     lines.push('');
@@ -234,7 +243,32 @@ function assertableFields(
     out.push({ field: key, literal });
     if (out.length >= limit) break;
   }
+
+  // The test also matches the catch-all map, whatever the limit: the top-level
+  // sample entry of the fixture must land in the map.
+  const catchAll = catchAllSample(model);
+  if (catchAll && catchAll.key in data) {
+    out.push({
+      field: fieldName(catchAll.field.name),
+      literal: `%{"${escapeString(catchAll.key)}" => ${catchAllEntryPattern(catchAll.valueType, data[catchAll.key], ctx)}}`,
+    });
+  }
   return out;
+}
+
+/**
+ * Match pattern for the sample entry of a catch-all map. A model value matches
+ * the struct that `from_map/1` casts it to. A scalar value matches its literal.
+ * Any other value matches a wildcard: `from_map/1` casts an enum to an atom,
+ * and a list or a union has no fixed shape.
+ */
+function catchAllEntryPattern(valueType: TypeRef, sample: unknown, ctx: EmitterContext): string {
+  const base = valueType.kind === 'nullable' ? valueType.inner : valueType;
+  if (base.kind === 'model' && typeof sample === 'object' && sample !== null && !Array.isArray(sample)) {
+    if (ctx.spec.models.some((m) => m.name === base.name)) return `%${fullModuleName(ctx, base.name)}{}`;
+  }
+  if (base.kind === 'primitive') return scalarLiteral(sample) ?? '_';
+  return '_';
 }
 
 /** Elixir map literal covering a wrapper's required params with type-shaped placeholders. */

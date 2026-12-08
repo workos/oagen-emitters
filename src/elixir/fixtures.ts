@@ -1,8 +1,14 @@
-import type { EmitterContext, GeneratedFile, Model, Enum, TypeRef, Operation } from '@workos/oagen';
+import type { EmitterContext, GeneratedFile, Model, Field, Enum, TypeRef, Operation } from '@workos/oagen';
 import { toSnakeCase, planOperation } from '@workos/oagen';
-import { functionName } from './naming.js';
+import { fieldName as structKeyName, functionName } from './naming.js';
+import { orderedFields } from './models.js';
 import { scopedMountGroups } from '../shared/resolved-ops.js';
-import { getSyntheticEnums, resolvePaginationItemType } from '../shared/model-utils.js';
+import {
+  catchAllFixtureKey,
+  dedupedCatchAllField,
+  getSyntheticEnums,
+  resolvePaginationItemType,
+} from '../shared/model-utils.js';
 
 const MAX_DEPTH = 4;
 
@@ -106,6 +112,22 @@ function isJsonShaped(ref: TypeRef): boolean {
   }
 }
 
+/**
+ * The catch-all map field of the emitted struct and the key a sample writes
+ * its one entry under, or undefined for a model with no catch-all. The map
+ * names no wire key: the entry sits at the top level of the sample, under a
+ * key no named field claims, as the API writes it.
+ */
+export function catchAllSample(model: Model): { field: Field; key: string; valueType: TypeRef } | undefined {
+  const field = dedupedCatchAllField(model, (f) => structKeyName(f.name));
+  if (!field) return undefined;
+  return {
+    field,
+    key: catchAllFixtureKey({ fields: orderedFields(model) })!,
+    valueType: (field.type as { valueType: TypeRef }).valueType,
+  };
+}
+
 export function sampleForType(
   ref: TypeRef,
   models: Map<string, Model>,
@@ -180,11 +202,17 @@ export function roundTripSample(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const seen = new Set<string>();
+  const catchAll = catchAllSample(model);
   for (const field of model.fields) {
     if (field.writeOnly) continue;
     const key = toSnakeCase(field.name);
     if (seen.has(key)) continue;
     seen.add(key);
+    if (field === catchAll?.field) {
+      const entry = roundTripValue(catchAll.valueType, models, enums, 'value', depth + 1, visited);
+      if (entry !== null && entry !== undefined) out[catchAll.key] = entry;
+      continue;
+    }
     const value = roundTripValue(field.type, models, enums, field.name, depth + 1, visited);
     if (value !== null && value !== undefined) out[field.name] = value;
   }
@@ -230,8 +258,13 @@ function sampleForModel(
   visited: Set<string>,
 ): unknown {
   const out: Record<string, unknown> = {};
+  const catchAll = catchAllSample(model);
   for (const field of model.fields) {
     if (field.writeOnly) continue;
+    if (field === catchAll?.field) {
+      out[catchAll.key] = sampleForType(catchAll.valueType, models, enums, 'value', depth + 1, visited);
+      continue;
+    }
     out[field.name] = sampleForType(field.type, models, enums, field.name, depth + 1, visited);
   }
   return out;

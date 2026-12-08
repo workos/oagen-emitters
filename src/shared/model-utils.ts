@@ -148,9 +148,46 @@ export function catchAllField(model: Pick<Model, 'fields'>): Model['fields'][num
   return undefined;
 }
 
+/**
+ * The catch-all field of `model` (see `catchAllField`), or undefined when an
+ * earlier field takes the same member name. An emitter that keeps the first
+ * field of each member name drops the catch-all then (a spec can declare a
+ * real `additionalProperties` property beside the keyword), so the model has
+ * no member to hold the entries. `memberName` is the name the emitter
+ * deduplicates fields by.
+ */
+export function dedupedCatchAllField(
+  model: Pick<Model, 'fields'>,
+  memberName: (field: Model['fields'][number]) => string,
+): Model['fields'][number] | undefined {
+  const catchAll = catchAllField(model);
+  if (!catchAll) return undefined;
+  const name = memberName(catchAll);
+  for (const field of model.fields) {
+    if (field === catchAll) break;
+    if (memberName(field) === name) return undefined;
+  }
+  return catchAll;
+}
+
 /** Whether `field` is the catch-all map field of `model` (see `catchAllField`). */
 export function isCatchAllField(model: Pick<Model, 'fields'>, field: Model['fields'][number]): boolean {
   return catchAllField(model) === field;
+}
+
+/**
+ * The key a fixture writes the sample entry of the catch-all map under: `key`,
+ * or `extra_key`, `extra_key_2`, … when a named field already claims each
+ * earlier one. Undefined for a model with no catch-all field.
+ */
+export function catchAllFixtureKey(model: Pick<Model, 'fields'>): string | undefined {
+  const catchAll = catchAllField(model);
+  if (!catchAll) return undefined;
+  const named = new Set(model.fields.filter((f) => f !== catchAll).map((f) => f.name));
+  if (!named.has('key')) return 'key';
+  let key = 'extra_key';
+  for (let n = 2; named.has(key); n++) key = `extra_key_${n}`;
+  return key;
 }
 
 export function unwrapNullableRef(ref: TypeRef): TypeRef {

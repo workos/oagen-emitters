@@ -10,6 +10,7 @@ import {
   modelHasNewFields,
   assignModelsToServices,
   baselineFieldCompatible,
+  emittedCatchAllField,
 } from './utils.js';
 import {
   liveSurfaceHasFunction,
@@ -18,6 +19,7 @@ import {
   liveSurfaceHasAutogenFile,
 } from './live-surface.js';
 import { isNodeOwnedService } from './options.js';
+import { isModelInScope } from '../shared/resolved-ops.js';
 
 // ---------------------------------------------------------------------------
 // Guard strategy
@@ -68,10 +70,29 @@ function helperExists(helperName: string, depModelName: string, ctx: EmitterCont
   if (siblingPath && liveSurfaceHasFile(siblingPath) && !liveSurfaceHasAutogenFile(siblingPath)) return false;
   const sourceFile = (ctx.apiSurface?.interfaces?.[resolvedName] as { sourceFile?: string } | undefined)?.sourceFile;
   const { resolveDir } = createServiceDirResolver(ctx.spec.models, ctx.spec.services, ctx);
+  const generatedPath = `src/${resolveDir(depService)}/serializers/${fileName(depModelName)}.serializer.ts`;
   const candidate = sourceFile
     ? sourceFile.replace('/interfaces/', '/serializers/').replace('.interface.ts', '.serializer.ts')
-    : `src/${resolveDir(depService)}/serializers/${fileName(depModelName)}.serializer.ts`;
-  if (liveSurfaceHasFile(candidate) && !liveSurfaceHasAutogenFile(candidate)) return false;
+    : generatedPath;
+  if (liveSurfaceHasFile(candidate) && !liveSurfaceHasAutogenFile(candidate)) {
+    // A hand-written file sits where the helper would live, and it does not
+    // export the helper (the first line asked the live surface). One case is
+    // still a yes: `generateSerializers` replaces that very file this run, and
+    // the new file has the `deserialize<X>` half. `buildSerializerImports`
+    // already imports the helper for an owned dep, so the body must call it
+    // too. If it does not, a nested model passes through as wire data the
+    // first time the emitter replaces a legacy file. The `serialize<X>` half
+    // stays a no: `generateSerializers` skips it for a model whose file on
+    // disk has none.
+    const generatedThisRun = (ctx as { _generatedSerializerModels?: Set<string> })._generatedSerializerModels;
+    return (
+      helperName.startsWith('deserialize') &&
+      candidate === generatedPath &&
+      isNodeOwnedService(ctx, depService) &&
+      isModelInScope(depModelName, ctx) &&
+      generatedThisRun?.has(depModelName) === true
+    );
+  }
   if (isNodeOwnedService(ctx, depService)) return true;
   return modelHasNewFields(depModel, ctx);
 }
@@ -389,8 +410,10 @@ export function serializerHasBaselineIncompatibility(
 
   const irWireFields = new Set<string>();
   const irDomainFields = new Set<string>();
+  const catchAll = emittedCatchAllField(model);
   for (const field of model.fields) {
-    irWireFields.add(wireFieldName(field.name));
+    // The catch-all map is a domain field, but it names no wire key.
+    if (field !== catchAll) irWireFields.add(wireFieldName(field.name));
     irDomainFields.add(fieldName(field.domainName ?? field.name));
   }
 
@@ -739,8 +762,8 @@ export function buildSerializerImports(
   lines.push(`import type { ${symbols} } from '${relativeImport(serializerPath, interfacePath)}';`);
 
   const nestedModelRefs = new Set<string>();
-  for (const field of model.fields) {
-    for (const ref of collectSerializedModelRefs(field.type)) {
+  for (const type of serializedFieldTypes(model)) {
+    for (const ref of collectSerializedModelRefs(type)) {
       if (ref !== model.name) nestedModelRefs.add(ref);
     }
   }
@@ -833,6 +856,71 @@ export function buildSerializerImports(
   return lines;
 }
 
+/**
+ * The type each field's serializer line converts. A named field converts its
+ * own type, and a map passes through as it is. The catch-all map is the
+ * exception: its lines convert every entry (`catchAllDeserializeLine`), so it
+ * stands for its value type here and pulls in the helpers its values need.
+ */
+function serializedFieldTypes(model: Model): TypeRef[] {
+  const catchAll = emittedCatchAllField(model);
+  return model.fields.map((field) => (field === catchAll ? catchAllValueType(field) : field.type));
+}
+
+function catchAllValueType(catchAll: Field): TypeRef {
+  return (catchAll.type as { valueType: TypeRef }).valueType;
+}
+
+/**
+ * The wire keys the named fields of a model claim, each as a string literal.
+ * Every other key of the wire object is an entry of the catch-all map.
+ */
+function namedWireKeys(model: Model, catchAll: Field): string[] {
+  const keys = new Set<string>();
+  for (const field of model.fields) {
+    if (field !== catchAll) keys.add(wireFieldName(field.name));
+  }
+  return [...keys].map((key) => tsStringLiteral(key));
+}
+
+/** The name of the constant that holds a model's `namedWireKeys`. */
+function namedKeysConstant(domainName: string): string {
+  return `${domainName.charAt(0).toLowerCase()}${domainName.slice(1)}NamedKeys`;
+}
+
+/**
+ * The deserializer line of the catch-all map: every key of the wire object no
+ * named field claims, each value converted as the map's values are.
+ *
+ * A model that is only the map reads its values through the index signature
+ * of its wire interface, which types them. Beside named fields that signature
+ * is `unknown` (see `generateModels`), so the line casts the entries once and
+ * the conversion types each value again.
+ */
+function catchAllDeserializeLine(model: Model, catchAll: Field, domainName: string, ctx: EmitterContext): string {
+  const domain = fieldName(catchAll.domainName ?? catchAll.name);
+  const converted = deserializeExpression(catchAllValueType(catchAll), 'value', ctx);
+  if (namedWireKeys(model, catchAll).length === 0) {
+    if (converted === 'value') return `  ${domain}: { ...response },`;
+    return `  ${domain}: Object.fromEntries(Object.entries(response).map(([key, value]) => [key, ${converted}] as const)),`;
+  }
+  const entries = `(Object.entries(response) as [string, any][]).filter(([key]) => !${namedKeysConstant(domainName)}.has(key))`;
+  if (converted === 'value') return `  ${domain}: Object.fromEntries(${entries}),`;
+  return `  ${domain}: Object.fromEntries(${entries}.map(([key, value]) => [key, ${converted}] as const)),`;
+}
+
+/**
+ * The serializer line of the catch-all map: its entries spread into the wire
+ * object, each value converted as the map's values are. The line comes first
+ * in the object literal, so a named field written after it wins its own key.
+ */
+function catchAllSerializeLine(catchAll: Field, ctx: EmitterContext): string {
+  const access = `model.${fieldName(catchAll.domainName ?? catchAll.name)}`;
+  const converted = serializeExpression(catchAllValueType(catchAll), 'value', ctx);
+  if (converted === 'value') return `  ...${access},`;
+  return `  ...Object.fromEntries(Object.entries(${access} ?? {}).map(([key, value]) => [key, ${converted}] as const)),`;
+}
+
 export function buildSkipFormatFields(model: Model, baselineDomain: BaselineInterface | undefined): Set<string> {
   const skipFormatFields = new Set<string>();
   if (baselineDomain) {
@@ -860,8 +948,8 @@ export function shouldSkipSerializeForModel(
     serializerHasBaselineIncompatibility(model, baselineResponse, baselineDomain, ctx) ||
     hasUnsafeSerializePassthrough(model, baselineDomain, baselineResponse, ctx);
   if (!shouldSkip) {
-    for (const field of model.fields) {
-      for (const ref of collectSerializedModelRefs(field.type)) {
+    for (const type of serializedFieldTypes(model)) {
+      for (const ref of collectSerializedModelRefs(type)) {
         if (skippedSerializeModels.has(ref)) {
           shouldSkip = true;
           break;
@@ -899,7 +987,17 @@ export function emitSerializerBody(
   const effectiveShouldSkipSerialize =
     shouldSkipSerialize || hasUnsafeSerializePassthrough(model, baselineDomain, baselineResponse, ctx);
 
+  // The catch-all `additionalProperties` map (oagen pushes it last) is no wire
+  // key: the deserializer fills it with every entry no named field claims,
+  // and the serializer writes its entries back at the top level.
+  const catchAll = emittedCatchAllField(model);
+
   if (!shouldSkipDeserialize) {
+    const namedKeys = catchAll ? namedWireKeys(model, catchAll) : [];
+    if (namedKeys.length > 0) {
+      lines.push(`const ${namedKeysConstant(domainName)} = new Set<string>([${namedKeys.join(', ')}]);`);
+      lines.push('');
+    }
     const seenDeserFields = new Set<string>();
     const deserParamPrefix = model.fields.length === 0 ? '_' : '';
     lines.push(`export const deserialize${domainName} = ${typeParams.decl}(`);
@@ -909,6 +1007,10 @@ export function emitSerializerBody(
       const domain = fieldName(field.name);
       if (seenDeserFields.has(domain)) continue;
       seenDeserFields.add(domain);
+      if (field === catchAll) {
+        lines.push(catchAllDeserializeLine(model, field, domainName, ctx));
+        continue;
+      }
       const plan = planDeserializeField(field, baselineDomain, baselineResponse, skipFormatFields, ctx);
       if (!plan.skip) lines.push(plan.line);
     }
@@ -921,8 +1023,10 @@ export function emitSerializerBody(
     lines.push(`export const serialize${domainName} = ${typeParams.decl}(`);
     lines.push(`  ${serParamPrefix}model: ${domainName}${typeParams.usage},`);
     lines.push(`): ${responseName}${typeParams.usage} => ({`);
+    if (catchAll) lines.push(catchAllSerializeLine(catchAll, ctx));
     const seenSerFields = new Set<string>();
     for (const field of model.fields) {
+      if (field === catchAll) continue;
       const wire = wireFieldName(field.name);
       if (seenSerFields.has(wire)) continue;
       seenSerFields.add(wire);
@@ -943,7 +1047,10 @@ function hasUnsafeSerializePassthrough(
 ): boolean {
   if (!baselineDomain?.fields || !baselineResponse?.fields) return false;
 
+  const catchAll = emittedCatchAllField(model);
   for (const field of model.fields) {
+    // The catch-all map names no wire key, so it has no wire field to compare.
+    if (field === catchAll) continue;
     const domain = fieldName(field.name);
     const wire = wireFieldName(field.name);
     const domainField = baselineDomain.fields[domain];

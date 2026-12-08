@@ -1,6 +1,7 @@
-import type { Model, TypeRef, Enum } from '@workos/oagen';
+import type { Model, Field, TypeRef, Enum } from '@workos/oagen';
 import { propertyName } from './naming.js';
 import { conformExample, type ExampleConformer } from '../shared/fixture-examples.js';
+import { catchAllFixtureKey, dedupedCatchAllField } from '../shared/model-utils.js';
 
 /**
  * JSON fixture generation for the generated Swift test suites (mirrors the Go
@@ -28,6 +29,29 @@ const ID_PREFIXES: Record<string, string> = {
   PasswordReset: 'password_reset_',
 };
 
+/**
+ * The fields the emitted struct keeps: deduplicated by Swift property name, as
+ * `renderModel` does (flattened discriminated unions can repeat fields).
+ */
+function emittedFields(model: Model): Field[] {
+  const seenProps = new Set<string>();
+  return model.fields.filter((field) => {
+    const prop = propertyName(field.domainName ?? field.name);
+    if (seenProps.has(prop)) return false;
+    seenProps.add(prop);
+    return true;
+  });
+}
+
+/**
+ * The catch-all map field of the emitted struct and the key the fixture writes
+ * its sample entry under, or undefined for a model with no catch-all.
+ */
+export function catchAllSample(model: Model): { field: Field; key: string } | undefined {
+  const field = dedupedCatchAllField(model, (f) => propertyName(f.domainName ?? f.name));
+  return field ? { field, key: catchAllFixtureKey({ fields: emittedFields(model) })! } : undefined;
+}
+
 export function generateModelFixture(
   model: Model,
   modelMap: Map<string, Model>,
@@ -40,13 +64,15 @@ export function generateModelFixture(
     buildModel: (nested) => generateModelFixture(nested, modelMap, enumMap, depth + 1),
   };
 
-  // Dedup by the Swift property name to mirror the emitted struct (flattened
-  // discriminated unions can repeat fields).
-  const seenProps = new Set<string>();
-  for (const field of model.fields) {
-    const prop = propertyName(field.domainName ?? field.name);
-    if (seenProps.has(prop)) continue;
-    seenProps.add(prop);
+  const catchAll = catchAllSample(model);
+  for (const field of emittedFields(model)) {
+    // The catch-all map names no wire key: its one sample entry sits at the
+    // top level, under a key no named field claims, as the API writes it.
+    if (field === catchAll?.field) {
+      const valueType = (field.type as { valueType: TypeRef }).valueType;
+      fixture[catchAll.key] = generateFieldValue(valueType, 'value', model.name, modelMap, enumMap, depth);
+      continue;
+    }
     fixture[field.name] =
       field.example !== undefined
         ? conformExample(field.type, field.example, conformer)
