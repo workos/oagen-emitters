@@ -1,5 +1,6 @@
 import type { Model, Field, EmitterContext, GeneratedFile } from '@workos/oagen';
 import { isModelInScope } from '../shared/resolved-ops.js';
+import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
 import {
   typeName,
   fileName,
@@ -20,7 +21,8 @@ import { dedupedCatchAllField } from '../shared/model-utils.js';
  *
  * Each class gets: a KDoc block, primary-constructor `val` properties (camelCase,
  * required first then nullable-with-`= null`), and an explicit `@SerialName` per
- * property mapping it to its wire key.
+ * property mapping it to its wire key. A class that the api-surface baseline
+ * states the constructor of keeps that constructor's order (see `renderModel`).
  *
  * A model with a catch-all map (`modelCatchAll`) names its own serializer
  * instead. kotlinx.serialization has no annotation that reads the keys that
@@ -111,9 +113,7 @@ function renderModel(model: Model, ctx: EmitterContext): string {
     return lines.join('\n');
   }
 
-  // Required properties first, then nullable ones (which get `= null`), so
-  // callers can omit optionals and rely on named arguments.
-  const ordered = [...fields].sort((a, b) => Number(a.optional) - Number(b.optional));
+  const ordered = constructorOrder(fields, name, ctx);
 
   lines.push('@Serializable');
   lines.push(`public data class ${name}(`);
@@ -156,6 +156,28 @@ function renderModel(model: Model, ctx: EmitterContext): string {
  * The public constructor is that of a plain model: the same properties, with
  * the same names, types and defaults.
  */
+/**
+ * The properties of a data class in the order of its constructor parameters.
+ *
+ * Required properties come first, then nullable ones (which get `= null`), so
+ * callers can omit optionals and rely on named arguments.
+ *
+ * When the api-surface baseline states the constructor of the class, the
+ * properties that it has keep their order, and each newer property comes
+ * after them. A positional call that compiles against the shipped class then
+ * keeps its meaning. Kotlin accepts a parameter without a default after a
+ * parameter with one, so a new required property is the last group: an old
+ * positional call does not compile.
+ */
+function constructorOrder(fields: RenderedField[], name: string, ctx: EmitterContext): RenderedField[] {
+  const schemaOrder = [...fields].sort((a, b) => Number(a.optional) - Number(b.optional));
+  return preserveConstructorOrder(schemaOrder, baselineConstructorParams(ctx, name), {
+    name: (f) => f.prop.replace(/`/g, ''),
+    hasDefault: (f) => f.optional,
+    defaultsLast: false,
+  }).fields;
+}
+
 function renderCatchAllModel(
   model: Model,
   fields: RenderedField[],
@@ -209,7 +231,8 @@ function renderCatchAllModel(
   lines.push('');
   lines.push(...renderDocComment(model.description, ''));
 
-  const ordered = [...fields].sort((a, b) => Number(a.optional) - Number(b.optional));
+  // The catch-all map is a constructor parameter too, so it is in the order.
+  const ordered = constructorOrder(fields, name, ctx);
   lines.push(`@Serializable(with = ${name}.Serializer::class)`);
   lines.push(`public data class ${name}(`);
   for (const f of ordered) {

@@ -24,6 +24,7 @@ import {
   preferLiveCanonical,
   forcedModelNames,
 } from '../shared/resolved-ops.js';
+import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
 
 const KOTLIN_SRC_PREFIX = 'src/main/kotlin/';
 const MODELS_PACKAGE = 'com.workos.models';
@@ -212,7 +213,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     }
 
     if (modelInScope) {
-      files.push(emitDataClass(model));
+      files.push(emitDataClass(model, ctx));
     }
   }
 
@@ -286,7 +287,7 @@ function catchAllIgnoredKey(catchAll: Field): string {
   return domainPropertyName(catchAll).replace(/`/g, '');
 }
 
-function emitDataClass(model: Model): GeneratedFile {
+function emitDataClass(model: Model, ctx: EmitterContext): GeneratedFile {
   const typeName = className(model.name);
   const catchAll = dataClassCatchAll(model);
   const imports = collectImports(model.fields, catchAll);
@@ -310,7 +311,7 @@ function emitDataClass(model: Model): GeneratedFile {
     if (catchAll) lines.push(`@JsonIgnoreProperties(${ktStringLiteral(catchAllIgnoredKey(catchAll))})`);
     lines.push(`data class ${typeName}(`);
 
-    const ordered = constructorFieldOrder(model);
+    const ordered = constructorFieldOrder(model, ctx);
     // When implementing WorkOSEvent, matching fields need `override`.
     const overrideFields = implementsEvent ? new Set(['id', 'event', 'createdAt']) : new Set<string>();
     const rendered = renderFields(ordered, overrideFields, catchAll);
@@ -474,21 +475,41 @@ function emitWorkOSEvent(eventMapping: Array<{ wireValue: string; modelName: str
 }
 
 /**
- * A model's fields in data-class constructor order: non-defaulted params
- * first, then defaulted — Kotlin requires non-defaulted params before
- * defaulted ones. Literal-typed fields always receive a default, so they sort
- * after plain required fields. Duplicate property names keep the first field
- * (see [renderFields]). The Java snippet emitter passes constructor arguments
- * in this order.
+ * A model's fields in data-class constructor order. The Java snippet emitter
+ * passes constructor arguments in this order.
+ *
+ * Without a baseline, parameters without a default come first, then the
+ * parameters with a default, each group in schema order. A caller can then
+ * omit each trailing parameter. Literal-typed fields always receive a
+ * default, so they sort after plain required fields. Duplicate property names
+ * keep the first field (see [renderFields]).
+ *
+ * When the api-surface baseline states the constructor of the class
+ * (`baselineConstructorParams`), the fields that it has keep their order, and
+ * each newer field comes after them (`preserveConstructorOrder`). A
+ * positional call that compiles against the shipped class then keeps its
+ * meaning. Kotlin accepts a parameter without a default after a parameter
+ * with one, so a new required field is the last group: an old positional call
+ * does not compile, and it cannot bind an old argument to the new parameter.
  */
-export function constructorFieldOrder(model: Model): Field[] {
+export function constructorFieldOrder(model: Model, ctx: EmitterContext): Field[] {
   const hasDefault = (f: Field): boolean => !f.required || f.type.kind === 'literal';
-  return [...model.fields].sort((a, b) => {
+  const schemaOrder = [...model.fields].sort((a, b) => {
     const aDef = hasDefault(a);
     const bDef = hasDefault(b);
     if (aDef === bDef) return 0;
     return aDef ? 1 : -1;
   });
+  return preserveConstructorOrder(schemaOrder, baselineConstructorParams(ctx, className(model.name)), {
+    name: constructorParamName,
+    hasDefault,
+    defaultsLast: false,
+  }).fields;
+}
+
+/** The name of a constructor parameter as the baseline spells it: the property name without backticks. */
+function constructorParamName(field: Field): string {
+  return domainPropertyName(field).replace(/`/g, '');
 }
 
 function renderFields(fields: Field[], overrideFields: Set<string> = new Set(), catchAll?: Field): string[] {

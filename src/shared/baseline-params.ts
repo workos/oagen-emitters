@@ -41,7 +41,7 @@ export interface BaselineOrderedParam {
  */
 export function matchBaselineParams<T extends { name: string }>(
   params: readonly T[],
-  baseline: readonly ApiParam[],
+  baseline: readonly { name: string }[],
 ): Map<string, T> {
   const remaining = new Map(params.map((param) => [param.name, param]));
   const unmatched = new Set(baseline.map((param) => param.name));

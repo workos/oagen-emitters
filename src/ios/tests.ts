@@ -34,6 +34,7 @@ import {
 } from './resources.js';
 import type { RenderedParam } from './resources.js';
 import { catchAllSample, generateModelFixture, swiftRawString } from './fixtures.js';
+import { initializerFieldOrder } from './models.js';
 
 /**
  * Generate the spec-driven test suites:
@@ -514,13 +515,13 @@ class SuiteGenerator {
       }
       case 'model': {
         // Construct the generated struct via its memberwise initializer:
-        // required fields only, in declaration order (the init's label order).
+        // required fields only, in the init's label order.
         // Field-less models are emitted with an explicit empty `public init()`.
         const model = this.modelMap.get(ref.name);
         if (!model) return null;
         if (model.fields.length === 0) return { expr: `${typeName(model.name)}()` };
         const args: string[] = [];
-        for (const f of model.fields) {
+        for (const f of initializerFieldOrder(model, this.ctx)) {
           if (!f.required) continue;
           const inner = this.sampleForRef(f.type, f.name, 'body', depth + 1);
           if (!inner) return null;

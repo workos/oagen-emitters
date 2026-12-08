@@ -3,6 +3,12 @@ import * as naming from '../../src/ios/naming.js';
 import type { EmitterContext, ApiSpec, Model } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 import { generateModels } from '../../src/ios/models.js';
+import {
+  constructorSurface,
+  fieldsSurface,
+  stringModel,
+  withBaseline,
+} from '../shared/constructor-baseline-fixture.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -163,5 +169,70 @@ describe('ios/models scoped runs', () => {
   it('trims a method against the plain mount name, not the stepped type name', () => {
     expect(naming.trimMountResource('getData', 'Data')).toBe('get');
     expect(naming.trimMountResource('getDataModel', 'Data')).toBe('getModel');
+  });
+
+  describe('initializer order', () => {
+    /** The parameters of the `public init` in `content`, in order; `name?` has a default. */
+    const initializerOf = (content: string): string[] => {
+      const init = content.slice(content.indexOf('public init('), content.indexOf(') {'));
+      return [...init.matchAll(/^ {8}(\w+): [^=\n]+?( = nil)?,?$/gm)].map((m) => `${m[1]}${m[2] ? '?' : ''}`);
+    };
+    const emit = (model: Model, baseline?: EmitterContext['apiSurface']): string[] =>
+      initializerOf(generateModels([model], withBaseline(ctx, baseline))[0].content);
+
+    // The schema inserted the optional `x` between `a` and `b`.
+    const inserted = stringModel('Token', ['id', 'a?', 'x?', 'b?']);
+
+    it('keeps the schema order without a baseline', () => {
+      expect(emit(inserted)).toEqual(['id', 'a?', 'x?', 'b?']);
+      expect(emit(inserted, constructorSurface('ios', 'Other', ['id', 'a?', 'b?']))).toEqual(['id', 'a?', 'x?', 'b?']);
+    });
+
+    it('keeps the shipped position of the catch-all map', () => {
+      // The catch-all map is a parameter too. If a new property took its
+      // position, a call written for the shipped order would break.
+      const model: Model = {
+        ...inserted,
+        fields: [
+          ...inserted.fields,
+          {
+            name: 'additionalProperties',
+            type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+            required: false,
+          },
+        ],
+      };
+      expect(emit(model)).toEqual(['id', 'a?', 'x?', 'b?', 'additionalProperties?']);
+      const shipped = constructorSurface('ios', 'Token', ['id', 'a?', 'b?', 'additionalProperties?']);
+      expect(emit(model, shipped)).toEqual(['id', 'a?', 'b?', 'additionalProperties?', 'x?']);
+    });
+
+    it('keeps the schema order when the baseline has sorted fields only', () => {
+      // The Swift extractor of oagen 0.42.0 writes the fields of a struct with
+      // sorted keys, and no initializer.
+      const sorted = fieldsSurface('ios', 'Token', ['id', 'b?', 'a?'], { sorted: true });
+      expect(emit(inserted, sorted)).toEqual(['id', 'a?', 'x?', 'b?']);
+    });
+
+    it('puts an optional property that the schema inserted after the baseline parameters', () => {
+      expect(emit(inserted, constructorSurface('ios', 'Token', ['id', 'a?', 'b?']))).toEqual(['id', 'a?', 'b?', 'x?']);
+    });
+
+    it('keeps the label order when the schema relaxes a required property', () => {
+      // `id` is optional now. Without the baseline it moves behind `name`,
+      // and the call `Token(id: ..., name: ...)` does not compile.
+      const model = stringModel('Token', ['id?', 'name', 'a?']);
+      expect(emit(model)).toEqual(['name', 'id?', 'a?']);
+      expect(emit(model, constructorSurface('ios', 'Token', ['id', 'name', 'a?']))).toEqual(['id?', 'name', 'a?']);
+    });
+
+    it('does not change the order of the stored properties', () => {
+      const content = generateModels(
+        [inserted],
+        withBaseline(ctx, constructorSurface('ios', 'Token', ['id', 'a?', 'b?'])),
+      )[0].content;
+      const properties = [...content.matchAll(/public let (\w+):/g)].map((m) => m[1]);
+      expect(properties).toEqual(['id', 'a', 'x', 'b']);
+    });
   });
 });
