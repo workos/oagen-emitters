@@ -1,5 +1,5 @@
 import { pythonStringLiteral, pythonDocstring } from './strings.js';
-import type { Model, EmitterContext, GeneratedFile } from '@workos/oagen';
+import type { Model, Field, EmitterContext, GeneratedFile } from '@workos/oagen';
 import { collectFieldDependencies } from '@workos/oagen';
 import { mapTypeRef } from './type-map.js';
 import { className, domainFieldName, fileName, buildMountDirMap, dirToModule } from './naming.js';
@@ -409,16 +409,42 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     // field with one, so the required group stays first. A field that was
     // required and that the schema now lets a caller omit stays in its slot,
     // without a default while a required field follows it.
+    //
+    // The catch-all field is a parameter of `__init__` too, so it is in the
+    // list. It always has a default. Without a baseline it is thus the last
+    // field, as before. With a baseline it keeps the position it shipped in,
+    // and a newer field comes after it. If it stayed last, a field that the
+    // schema adds would take its position, and a positional call would bind
+    // the entries of the map to that field.
     const optionalFieldSet = new Set(optionalFields);
+    const hasDefault = (f: Field): boolean => f === catchAll || optionalFieldSet.has(f);
+    const catchAllName = catchAll ? domainFieldName(catchAll).toLowerCase() : undefined;
+    // The generated catch-all always has a default. A baseline that says
+    // otherwise is not of this emitter, and it must not move the field into
+    // the group without defaults: a dataclass does not accept that order.
+    const baselineParams = baselineConstructorParams(ctx, modelClassName)?.map((param) =>
+      param.name.toLowerCase() === catchAllName ? { ...param, optional: true } : param,
+    );
     const declared = preserveConstructorOrder(
-      [...requiredFields, ...optionalFields],
-      baselineConstructorParams(ctx, modelClassName),
-      { name: domainFieldName, hasDefault: (f) => optionalFieldSet.has(f), defaultsLast: true },
+      [...requiredFields, ...optionalFields, ...(catchAll ? [catchAll] : [])],
+      baselineParams,
+      { name: domainFieldName, hasDefault, defaultsLast: true },
     );
 
     for (const field of declared.fields) {
       // DOMAIN identifier: the dataclass attribute name (honors `domainName`).
       const pyFieldName = domainFieldName(field);
+      if (field === catchAll) {
+        const valueType = (catchAll.type as { valueType: any }).valueType;
+        const pyType = rewriteDiscriminatorType(`Dict[str, ${resolveModelFieldType(valueType)}]`);
+        lines.push(`    ${pyFieldName}: ${pyType} = dataclasses.field(default_factory=dict)`);
+        const text =
+          namedFields.length === 0
+            ? 'The entries of the object, keyed as the API returns them.'
+            : 'The entries of the object that no named field holds, keyed as the API returns them.';
+        lines.push(`    """${pythonDocstring(text)}"""`);
+        continue;
+      }
       if (!optionalFieldSet.has(field)) {
         const pyType = rewriteDiscriminatorType(resolveModelFieldType(field.type));
         if (field.description || field.deprecated) {
@@ -445,17 +471,6 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       } else {
         lines.push(`    ${pyFieldName}: ${pyType}${defaultValue}`);
       }
-    }
-
-    if (catchAll) {
-      const valueType = (catchAll.type as { valueType: any }).valueType;
-      const pyType = rewriteDiscriminatorType(`Dict[str, ${resolveModelFieldType(valueType)}]`);
-      lines.push(`    ${domainFieldName(catchAll)}: ${pyType} = dataclasses.field(default_factory=dict)`);
-      const text =
-        namedFields.length === 0
-          ? 'The entries of the object, keyed as the API returns them.'
-          : 'The entries of the object that no named field holds, keyed as the API returns them.';
-      lines.push(`    """${pythonDocstring(text)}"""`);
     }
 
     // from_dict class method

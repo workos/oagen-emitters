@@ -1433,22 +1433,59 @@ describe('generateModels constructor order', () => {
     expect(content).toContain('id=data.get("id"),');
   });
 
-  it('keeps the catch-all field last, and does not change the order of the keys that to_dict writes', () => {
-    const model: Model = {
-      ...inserted,
+  describe('a model with a catch-all field', () => {
+    // The catch-all field is a parameter of `__init__` too, with a default.
+    const withCatchAll = (fields: string[]): Model => ({
+      ...stringModel('Token', fields),
       fields: [
-        ...inserted.fields,
+        ...stringModel('Token', fields).fields,
         {
           name: 'additionalProperties',
           type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
           required: false,
         },
       ],
-    };
-    const baseline = constructorSurface('python', 'Token', ['id', 'a?', 'b?', 'additional_properties?']);
-    expect(emit(model, baseline)).toEqual(['id', 'a?', 'b?', 'x?', 'additional_properties?']);
-    const keys = (content: string) =>
-      [...content.split('def to_dict(self)')[1].matchAll(/result\["(\w+)"\]/g)].map((m) => m[1]);
-    expect(keys(emitContent(model, baseline))).toEqual(keys(emitContent(model)));
+    });
+    const model = withCatchAll(['id', 'a?', 'x?', 'b?']);
+    const shipped = constructorSurface('python', 'Token', ['id', 'a?', 'b?', 'additional_properties?']);
+
+    it('keeps the catch-all field last without a baseline', () => {
+      expect(emit(model)).toEqual(['id', 'a?', 'x?', 'b?', 'additional_properties?']);
+    });
+
+    it('keeps the catch-all field in the position it shipped in', () => {
+      // `Token(id, a, b, entries)` must still give `entries` to the catch-all
+      // field. If the new `x` took that position, the call would put the
+      // entries in `x` and leave the map empty.
+      expect(emit(model, shipped)).toEqual(['id', 'a?', 'b?', 'additional_properties?', 'x?']);
+    });
+
+    it('still writes the catch-all field with its dictionary default', () => {
+      const content = emitContent(model, shipped);
+      expect(content).toContain(
+        '    additional_properties: Dict[str, str] = dataclasses.field(default_factory=dict)\n',
+      );
+      expect(content).toContain('import dataclasses');
+    });
+
+    it('does not change the order of the keys that to_dict writes', () => {
+      const keys = (content: string) =>
+        [...content.split('def to_dict(self)')[1].matchAll(/result\["(\w+)"\]/g)].map((m) => m[1]);
+      expect(keys(emitContent(model, shipped))).toEqual(keys(emitContent(model)));
+    });
+
+    it('puts a new required field in the required group, before the catch-all field', () => {
+      const required = withCatchAll(['tenant', 'id', 'a?']);
+      const baseline = constructorSurface('python', 'Token', ['id', 'a?', 'additional_properties?']);
+      expect(emit(required, baseline)).toEqual(['id', 'tenant', 'a?', 'additional_properties?']);
+    });
+
+    it('keeps the default of the catch-all field when a baseline says it has none', () => {
+      // No generated class ships a catch-all field without a default. A
+      // dataclass does not accept a field without a default after a field
+      // with one, so such a baseline must not move the field.
+      const baseline = constructorSurface('python', 'Token', ['additional_properties', 'id', 'a?', 'b?']);
+      expect(emit(model, baseline)).toEqual(['id', 'additional_properties?', 'a?', 'b?', 'x?']);
+    });
   });
 });
