@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { EmitterContext, ResolvedOperation, Model, Operation } from '@workos/oagen';
+import type { EmitterContext, ResolvedOperation, Model, Operation, Service } from '@workos/oagen';
 import {
   assertUniqueResolvedMethods,
   buildResolvedLookup,
   collectBodyFieldTypes,
   declaredParams,
+  deduplicateByMount,
 } from '../../src/shared/resolved-ops.js';
 
 function makeResolvedOperation(
@@ -170,5 +171,47 @@ describe('declaredParams', () => {
     } as unknown as Operation;
 
     expect(declaredParams(op).map((p) => p.name)).toEqual(['limit']);
+  });
+});
+
+describe('deduplicateByMount', () => {
+  const service = (name: string) => ({ name, operations: [] }) as unknown as Service;
+  const mounted = (name: string, mountOn: string): ResolvedOperation => ({
+    ...makeResolvedOperation('get', `/${name}`, `list_${name}`, mountOn),
+    service: service(name),
+  });
+  const names = (services: Service[], ctx: EmitterContext) => deduplicateByMount(services, ctx).map((s) => s.name);
+
+  it('gives one service for each mount target', () => {
+    const services = ['Applications', 'ApplicationClientSecrets', 'Organizations'].map(service);
+    const ctx = makeCtx([
+      mounted('Applications', 'Connect'),
+      mounted('ApplicationClientSecrets', 'Connect'),
+      mounted('Organizations', 'Organizations'),
+    ]);
+    expect(names(services, ctx)).toEqual(['Applications', 'Organizations']);
+  });
+
+  it('prefers the service whose name is the target', () => {
+    const services = ['ApplicationClientSecrets', 'Connect'].map(service);
+    const ctx = makeCtx([mounted('ApplicationClientSecrets', 'Connect'), mounted('Connect', 'Connect')]);
+    expect(names(services, ctx)).toEqual(['Connect']);
+  });
+
+  it('prefers that service when the shared casing writes its name in a different way', () => {
+    // oagen gives the name as the IR has it to a service with no mount rule.
+    // The shared casing writes `UserManagementCORSOrigins` for this name.
+    const services = ['CorsOriginSettings', 'UserManagementCorsOrigins'].map(service);
+    const ctx = makeCtx([
+      mounted('CorsOriginSettings', 'UserManagementCorsOrigins'),
+      mounted('UserManagementCorsOrigins', 'UserManagementCorsOrigins'),
+    ]);
+    expect(names(services, ctx)).toEqual(['UserManagementCorsOrigins']);
+  });
+
+  it('prefers that service when the target is the PascalCase form of its name', () => {
+    const services = ['Sessions', 'user_management'].map(service);
+    const ctx = makeCtx([mounted('Sessions', 'UserManagement'), mounted('user_management', 'UserManagement')]);
+    expect(names(services, ctx)).toEqual(['user_management']);
   });
 });

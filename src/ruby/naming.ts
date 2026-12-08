@@ -1,11 +1,14 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName, getMountTarget } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, applyAcronymFixes } from '../shared/naming-utils.js';
+import { stripUrnPrefix, casingFor } from '../shared/naming-utils.js';
 import {
   buildExportedClassNameSet as buildExportedClassNameSetShared,
   resolveServiceTarget as resolveServiceTargetShared,
 } from '../shared/service-name-collision.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('ruby');
 
 /**
  * Ruby class names that collide with core classes. When a model name resolves
@@ -59,7 +62,7 @@ export function requestClientSecretExpression(method: string): string {
 
 /** PascalCase class name with acronym preservation. */
 export function className(name: string): string {
-  let result = applyAcronymFixes(toPascalCase(stripUrnPrefix(name)));
+  let result = toPascalCase(stripUrnPrefix(name));
   if (RUBY_RESERVED_CLASS_NAMES.has(result)) {
     result += 'Model';
   }

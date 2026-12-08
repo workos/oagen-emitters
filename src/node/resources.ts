@@ -12,7 +12,6 @@ import type {
   Model,
   ResolvedOperation,
 } from '@workos/oagen';
-import { toPascalCase, toCamelCase } from '@workos/oagen';
 import type { OperationPlan } from '@workos/oagen';
 import { mapTypeRef, isInlineEnum } from './type-map.js';
 import {
@@ -64,6 +63,8 @@ import {
   wireInterfaceName,
   buildExportedClassNameSet,
   resolveServiceTarget,
+  toPascalCase,
+  toCamelCase,
 } from './naming.js';
 import {
   docComment,

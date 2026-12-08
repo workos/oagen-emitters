@@ -1,7 +1,14 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName, lookupResolved, getMountTarget } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, trimMountedResourceFromMethod as trimMountedResource } from '../shared/naming-utils.js';
+import {
+  stripUrnPrefix,
+  trimMountedResourceFromMethod as trimMountedResource,
+  casingFor,
+} from '../shared/naming-utils.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('dotnet');
 
 /** PascalCase class/type name. */
 export function className(name: string): string {
@@ -246,11 +253,12 @@ export function serviceTypeName(name: string): string {
   return `${className(name)}Service`;
 }
 
-/** camelCase for local variables. */
+/**
+ * camelCase for local variables and parameters. The first word is fully in
+ * lowercase, thus an acronym at the start gives `saml` and not `sAML`.
+ */
 export function localName(name: string): string {
-  const pascal = toPascalCase(name);
-  if (!pascal) return pascal;
-  return pascal.charAt(0).toLowerCase() + pascal.slice(1);
+  return toCamelCase(name);
 }
 
 /** Escape a value as a C# literal. */

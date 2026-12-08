@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiParam } from '@workos/oagen/compat';
-import { preserveParameterOrder } from '../../src/shared/baseline-params.js';
+import type { EmitterContext } from '@workos/oagen';
+import { baselineMethodParams, lookupIgnoringCase, preserveParameterOrder } from '../../src/shared/baseline-params.js';
 
 type Param = { name: string; optional: boolean };
 
@@ -52,6 +53,50 @@ describe('preserveParameterOrder', () => {
       makeRequired: (p) => ({ ...p, optional: false }),
     });
     expect(names(result)).toEqual(['slug', 'userId', 'secret']);
+  });
+
+  it('keeps slots across case-only renames without changing either input', () => {
+    const schema = params('backupOIDCToken?', 'primaryToken?', 'options?');
+    const shipped = baseline('primaryToken?', 'backupOidcToken?', 'options?');
+    const result = preserveParameterOrder(schema, shipped, options);
+    expect(names(result)).toEqual(['primaryToken?', 'backupOIDCToken?', 'options?']);
+    expect(result.pinned).toBe(true);
+    expect(schema.map((p) => p.name)).toEqual(['backupOIDCToken', 'primaryToken', 'options']);
+    expect(shipped.map((p) => p.name)).toEqual(['primaryToken', 'backupOidcToken', 'options']);
+  });
+
+  it('reserves all exact matches before matching a case-only rename', () => {
+    const result = preserveParameterOrder(params('Token?', 'token?'), baseline('TOKEN?', 'Token?'), options);
+    expect(names(result)).toEqual(['token?', 'Token?']);
+    expect(result.pinned).toBe(true);
+  });
+
+  it.each([
+    [params('Token?', 'token?'), baseline('TOKEN?')],
+    [params('Token?'), baseline('TOKEN?', 'token?')],
+  ])('does not guess when a case-only match is ambiguous', (schema, shipped) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = preserveParameterOrder(schema, shipped, options);
+      expect(result.params).toEqual(schema);
+      expect(result.pinned).toBe(false);
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('retains requiredness across a case-only rename', () => {
+    const result = preserveParameterOrder(
+      params('backupOIDCToken?', 'primaryToken'),
+      baseline('primaryToken', 'backupOidcToken'),
+      {
+        ...options,
+        makeRequired: (p) => ({ ...p, optional: false }),
+      },
+    );
+    expect(names(result)).toEqual(['primaryToken', 'backupOIDCToken']);
+    expect(result.pinned).toBe(true);
   });
 
   it('leaves a baseline-required parameter as rendered when no makeRequired is given', () => {
@@ -158,5 +203,58 @@ describe('preserveParameterOrder', () => {
         warn.mockRestore();
       }
     });
+  });
+});
+
+describe('lookupIgnoringCase', () => {
+  const records = { SSO: 'service', listUsers: 'method', Cors: 'a', CORS: 'b' };
+
+  it('prefers the exact name', () => {
+    expect(lookupIgnoringCase(records, 'SSO')).toBe('service');
+    expect(lookupIgnoringCase(records, 'Cors')).toBe('a');
+    expect(lookupIgnoringCase(records, 'CORS')).toBe('b');
+  });
+
+  it('finds a record whose name is different in letter case only', () => {
+    // An acronym rename: the shipped `SSO` is `Sso` in a title-style SDK.
+    expect(lookupIgnoringCase(records, 'Sso')).toBe('service');
+    expect(lookupIgnoringCase(records, 'listusers')).toBe('method');
+  });
+
+  it('has no result when two records match, or when none does', () => {
+    expect(lookupIgnoringCase(records, 'cors')).toBeUndefined();
+    expect(lookupIgnoringCase(records, 'Organizations')).toBeUndefined();
+    expect(lookupIgnoringCase(undefined, 'SSO')).toBeUndefined();
+  });
+
+  it('does not read a property of Object.prototype as a record', () => {
+    expect(lookupIgnoringCase({}, 'constructor')).toBeUndefined();
+    expect(lookupIgnoringCase({}, 'toString')).toBeUndefined();
+  });
+});
+
+describe('baselineMethodParams', () => {
+  const shipped = baseline('code?', 'organizationId?');
+  const ctx = {
+    apiSurface: {
+      classes: {
+        SSO: { methods: { getProfileAndToken: [{ params: shipped }], deleteCorsOrigin: [{ params: shipped }] } },
+      },
+    },
+  } as unknown as EmitterContext;
+
+  it('finds the shipped signature of a class that an acronym rename changed', () => {
+    expect(baselineMethodParams(ctx, 'SSO', 'getProfileAndToken')).toBe(shipped);
+    expect(baselineMethodParams(ctx, 'Sso', 'getProfileAndToken')).toBe(shipped);
+  });
+
+  it('finds the shipped signature of a method that an acronym rename changed', () => {
+    expect(baselineMethodParams(ctx, 'SSO', 'deleteCORSOrigin')).toBe(shipped);
+  });
+
+  it('has no result for a new class, a new method, or a run without a baseline', () => {
+    expect(baselineMethodParams(ctx, 'Pipes', 'getProfileAndToken')).toBeUndefined();
+    expect(baselineMethodParams(ctx, 'SSO', 'logout')).toBeUndefined();
+    expect(baselineMethodParams({} as EmitterContext, 'SSO', 'getProfileAndToken')).toBeUndefined();
   });
 });

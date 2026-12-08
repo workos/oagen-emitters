@@ -1,11 +1,14 @@
 import type { Service, Operation, EmitterContext, Enum } from '@workos/oagen';
-import { toPascalCase, toCamelCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, applyAcronymFixes } from '../shared/naming-utils.js';
+import { stripUrnPrefix, casingFor } from '../shared/naming-utils.js';
 import {
   buildExportedClassNameSet as buildExportedClassNameSetShared,
   resolveServiceTarget as resolveServiceTargetShared,
 } from '../shared/service-name-collision.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('php');
 
 /** Namespace grouping result (shared with client.ts). */
 export interface NamespaceGroup {
@@ -87,7 +90,7 @@ export function enumClassName(name: string): string {
 
 /** PascalCase with acronym preservation, before any reserved-name stepping. */
 function pascalName(name: string): string {
-  return applyAcronymFixes(toPascalCase(stripUrnPrefix(name)));
+  return toPascalCase(stripUrnPrefix(name));
 }
 
 /** Whether {@link className} has to step `name` past a PHP builtin (`List` -> `ListModel`). */

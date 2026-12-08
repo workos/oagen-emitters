@@ -29,13 +29,13 @@ describe('dotnet/client secret', () => {
   });
 
   it('fills ClientSecret from the client accessor on an operation-level hint', () => {
-    const content = generate()['Services/SSO/SSOService.cs'];
+    const content = generate()['Services/Sso/SsoService.cs'];
 
     expect(content).toContain(
       [
         '            options.ClientId = this.Client.RequireClientId();',
         '            options.ClientSecret = this.Client.GetClientSecret();',
-        '            return await this.PostAsync<SSOTokenResponse>("/sso/token"',
+        '            return await this.PostAsync<SsoTokenResponse>("/sso/token"',
       ].join('\n'),
     );
     expect(content).not.toContain('this.Client.ApiKey');
@@ -44,7 +44,7 @@ describe('dotnet/client secret', () => {
   it('fills ClientSecret from the client accessor in a URL builder', () => {
     primeEnumAliases([]);
     const { services, ctx } = clientSecretUrlBuilderContext();
-    const content = generateResources(services, ctx).find((f) => f.path === 'Services/SSO/SSOService.cs')!.content;
+    const content = generateResources(services, ctx).find((f) => f.path === 'Services/Sso/SsoService.cs')!.content;
 
     expect(content).toContain('            options.ClientSecret = this.Client.GetClientSecret();');
     expect(content).not.toContain('this.Client.ApiKey');

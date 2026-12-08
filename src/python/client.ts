@@ -1,5 +1,4 @@
 import type { ApiSpec, EmitterContext, GeneratedFile, Service } from '@workos/oagen';
-import { toPascalCase } from '@workos/oagen';
 import {
   className,
   resolveServiceDir,
@@ -10,7 +9,7 @@ import {
   resolveServiceTarget,
 } from './naming.js';
 import { resolveResourceClassName, collectParameterGroupClassNames } from './resources.js';
-import { getMountTarget, groupByMount } from '../shared/resolved-ops.js';
+import { getMountTarget, groupByMount, deduplicateByMount } from '../shared/resolved-ops.js';
 import { NON_SPEC_SERVICES } from '../shared/non-spec-services.js';
 
 /** Python-specific wiring for each non-spec service. */
@@ -67,24 +66,6 @@ export function generateClient(spec: ApiSpec, ctx: EmitterContext): GeneratedFil
   files.push(...generateTypesBarrels(spec, ctx));
 
   return files;
-}
-
-/**
- * Deduplicate services by mount target. Multiple IR services may mount to the
- * same target (e.g., Applications + ApplicationClientSecrets -> Connect).
- * Returns one representative service per unique mount target, using the service
- * whose PascalCase name matches the target (if any), or the first one found.
- */
-function deduplicateByMount(services: Service[], ctx: EmitterContext): Service[] {
-  const byTarget = new Map<string, Service>();
-  for (const s of services) {
-    const target = getMountTarget(s, ctx);
-    const existing = byTarget.get(target);
-    if (!existing || toPascalCase(s.name) === target) {
-      byTarget.set(target, s);
-    }
-  }
-  return [...byTarget.values()];
 }
 
 export function buildServiceAccessPaths(services: Service[], ctx: EmitterContext): Map<string, string> {

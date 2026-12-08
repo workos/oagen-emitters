@@ -1,17 +1,21 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName, getMountTarget } from '../shared/resolved-ops.js';
 import {
   stripUrnPrefix,
-  applyAcronymFixes,
   trimMountedResourceFromMethod as trimMountedResource,
+  casingFor,
 } from '../shared/naming-utils.js';
 
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('go');
+
 /**
- * Go-specific acronym extensions beyond the shared base set.
- * Go convention requires ALL_CAPS for well-known initialisms.
+ * Initialisms that the Go convention writes in capitals. This table is for
+ * the Go language only. The acronyms of the WorkOS API (`SSO`, `MFA`, `CORS`,
+ * `IP`) come from the casing functions above (see `SDK_ACRONYMS`).
  */
-const GO_EXTRA_ACRONYM_FIXES: [RegExp, string][] = [
+const GO_INITIALISMS: [RegExp, string][] = [
   [/Jwks(?=[A-Z]|$)/g, 'JWKS'],
   [/Totp(?=[A-Z]|$)/g, 'TOTP'],
   [/Api(?=[A-Z]|$)/g, 'API'],
@@ -23,8 +27,6 @@ const GO_EXTRA_ACRONYM_FIXES: [RegExp, string][] = [
   [/Uuid(?=[A-Z]|$)/g, 'UUID'],
   [/Json(?=[A-Z]|$)/g, 'JSON'],
   [/Html(?=[A-Z]|$)/g, 'HTML'],
-  [/Ip(?=[A-Z]|$)/g, 'IP'],
-  [/Pkce/g, 'PKCE'],
 ];
 
 /**
@@ -38,11 +40,13 @@ function fixTrailingId(s: string): string {
   return result;
 }
 
-/** Apply all Go acronym conventions to a PascalCase string. */
+/** Apply the Go initialisms to a PascalCase string. */
 function applyAcronyms(s: string): string {
-  let result = applyAcronymFixes(s, GO_EXTRA_ACRONYM_FIXES);
-  result = fixTrailingId(result);
-  return result;
+  let result = s;
+  for (const [pattern, replacement] of GO_INITIALISMS) {
+    result = result.replace(pattern, replacement);
+  }
+  return fixTrailingId(result);
 }
 
 /** PascalCase type/struct name with Go acronym conventions. */

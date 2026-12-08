@@ -31,8 +31,9 @@ import { discriminatedUnions, resolveModelName } from './type-map.js';
 import { modelClassName } from './naming.js';
 
 /**
- * Fix the namespace for C#. The CLI passes `--namespace workos` which gives
- * namespacePascal = "Workos", but C# needs "WorkOS" (preserving the brand casing).
+ * Fix the namespace for C#. The CLI passes `--namespace workos` and copies it
+ * to namespacePascal as given ("workos"). An older CLI gave "Workos". C# needs
+ * "WorkOS" (preserving the brand casing) in the two cases.
  */
 function fixNamespace(ctx: EmitterContext): EmitterContext {
   if (ctx.namespace === 'workos' || ctx.namespacePascal === 'Workos') {

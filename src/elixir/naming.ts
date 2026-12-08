@@ -1,6 +1,9 @@
 import type { EmitterContext } from '@workos/oagen';
-import { toPascalCase, toSnakeCase } from '@workos/oagen';
-import { applyAcronymFixes, stripUrnPrefix } from '../shared/naming-utils.js';
+import { toSnakeCase } from '@workos/oagen';
+import { stripUrnPrefix, casingFor, withBrandSpelling } from '../shared/naming-utils.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('elixir');
 
 /**
  * Core generated module short-names that a model/enum must not shadow.
@@ -67,20 +70,22 @@ function sanitizeSnake(snake: string): string {
 
 /** PascalCase module short name for a model/enum/service, acronym-fixed and collision-guarded. */
 export function moduleName(name: string): string {
-  const pascal = applyAcronymFixes(toPascalCase(stripUrnPrefix(name)));
+  const pascal = toPascalCase(stripUrnPrefix(name));
   return RESERVED_MODULE_NAMES.has(pascal) ? `${pascal}Model` : pascal;
 }
 
 /**
  * The SDK's root module name. Consumers conventionally pass a lowercase
  * `--namespace` (e.g. `workos`), so Pascalize when the given namespacePascal
- * carries no casing, and apply the shared acronym fixes either way
- * (`workos` → `WorkOS`, `acme` → `Acme`). File paths keep `ctx.namespace`.
+ * carries no casing (`workos` → `WorkOS`, `acme` → `Acme`). A namespace that
+ * has capitals keeps the casing that the caller gave (`AcmeAPI`), and only
+ * the brand gets its spelling (`Workos` → `WorkOS`). The hand-maintained
+ * runtime modules are under `WorkOS`, so the two spellings must give one
+ * module name. File paths keep `ctx.namespace`.
  */
 export function nsPascal(ctx: EmitterContext): string {
   const raw = ctx.namespacePascal;
-  const cased = /[A-Z]/.test(raw) ? raw : toPascalCase(raw);
-  return applyAcronymFixes(cased);
+  return /[A-Z]/.test(raw) ? withBrandSpelling(raw) : toPascalCase(raw);
 }
 
 /** Fully-qualified module name under the SDK namespace (e.g. `WorkOS.Organization`). */

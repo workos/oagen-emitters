@@ -1172,11 +1172,15 @@ function ktScalarLiteral(kotlinType: string, value: unknown): string | null {
  * Convert a Kotlin method identifier into a human-readable, backtick-safe test
  * label. Back-ticks are stripped (a reserved-word method name would otherwise
  * close the test function's own back-tick literal) and camelCase is split.
+ * An acronym of two or more capitals is a word of its own: `createCORSOrigin`
+ * is `create cors origin`. One capital is not an acronym, thus `OAuth` stays
+ * `oauth`.
  */
-function testLabel(method: string): string {
+export function testLabel(method: string): string {
   return method
     .split('`')
     .join('')
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]{2,})([A-Z][a-z])/g, '$1 $2')
     .toLowerCase();
 }

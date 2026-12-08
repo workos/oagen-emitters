@@ -8,7 +8,8 @@ import type {
   ParameterGroup,
   TypeRef,
 } from '@workos/oagen';
-import { collectModelRefs, collectResponseHeaders, toPascalCase, walkTypeRef } from '@workos/oagen';
+import { collectModelRefs, collectResponseHeaders, walkTypeRef } from '@workos/oagen';
+import { toPascalCase } from './naming-utils.js';
 import { getSyntheticParent } from './model-utils.js';
 
 /**
@@ -241,6 +242,33 @@ export function getMountTarget(service: Service, ctx: EmitterContext): string {
     if (r.service.name === service.name) return r.mountOn;
   }
   return toPascalCase(service.name);
+}
+
+/**
+ * One representative service for each mount target. Many services can mount
+ * on one target (Applications and ApplicationClientSecrets mount on Connect).
+ * The representative is the service whose name is the target, or the first
+ * service of the group.
+ *
+ * A target has one of two forms, and the comparison accepts the two. oagen
+ * gives the service name as the IR has it to a service with no mount rule.
+ * `getMountTarget` gives the shared PascalCase form when there are no
+ * resolved operations. The two forms can be different: the shared casing
+ * writes `UserManagementCORSOrigins` for `UserManagementCorsOrigins`.
+ *
+ * Do not compare a target with a name in the casing of one emitter: a `title`
+ * language writes `Sso` for the target `SSO`.
+ */
+export function deduplicateByMount(services: Service[], ctx: EmitterContext): Service[] {
+  const byTarget = new Map<string, Service>();
+  for (const s of services) {
+    const target = getMountTarget(s, ctx);
+    const existing = byTarget.get(target);
+    if (!existing || s.name === target || toPascalCase(s.name) === target) {
+      byTarget.set(target, s);
+    }
+  }
+  return [...byTarget.values()];
 }
 
 // ---------------------------------------------------------------------------

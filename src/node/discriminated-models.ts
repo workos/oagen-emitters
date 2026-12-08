@@ -1,9 +1,8 @@
 import { tsStringLiteral, tsPropertyName, tsPropertyAccess } from './strings.js';
 import { docComment } from './utils.js';
 import type { EmitterContext, GeneratedFile, Model } from '@workos/oagen';
-import { toPascalCase, toCamelCase } from '@workos/oagen';
 import { loadRawSpec } from '../shared/model-utils.js';
-import { fileName, wireInterfaceName } from './naming.js';
+import { fileName, wireInterfaceName, toPascalCase, toCamelCase } from './naming.js';
 import { createServiceDirResolver } from './utils.js';
 
 /**

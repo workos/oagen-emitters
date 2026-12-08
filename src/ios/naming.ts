@@ -1,14 +1,17 @@
 import type { EmitterContext, Operation } from '@workos/oagen';
-import { toPascalCase, toCamelCase, resolveOperations } from '@workos/oagen';
+import { resolveOperations } from '@workos/oagen';
 import { buildResolvedLookup, lookupResolved } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, trimMountedResourceFromMethod } from '../shared/naming-utils.js';
+import { stripUrnPrefix, trimMountedResourceFromMethod, casingFor } from '../shared/naming-utils.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('ios');
 
 /**
  * Swift identifier naming, reserved-word escaping, and operation method-name
  * resolution for the iOS/Swift emitter.
  *
- * IR names are PascalCase; Swift types stay PascalCase (with acronym casing via
- * `toPascalCase`'s built-in ACRONYM_SET), methods/properties are camelCase.
+ * IR names are PascalCase; Swift types stay PascalCase (an acronym is in capitals, the
+ * `capitals` style of `ACRONYM_STYLE`), methods/properties are camelCase.
  */
 
 /**

@@ -5,6 +5,7 @@ import type { ApiSurface } from '@workos/oagen/compat';
 import { generateResources } from '../../src/kotlin/resources.js';
 import { generateEnums } from '../../src/kotlin/enums.js';
 import { baselineReordersArgs, generateTests } from '../../src/kotlin/tests.js';
+import { className } from '../../src/kotlin/naming.js';
 
 const MOUNTS: Record<string, string> = {
   DataIntegrations: 'Pipes',
@@ -176,9 +177,13 @@ function context(input: ApiSpec = spec, baseline: ApiSurface | null = surface())
   return ctx;
 }
 
+// `cls` is the class name in the shipped SDK, which is the key of the
+// baseline. The emitter can write it with a different letter case: the
+// shipped `SSO` is `Sso` in the Kotlin acronym style.
 function source(cls: string, ctx = context()): string {
-  const file = generateResources(ctx.spec.services, ctx).find((f) => f.path.endsWith(`/${cls}.kt`));
-  if (!file) throw new Error(`no ${cls}.kt`);
+  const emitted = className(cls);
+  const file = generateResources(ctx.spec.services, ctx).find((f) => f.path.endsWith(`/${emitted}.kt`));
+  if (!file) throw new Error(`no ${emitted}.kt`);
   return file.content;
 }
 
@@ -210,6 +215,60 @@ function withField(input: ApiSpec, model: string, field: string, change: { requi
 }
 
 describe('kotlin request contracts', () => {
+  it.each([
+    [true, false, true],
+    [false, true, true],
+    [false, false, false],
+    [true, true, false],
+  ])(
+    'preserves renamed parameter slots and Java overload safety (optional=%s, required=%s)',
+    (wasOptional, required, overloads) => {
+      const input: ApiSpec = {
+        ...spec,
+        models: [],
+        enums: [],
+        services: [
+          {
+            name: 'DataIntegrations',
+            operations: [
+              {
+                name: 'fetchData',
+                httpMethod: 'get',
+                path: '/pipes',
+                pathParams: [],
+                headerParams: [],
+                queryParams: [
+                  { name: 'backup_jwt_token', required, type: { kind: 'primitive', type: 'string' } },
+                  { name: 'primary_token', required: false, type: { kind: 'primitive', type: 'string' } },
+                ],
+                response: { kind: 'primitive', type: 'string' },
+                errors: [],
+                injectIdempotencyKey: false,
+              },
+            ],
+          },
+        ],
+      };
+      const ctx = context(
+        input,
+        surface({
+          'Pipes.fetchData': ['primaryToken?', `backupJWTToken${wasOptional ? '?' : ''}`, 'requestOptions?'],
+        }),
+      );
+      const code = source('Pipes', ctx);
+      expect(slots(code, 'fetchData')).toEqual([
+        'primaryToken?',
+        `backupJwtToken${required ? '' : '?'}`,
+        'requestOptions?',
+      ]);
+      expect(declaration(code, 'fetchData').includes('@JvmOverloads')).toBe(overloads);
+      expect(code).toContain('fetchData(primaryToken, backupJwtToken, requestOptions)');
+      expect(code).toContain(
+        required ? '"backup_jwt_token" to backupJwtToken' : 'params.addIfNotNull("backup_jwt_token", backupJwtToken)',
+      );
+    },
+  );
+
   it('projects union request bodies onto typed parameters and sends them, without mutating the spec', () => {
     const before = JSON.stringify(spec);
     const pipes = source('Pipes');
@@ -353,7 +412,7 @@ describe('kotlin request contracts', () => {
         'organizationId?',
         'requestOptions?',
       ]);
-      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/\[oagen\] kotlin: SSO\.getProfileAndToken: /));
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/\[oagen\] kotlin: Sso\.getProfileAndToken: /));
       expect(warn).toHaveBeenCalledWith(expect.stringMatching(/subjectToken was removed/));
     } finally {
       warn.mockRestore();

@@ -103,7 +103,7 @@ describe('kotlin/resources', () => {
       ],
     };
     const files = generateResources(services, { ...ctxFor(services), spec: spec as ApiSpec });
-    const ssoFile = files.find((file) => file.path.endsWith('/SSO.kt'));
+    const ssoFile = files.find((file) => file.path.endsWith('/Sso.kt'));
     expect(ssoFile).toBeDefined();
     expect(ssoFile!.content).toContain('fun getProfileAndToken(');
     expect(ssoFile!.content).toContain('code: String');

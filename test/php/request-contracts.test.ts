@@ -102,6 +102,43 @@ function parameters(source: string, method: string): string[] {
 }
 
 describe('PHP request contracts', () => {
+  it('preserves argument slots and required test inputs across an acronym rename', () => {
+    const input: ApiSpec = {
+      ...spec,
+      models: [],
+      enums: [],
+      services: [
+        {
+          name: 'Pipes',
+          operations: [
+            {
+              name: 'fetchData',
+              httpMethod: 'get',
+              path: '/pipes',
+              pathParams: [],
+              headerParams: [],
+              queryParams: ['backup_oidc_token', 'primary_token'].map((name) => ({
+                name,
+                required: false,
+                type: { kind: 'primitive', type: 'string' },
+              })),
+              response: { kind: 'primitive', type: 'string' },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+          ],
+        },
+      ],
+    };
+    const ctx = context(input, surface({ fetchData: ['primaryToken', 'backupOidcToken', 'options?'] }));
+    const code = resource(ctx);
+    expect(parameters(code, 'fetchData')).toEqual(['primaryToken', 'backupOIDCToken', 'options']);
+    expect(code).toMatch(/\?string \$primaryToken,\s+\?string \$backupOIDCToken,/);
+    expect(code).toContain("'backup_oidc_token' => $backupOIDCToken");
+    const tests = generateTests(input, ctx).find((f) => f.path === 'tests/Service/PipesTest.php')!.content;
+    expect(tests).toContain("fetchData(backupOIDCToken: 'test_value', primaryToken: 'test_value')");
+  });
+
   it('projects all authorization alternatives without mutating the parsed spec', () => {
     const before = JSON.stringify(spec);
     const source = resource({ ...context(), apiSurface: undefined });

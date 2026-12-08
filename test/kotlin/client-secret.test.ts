@@ -43,7 +43,7 @@ describe('kotlin/client secret', () => {
   it('imports the accessor, an extension function in com.workos, where it is called', () => {
     // The generated class is in a service package, and Kotlin resolves an
     // extension function from another package only through an import.
-    const content = generate()['src/main/kotlin/com/workos/sso/SSO.kt'];
+    const content = generate()['src/main/kotlin/com/workos/sso/Sso.kt'];
 
     expect(content).toContain('package com.workos.sso');
     const imports = importsOf(content);
@@ -68,7 +68,7 @@ describe('kotlin/client secret', () => {
         wrappers: undefined,
       })) as never,
     };
-    const content = generate(ctx)['src/main/kotlin/com/workos/sso/SSO.kt'];
+    const content = generate(ctx)['src/main/kotlin/com/workos/sso/Sso.kt'];
 
     expect(content).toContain('    clientSecret: String,');
     expect(content).toContain('"client_secret" to clientSecret');
@@ -77,7 +77,7 @@ describe('kotlin/client secret', () => {
   });
 
   it('fills client_secret from the client accessor on an operation-level hint', () => {
-    const content = generate()['src/main/kotlin/com/workos/sso/SSO.kt'];
+    const content = generate()['src/main/kotlin/com/workos/sso/Sso.kt'];
 
     expect(content).toContain('        "client_id" to workos.clientId,');
     expect(content).toContain('        "client_secret" to workos.clientSecret("getProfileAndToken")');
@@ -140,7 +140,7 @@ describe('kotlin/client secret', () => {
         },
       ] as never,
     };
-    const content = generate(ctx)['src/main/kotlin/com/workos/sso/SSO.kt'];
+    const content = generate(ctx)['src/main/kotlin/com/workos/sso/Sso.kt'];
 
     expect(content).toContain('    workos.clientSecret("getProfile")?.let { params += "client_secret" to it }');
     expect(content).not.toContain('workos.apiKey');

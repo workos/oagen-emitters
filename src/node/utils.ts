@@ -1,5 +1,4 @@
 import type { Model, EmitterContext, Service, Operation, TypeRef, Field } from '@workos/oagen';
-import { toPascalCase } from '@workos/oagen';
 export {
   collectModelRefs,
   collectEnumRefs,
@@ -15,6 +14,7 @@ import {
   resolveServiceDir,
   resolveMethodName,
   buildServiceNameMap,
+  toPascalCase,
 } from './naming.js';
 import { getMountTarget, groupByMount, declaredParams } from '../shared/resolved-ops.js';
 import { assignModelsToServices, collectModelRefs, collectFieldDependencies } from '@workos/oagen';

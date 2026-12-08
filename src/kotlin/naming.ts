@@ -3,30 +3,17 @@ import {
   buildExportedClassNameSet as buildExportedClassNameSetShared,
   resolveServiceTarget as resolveServiceTargetShared,
 } from '../shared/service-name-collision.js';
-import { toPascalCase, toCamelCase, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import { deprecationMessage } from '../shared/deprecation.js';
 import { buildResolvedLookup, lookupMethodName, getMountTarget } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, trimMountedResourceFromMethod as trimMountedResource } from '../shared/naming-utils.js';
+import {
+  stripUrnPrefix,
+  trimMountedResourceFromMethod as trimMountedResource,
+  casingFor,
+} from '../shared/naming-utils.js';
 
-/**
- * Acronyms that should appear fully uppercase in PascalCase identifiers.
- * `toPascalCase` would otherwise titlecase them (e.g. `Sso`, `Pkce`, `Mfa`).
- * Both [className] and [apiClassName] consult this list so model and service
- * class names stay consistent (e.g. `SsoConnection` -> `SSOConnection`).
- */
-const PASCAL_ACRONYMS = ['SSO', 'PKCE', 'MFA'];
-
-function uppercaseAcronyms(pascal: string): string {
-  let result = pascal;
-  for (const acronym of PASCAL_ACRONYMS) {
-    // Match the titlecased form (e.g. `Sso`) at any position where it stands
-    // as a complete word (followed by an uppercase letter, digit, or end).
-    const titled = acronym.charAt(0) + acronym.slice(1).toLowerCase();
-    const re = new RegExp(`${titled}(?=[A-Z0-9]|$)`, 'g');
-    result = result.replace(re, acronym);
-  }
-  return result;
-}
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('kotlin');
 
 /**
  * Type names Kotlin resolves without an import — `kotlin.*`,
@@ -99,7 +86,7 @@ const KOTLIN_RESERVED_TYPE_NAMES = new Set([
 
 /** PascalCase identifier with acronym preservation, as written (no built-in guard). */
 export function pascalName(name: string): string {
-  return uppercaseAcronyms(toPascalCase(stripUrnPrefix(name)));
+  return toPascalCase(stripUrnPrefix(name));
 }
 
 let takenTypeNames: ReadonlySet<string> = new Set();

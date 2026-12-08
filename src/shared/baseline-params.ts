@@ -1,9 +1,67 @@
+import type { EmitterContext } from '@workos/oagen';
 import type { ApiParam } from '@workos/oagen/compat';
+
+/**
+ * The record for `name`. An exact match wins. If there is none, a record
+ * whose name is different in letter case only is the same symbol: a change of
+ * acronym casing renamed it (`SSO` is now `Sso`, `deleteCorsOrigin` is now
+ * `deleteCORSOrigin`). Two such records make the match ambiguous, and then
+ * there is no result.
+ */
+export function lookupIgnoringCase<T>(records: Readonly<Record<string, T>> | undefined, name: string): T | undefined {
+  if (!records) return undefined;
+  if (Object.hasOwn(records, name)) return records[name];
+  const lower = name.toLowerCase();
+  const matches = Object.keys(records).filter((key) => key.toLowerCase() === lower);
+  return matches.length === 1 ? records[matches[0]] : undefined;
+}
+
+/**
+ * The shipped signature of `className.method` from the api-surface baseline,
+ * when the run has one. The lookup survives a rename that changes letter case
+ * only (see `lookupIgnoringCase`). Without that, such a rename drops the
+ * shipped parameter order of each method of the class.
+ */
+export function baselineMethodParams(ctx: EmitterContext, className: string, method: string): ApiParam[] | undefined {
+  const baselineClass = lookupIgnoringCase(ctx.apiSurface?.classes, className);
+  return lookupIgnoringCase(baselineClass?.methods, method)?.[0]?.params;
+}
 
 /** A rendered method parameter: its bare name and whether callers may omit it. */
 export interface BaselineOrderedParam {
   name: string;
   optional: boolean;
+}
+
+/**
+ * Match shipped parameter names to current declarations. Reserve every exact
+ * match first, then accept case-only renames that are unique on both sides.
+ * A fallback must not steal a later exact match or collapse two shipped slots.
+ * Keys retain the baseline spelling; values retain the current spelling.
+ */
+export function matchBaselineParams<T extends { name: string }>(
+  params: readonly T[],
+  baseline: readonly ApiParam[],
+): Map<string, T> {
+  const remaining = new Map(params.map((param) => [param.name, param]));
+  const unmatched = new Set(baseline.map((param) => param.name));
+  const matches = new Map<string, T>();
+  for (const previous of baseline) {
+    const exact = remaining.get(previous.name);
+    if (!exact) continue;
+    matches.set(previous.name, exact);
+    remaining.delete(exact.name);
+    unmatched.delete(previous.name);
+  }
+  for (const name of unmatched) {
+    const lower = name.toLowerCase();
+    if ([...unmatched].filter((other) => other.toLowerCase() === lower).length !== 1) continue;
+    const candidates = [...remaining.values()].filter((param) => param.name.toLowerCase() === lower);
+    if (candidates.length !== 1) continue;
+    matches.set(name, candidates[0]);
+    remaining.delete(candidates[0].name);
+  }
+  return matches;
 }
 
 export interface PreserveParameterOrderOptions<T extends BaselineOrderedParam> {
@@ -31,7 +89,7 @@ export interface PreserveParameterOrderOptions<T extends BaselineOrderedParam> {
 }
 
 /**
- * Keep the baseline's parameter names and positions and append every newer
+ * Keep the baseline's parameter positions (including after case-only renames) and append every newer
  * parameter after them, in schema order. The baseline is the method's
  * signature in the SDK as shipped (`ctx.apiSurface`), so a positional call
  * written against it keeps its meaning across regenerations.
@@ -56,15 +114,16 @@ export function preserveParameterOrder<T extends BaselineOrderedParam>(
     return { params: [...params], pinned: false };
   };
   const byName = new Map(params.map((param) => [param.name, param]));
+  const matched = matchBaselineParams(params, baseline);
   const ordered: T[] = [];
   for (const previous of baseline) {
-    const param = byName.get(previous.name);
+    const param = matched.get(previous.name);
     if (!param) return regenerate(`baseline parameter ${show(previous.name)} was removed`);
     if (previous.optional && !param.optional && !options.allowRequiredAfterOptional) {
       return regenerate(`baseline parameter ${show(previous.name)} became required`);
     }
     ordered.push(!previous.optional && options.makeRequired ? options.makeRequired(param) : param);
-    byName.delete(previous.name);
+    byName.delete(param.name);
   }
   for (const [name, param] of byName) {
     if (!param.optional && !options.allowRequiredAfterOptional) {

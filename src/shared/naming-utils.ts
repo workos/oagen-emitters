@@ -1,44 +1,62 @@
+import { createCasing, type AcronymStyle, type Casing } from '@workos/oagen';
+
 // ---------------------------------------------------------------------------
-// Shared acronym fixes
+// WorkOS naming policy (the casing implementation lives in @workos/oagen)
 // ---------------------------------------------------------------------------
 
 /**
- * Base set of acronym corrections applied after PascalCase conversion.
- * These are domain-specific terms that `toPascalCase` produces as e.g.
- * "Sso" but should be rendered as "SSO" in every SDK language.
+ * Additional acronyms used by the WorkOS API. All emitters share this set;
+ * each language chooses how to render it through ACRONYM_STYLE below.
+ * Matching, word splitting and canonical spellings belong to oagen.
  *
- * Language emitters can extend this with additional entries (e.g. Go adds
- * API, URL, HTTP, JSON, etc. per Go naming conventions).
+ * `IP` is also in the two-letter list of oagen, which only the `two-letter`
+ * style reads. Without `IP` in this set, a `capitals` SDK writes `Ip` where
+ * C# and Kotlin write `IP`.
  */
-export const BASE_ACRONYM_FIXES: readonly [RegExp, string][] = [
-  [/Workos/g, 'WorkOS'],
-  [/Sso/g, 'SSO'],
-  [/Mfa/g, 'MFA'],
-  [/Jwt/g, 'JWT'],
-  [/Cors/g, 'CORS'],
-  [/Saml/g, 'SAML'],
-  [/Scim/g, 'SCIM'],
-  [/Rbac/g, 'RBAC'],
-  [/Oauth/g, 'OAuth'],
-  [/Oidc/g, 'OIDC'],
-];
+export const SDK_ACRONYMS: ReadonlySet<string> = new Set(['CORS', 'IP', 'MFA', 'OIDC', 'PKCE', 'RBAC']);
 
 /**
- * Apply acronym corrections to a PascalCase string.
- * Uses the base set by default; pass extra entries for language-specific
- * conventions (e.g. Go's `[/Api(?=[A-Z]|$)/g, 'API']`).
+ * The naming convention selected by each SDK. TypeScript and PHP have no
+ * prescribed acronym style; capitals matches their hand-written SDK code.
+ * C# and Kotlin preserve two-letter initialisms, while Rust title-cases them.
+ * A change of style renames public identifiers in that SDK.
  */
-export function applyAcronymFixes(s: string, extra?: readonly [RegExp, string][]): string {
-  let result = s;
-  for (const [pattern, replacement] of BASE_ACRONYM_FIXES) {
-    result = result.replace(pattern, replacement);
-  }
-  if (extra) {
-    for (const [pattern, replacement] of extra) {
-      result = result.replace(pattern, replacement);
-    }
-  }
-  return result;
+export const ACRONYM_STYLE = {
+  android: 'two-letter',
+  dotnet: 'two-letter',
+  elixir: 'capitals',
+  go: 'capitals',
+  ios: 'capitals',
+  kotlin: 'two-letter',
+  node: 'capitals',
+  php: 'capitals',
+  python: 'capitals',
+  ruby: 'capitals',
+  rust: 'title',
+} as const satisfies Record<string, AcronymStyle>;
+
+export type SdkLanguage = keyof typeof ACRONYM_STYLE;
+
+const CASING = {
+  capitals: createCasing({ acronyms: SDK_ACRONYMS, spellings: ['WorkOS'] }),
+  title: createCasing({ acronyms: SDK_ACRONYMS, spellings: ['WorkOS'], acronymStyle: 'title' }),
+  'two-letter': createCasing({ acronyms: SDK_ACRONYMS, spellings: ['WorkOS'], acronymStyle: 'two-letter' }),
+};
+
+/** Shared IR/prose casing. Emitters use casingFor to select their own policy. */
+export const { toPascalCase, toCamelCase } = CASING.capitals;
+
+/** Bind an emitter's policy once in its naming.ts. */
+export function casingFor(language: SdkLanguage): Casing {
+  return CASING[ACRONYM_STYLE[language]];
+}
+
+/**
+ * Restore the brand in an already-cased, caller-supplied name. Applying full
+ * casing to a namespace would also change unrelated capitals such as AcmeAPI.
+ */
+export function withBrandSpelling(s: string): string {
+  return s.replace(/Workos(?=[A-Z0-9]|$)/g, 'WorkOS');
 }
 
 // ---------------------------------------------------------------------------

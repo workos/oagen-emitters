@@ -692,21 +692,21 @@ describe('dotnet/resources', () => {
     const optContent = optionsFile.content;
 
     // Abstract base class (prefixed with service name)
-    expect(optContent).toContain('public abstract class FGAParentResource { }');
+    expect(optContent).toContain('public abstract class FgaParentResource { }');
 
     // Concrete variant: ById
-    expect(optContent).toContain('public class FGAParentResourceById : FGAParentResource');
+    expect(optContent).toContain('public class FgaParentResourceById : FgaParentResource');
     expect(optContent).toContain('public string ParentResourceId { get; set; } = default!;');
 
     // Concrete variant: ByExternalId
-    expect(optContent).toContain('public class FGAParentResourceByExternalId : FGAParentResource');
+    expect(optContent).toContain('public class FgaParentResourceByExternalId : FgaParentResource');
     expect(optContent).toContain('public string ParentResourceTypeSlug { get; set; } = default!;');
     expect(optContent).toContain('public string ParentResourceExternalId { get; set; } = default!;');
 
     // Group property on options class with JsonIgnore
     expect(optContent).toContain('[JsonIgnore]');
     expect(optContent).toContain('[STJS.JsonIgnore]');
-    expect(optContent).toContain('public FGAParentResource ParentResource { get; set; } = default!;');
+    expect(optContent).toContain('public FgaParentResource ParentResource { get; set; } = default!;');
 
     // Grouped params should NOT appear as individual properties
     expect(optContent).not.toMatch(/\[JsonProperty\("parent_resource_id"\)\]/);
