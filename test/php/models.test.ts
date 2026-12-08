@@ -4,6 +4,12 @@ import { defaultSdkBehavior } from '@workos/oagen';
 import { spawnSync } from 'node:child_process';
 import { generateModels } from '../../src/php/models.js';
 import { generateRuntime } from '../../src/php/runtime.js';
+import {
+  constructorSurface,
+  fieldsSurface,
+  stringModel,
+  withBaseline,
+} from '../shared/constructor-baseline-fixture.js';
 
 const hasPhp = spawnSync('php', ['--version'], { timeout: 5000 }).status === 0;
 
@@ -741,5 +747,89 @@ echo json_encode([$event, $set->toArray(), $roundTrip, $indexed], JSON_THROW_ON_
     expect(roundTrip).toEqual(event);
     // Only a sequential int key left: still an object on the wire.
     expect(indexed).toEqual({ '0': 'a' });
+  });
+});
+
+describe('generateModels constructor order', () => {
+  /** The promoted constructor parameters in `content`, in order; `name?` has a default. */
+  const constructorOf = (content: string): string[] => {
+    const signature = content.slice(content.indexOf('__construct('), content.indexOf('    ) {'));
+    return [...signature.matchAll(/public \S+ \$(\w+)( = null)?,/g)].map((m) => `${m[1]}${m[2] ? '?' : ''}`);
+  };
+  const emit = (model: Model, baseline?: EmitterContext['apiSurface']): string =>
+    findModel(generateModels([model], withBaseline(ctx, baseline)), model.name)!.content;
+  /** The baseline as the PHP extractor writes it: the promoted properties, in constructor order. */
+  const shipped = (name: string, params: string[]) => fieldsSurface('php', name, params, { sorted: false });
+
+  // The schema inserted the optional `x` between `a` and `b`.
+  const inserted = stringModel('Token', ['id', 'a?', 'x?', 'b?']);
+
+  it('keeps the schema order without a baseline', () => {
+    expect(constructorOf(emit(inserted))).toEqual(['id', 'a?', 'x?', 'b?']);
+    expect(constructorOf(emit(inserted, shipped('Other', ['id', 'a?', 'b?'])))).toEqual(['id', 'a?', 'x?', 'b?']);
+  });
+
+  it('puts an optional property that the schema inserted after the baseline parameters', () => {
+    expect(constructorOf(emit(inserted, shipped('Token', ['id', 'a?', 'b?'])))).toEqual(['id', 'a?', 'b?', 'x?']);
+  });
+
+  it('reads constructorParams when the baseline states the constructor', () => {
+    const stated = constructorSurface('php', 'Token', ['id', 'b?', 'a?']);
+    expect(constructorOf(emit(inserted, stated))).toEqual(['id', 'b?', 'a?', 'x?']);
+  });
+
+  it('does not read the fields of a class that has other properties as its constructor', () => {
+    // A property in the class body is not a constructor parameter, and the
+    // extractor then sets `fieldOptionalityUnknown`.
+    const unknown = fieldsSurface('php', 'Token', ['id', 'b?', 'a?'], { sorted: false, fieldOptionalityUnknown: true });
+    expect(constructorOf(emit(inserted, unknown))).toEqual(['id', 'a?', 'x?', 'b?']);
+  });
+
+  it('keeps the required group first for a new required property', () => {
+    // PHP deprecates a required parameter after an optional one.
+    const model = stringModel('Token', ['tenant', 'id', 'a?', 'x?']);
+    expect(constructorOf(emit(model, shipped('Token', ['id', 'a?'])))).toEqual(['id', 'tenant', 'a?', 'x?']);
+  });
+
+  it('keeps a relaxed property in its slot, without a default, while a required one follows it', () => {
+    // `id` was required and is optional now. `name` is still required.
+    const model = stringModel('Token', ['id?', 'name', 'a?']);
+    const content = emit(model, shipped('Token', ['id', 'name', 'a?']));
+    expect(constructorOf(content)).toEqual(['id', 'name', 'a?']);
+    expect(content).toContain('public ?string $id,');
+    // `fromArray` passes each argument by name, so it does not need the default.
+    expect(content).toContain("id: $data['id'] ?? null,");
+  });
+
+  it('does not change the order of the keys that toArray writes', () => {
+    const keys = (content: string) =>
+      [...content.split('public function toArray(): array')[1].matchAll(/'(\w+)' => /g)].map((m) => m[1]);
+    expect(keys(emit(inserted, shipped('Token', ['id', 'a?', 'b?'])))).toEqual(keys(emit(inserted)));
+  });
+
+  it.skipIf(!hasPhp)('keeps the meaning of a positional call that worked against the shipped class', () => {
+    // The shipped class is `Token(id, a = null, b = null)`. A caller wrote
+    // `new Token('id_1', 'old_a', 'old_b')`.
+    const bind = (content: string): Record<string, string | null> => {
+      const program = `<?php
+declare(strict_types=1);
+${generateModels([inserted], ctx).find((f) => f.path.endsWith('JsonSerializableTrait.php'))!.content}
+${content}
+namespace Caller;
+echo json_encode(get_object_vars(new \\WorkOS\\Resource\\Token('id_1', 'old_a', 'old_b')), JSON_THROW_ON_ERROR);
+`;
+      const run = spawnSync('php', ['-n'], { input: program, encoding: 'utf8', timeout: 15000 });
+      expect(run.stderr).toBe('');
+      expect(run.status, run.stdout || run.stderr).toBe(0);
+      return JSON.parse(run.stdout);
+    };
+    // Without the baseline, the argument for `b` binds to the new `x`.
+    expect(bind(emit(inserted))).toEqual({ id: 'id_1', a: 'old_a', x: 'old_b', b: null });
+    expect(bind(emit(inserted, shipped('Token', ['id', 'a?', 'b?'])))).toEqual({
+      id: 'id_1',
+      a: 'old_a',
+      b: 'old_b',
+      x: null,
+    });
   });
 });
