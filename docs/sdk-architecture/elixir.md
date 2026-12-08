@@ -138,6 +138,12 @@ Key points:
 - `to_map/1` produces string-keyed maps and drops `nil` values.
 - Field order: required fields first, then optional — mirrored in `defstruct` and `@type t`.
 - Generic models (`typeParams`) degrade to `term()` for the parameterized fields.
+- Catch-all map (`additionalProperties` on a component, the last IR field): the
+  `:additional_properties` struct key, which names no wire key. `from_map/1`
+  fills it with `Map.drop(map, [named keys])` (the whole map when the model has
+  no named field), each value cast as a named field of that type is.
+  `to_map/1` merges the entries with the named fields at the top level, entries
+  first, so a named field keeps its own key.
 
 ## Enum Pattern
 
