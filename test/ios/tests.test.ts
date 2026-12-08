@@ -52,19 +52,62 @@ describe('ios/tests', () => {
     expect(paths).not.toContain('Tests/WorkOSTests/TransportBehaviorTests.swift');
   });
 
-  it('asserts the test client API key in a full-surface SDK only', () => {
-    const full = fileByPath(generateTests(spec, ctx), 'Tests/WorkOSTests/OrganizationsTests.swift');
-    expect(full).toContain('#expect(client.configuration.apiKey == "sk_test_123")');
+  it('emits no existence-only reachability test and asserts no API key', () => {
+    // The runtime contract forbids a test that only asserts a symbol exists, and
+    // a public client holds no API key, so no suite may assert one in either mode.
+    for (const mode of [ctx, { ...ctx, publicClient: true }]) {
+      const suite = fileByPath(generateTests(spec, mode), 'Tests/WorkOSTests/OrganizationsTests.swift');
+      expect(suite).not.toContain('resourceIsReachable');
+      expect(suite).not.toContain('configuration.apiKey');
+    }
+  });
 
-    // A public client holds no API key, so the generated reachability test
-    // must not assert one: the SDK's configuration can drop the field.
-    const publicSuite = fileByPath(
-      generateTests(spec, { ...ctx, publicClient: true }),
-      'Tests/WorkOSTests/OrganizationsTests.swift',
-    );
-    expect(publicSuite).toContain('@Test func resourceIsReachable() {');
-    expect(publicSuite).toContain('_ = client.organizations');
-    expect(publicSuite).not.toContain('configuration.apiKey');
+  it('emits no file for a mount group whose every operation is unsampleable', () => {
+    const weird: ApiSpec = {
+      ...spec,
+      services: [
+        {
+          name: 'Weird',
+          operations: [
+            {
+              name: 'do_thing',
+              httpMethod: 'post',
+              path: '/weird',
+              pathParams: [],
+              queryParams: [],
+              headerParams: [],
+              requestBody: { kind: 'model', name: 'UnionBody' },
+              response: { kind: 'model', name: 'Organization' },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+          ],
+        },
+      ],
+      models: [
+        ...spec.models,
+        {
+          name: 'UnionBody',
+          fields: [
+            {
+              name: 'payload',
+              type: {
+                kind: 'union',
+                variants: [
+                  { kind: 'model', name: 'A' },
+                  { kind: 'model', name: 'B' },
+                ],
+              },
+              required: true,
+            },
+          ],
+        },
+      ],
+    };
+    const paths = generateTests(weird, { ...ctx, spec: weird }).map((f) => f.path);
+    // No sampleable operation means no tests: emit no file rather than an empty
+    // suite, which would read as coverage while asserting nothing.
+    expect(paths).not.toContain('Tests/WorkOSTests/WeirdTests.swift');
   });
 
   it('emits a wire-level test per operation in each mount-group suite', () => {
@@ -72,7 +115,6 @@ describe('ios/tests', () => {
     const suite = fileByPath(files, 'Tests/WorkOSTests/OrganizationsTests.swift');
     expect(suite).toContain('import Testing');
     expect(suite).toContain('@Suite struct OrganizationsTests {');
-    expect(suite).toContain('@Test func resourceIsReachable() {');
     // Behavioral test: performs the call and asserts the outgoing request
     // and the decoded response, not just type existence.
     expect(suite).toContain('SendsExpectedRequest() async throws {');
