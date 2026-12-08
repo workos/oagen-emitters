@@ -153,6 +153,21 @@ export function isCatchAllField(model: Pick<Model, 'fields'>, field: Model['fiel
   return catchAllField(model) === field;
 }
 
+/**
+ * The key a fixture writes the sample entry of the catch-all map under: `key`,
+ * or `extra_key`, `extra_key_2`, … when a named field already claims each
+ * earlier one. Undefined for a model with no catch-all field.
+ */
+export function catchAllFixtureKey(model: Pick<Model, 'fields'>): string | undefined {
+  const catchAll = catchAllField(model);
+  if (!catchAll) return undefined;
+  const named = new Set(model.fields.filter((f) => f !== catchAll).map((f) => f.name));
+  if (!named.has('key')) return 'key';
+  let key = 'extra_key';
+  for (let n = 2; named.has(key); n++) key = `extra_key_${n}`;
+  return key;
+}
+
 export function unwrapNullableRef(ref: TypeRef): TypeRef {
   return ref.kind === 'nullable' ? ref.inner : ref;
 }
