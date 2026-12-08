@@ -733,6 +733,11 @@ describe('rust/tests: catch-all map field', () => {
     { name: 'VaultKey', fields: [{ name: 'id', type: str, required: true }] },
     { name: 'VaultKeyMap', fields: [catchAll({ kind: 'model', name: 'VaultKey' })] },
     { name: 'Mixed', fields: [{ name: 'key', type: str, required: true }, catchAll(str)] },
+    // A required named field and an optional one: the fixture sets `id` only.
+    {
+      name: 'Labeled',
+      fields: [{ name: 'id', type: str, required: true }, { name: 'label', type: str, required: false }, catchAll(str)],
+    },
     // Reached only through a field of `Holder`.
     { name: 'Nested', fields: [catchAll(str)] },
     { name: 'Holder', fields: [{ name: 'nested', type: { kind: 'model', name: 'Nested' }, required: true }] },
@@ -755,6 +760,7 @@ describe('rust/tests: catch-all map field', () => {
       operations: [
         get('list_keys', '/vault/keys', 'VaultKeyMap'),
         get('get_mixed', '/vault/mixed', 'Mixed'),
+        get('get_labeled', '/vault/labeled', 'Labeled'),
         get('get_holder', '/vault/holder', 'Holder'),
         get('get_tree', '/vault/tree', 'Tree'),
         get('get_key', '/vault/key', 'VaultKey'),
@@ -794,6 +800,36 @@ describe('rust/tests: catch-all map field', () => {
     expect(content).toContain('    assert!(written.get("extra_key").is_some(), ');
   });
 
+  it('asserts that an entry does not take the wire key of a named field, set or absent', () => {
+    // The test puts the sample entry under each named key: `id`, which the
+    // fixture sets, and `label`, which it does not. The JSON must not change:
+    // no entry under a named key, and no key two times.
+    expect(content).toContain(
+      [
+        'fn labeled_catch_all_round_trip() {',
+        '    let fixture = include_str!("fixtures/labeled.json");',
+        '    let model: workos::models::Labeled = serde_json::from_str(fixture).expect("parse fixture");',
+        '    let entries = model.additional_properties.as_ref().expect("the catch-all map");',
+        '    assert!(entries.contains_key("key"), "expected the fixture entry in the catch-all map");',
+        '    assert_eq!(entries.len(), 1, "expected no named field in the catch-all map");',
+        '    let written = serde_json::to_value(&model).expect("serialize model");',
+        '    assert!(written.get("key").is_some(), "expected the entry at the top level");',
+        '    assert!(written.get("additionalProperties").is_none(), "expected no wrapper key");',
+        '    let read_back: workos::models::Labeled = serde_json::from_value(written.clone()).expect("read the written model");',
+        '    assert_eq!(serde_json::to_value(&read_back).expect("serialize model"), written, "expected an equal value after the round trip");',
+        '    let entry = entries.get("key").cloned().expect("the fixture entry");',
+        '    let mut clashing = model.clone();',
+        '    let map = clashing.additional_properties.get_or_insert_default();',
+        '    map.insert("id".to_string(), entry.clone());',
+        '    map.insert("label".to_string(), entry.clone());',
+        '    assert_eq!(serde_json::to_string(&clashing).expect("serialize model"), serde_json::to_string(&model).expect("serialize model"), "expected no entry under the key of a named field");',
+        '}',
+      ].join('\n'),
+    );
+    // A model that is only the map has no named key: its test does not change.
+    expect(content.match(/let mut clashing = model\.clone\(\);/g)).toHaveLength(2);
+  });
+
   it('covers a model that only a field of a response reaches', () => {
     expect(content).toContain('fn nested_catch_all_round_trip() {');
   });
@@ -803,6 +839,6 @@ describe('rust/tests: catch-all map field', () => {
     expect(content).not.toContain('fn holder_catch_all_round_trip');
     // The values of `Tree` lead back to `Tree`: the fixture has no entry to read.
     expect(content).not.toContain('fn tree_catch_all_round_trip');
-    expect(content.match(/_catch_all_round_trip\(\)/g)).toHaveLength(3);
+    expect(content.match(/_catch_all_round_trip\(\)/g)).toHaveLength(4);
   });
 });

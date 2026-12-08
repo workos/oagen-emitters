@@ -195,7 +195,9 @@ function catchAllModelsReachedBy(resolvedOps: ResolvedOperation[], modelMap: Map
  * the model back. The fixture holds the sample entry at the top level
  * (`catchAllFixtureKey`), as the API sends it. The test fails if the entry is
  * not in the map after the read, or not at the top level after the write.
- * The result is null when the fixture has no sample entry.
+ * For a model with named fields, it also fails if an entry takes the wire key
+ * of a named field on write. The result is null when the fixture has no
+ * sample entry.
  */
 function renderCatchAllTest(
   model: Model,
@@ -227,6 +229,34 @@ function renderCatchAllTest(
   // Only the catch-all map must not have that name on the wire.
   if (!model.fields.some((f) => f !== catchAll && f.name === 'additionalProperties')) {
     lines.push('    assert!(written.get("additionalProperties").is_none(), "expected no wrapper key");');
+  }
+  // A model with named fields: an entry of the map must not have the wire key
+  // of a named field, set or not. The fixture sets each required field and no
+  // optional field, so one model covers the two cases. Put the sample entry
+  // under each named key: the JSON must stay the same, with no key two times.
+  const namedKeys = [...new Set(model.fields.filter((f) => f !== catchAll).map((f) => f.name))];
+  if (namedKeys.length > 0) {
+    const type = `${crate}::models::${typeName(model.name)}`;
+    lines.push(
+      `    let read_back: ${type} = serde_json::from_value(written.clone()).expect("read the written model");`,
+    );
+    lines.push(
+      '    assert_eq!(serde_json::to_value(&read_back).expect("serialize model"), written, "expected an equal value after the round trip");',
+    );
+    lines.push(`    let entry = entries.get(${keyLiteral}).cloned().expect("the fixture entry");`);
+    lines.push('    let mut clashing = model.clone();');
+    lines.push(
+      catchAll.required
+        ? `    let map = &mut clashing.${field};`
+        : `    let map = clashing.${field}.get_or_insert_default();`,
+    );
+    // One statement for each key: clippy refuses a loop over one element.
+    for (const named of namedKeys) {
+      lines.push(`    map.insert(${JSON.stringify(named)}.to_string(), entry.clone());`);
+    }
+    lines.push(
+      '    assert_eq!(serde_json::to_string(&clashing).expect("serialize model"), serde_json::to_string(&model).expect("serialize model"), "expected no entry under the key of a named field");',
+    );
   }
   lines.push('}');
   return lines;

@@ -8,6 +8,7 @@ import {
   humanize,
   primeReservedTypeNames,
   typealiasFile,
+  KTLINT_MAX_LINE_LENGTH,
 } from './naming.js';
 import { enumCanonicalMap } from './enums.js';
 import {
@@ -512,9 +513,62 @@ function constructorParamName(field: Field): string {
   return domainPropertyName(field).replace(/`/g, '');
 }
 
+/**
+ * The wire keys of the named properties that the data class of `model` has
+ * beside its catch-all map. The result is empty when the class has no
+ * catch-all map, or is only the map. The test emitter uses it.
+ */
+export function dataClassNamedWireKeys(model: Model, ctx: EmitterContext): string[] {
+  const catchAll = dataClassCatchAll(model);
+  return catchAll ? namedWireKeys(constructorFieldOrder(model, ctx), catchAll) : [];
+}
+
+/**
+ * The wire keys of the named properties of a data class that has the
+ * catch-all map `catchAll`: the `@JsonProperty` name of each field that
+ * `renderFields` keeps. `fields` is in constructor order, as `renderFields`
+ * gets it, so the two keep the same field of each property name.
+ */
+function namedWireKeys(fields: Field[], catchAll: Field): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const field of fields) {
+    const kotlinName = domainPropertyName(field);
+    if (seen.has(kotlinName)) continue;
+    seen.add(kotlinName);
+    if (field !== catchAll) keys.push(field.name);
+  }
+  return keys;
+}
+
+/**
+ * The annotation that keeps an entry of the catch-all map out of the key of a
+ * named property on write. `@JsonAnyGetter` gives Jackson the full map.
+ * Without this annotation, an entry that has the JSON name of a named
+ * property gives that key two times, also when the property is null: the
+ * mapper of the SDK writes null properties. A read of that JSON moves the
+ * entry into the named property, or fails.
+ *
+ * `@JsonIgnoreProperties` on a map property makes Jackson ignore the entries
+ * with those keys. It has this effect on the map of an any-getter too. The
+ * result is one line, or one key on each line when one line is too long.
+ */
+function ignoredEntryKeysAnnotation(keys: string[]): string[] {
+  const literals = keys.map((key) => ktStringLiteral(key));
+  const oneLine = `@get:JsonIgnoreProperties(${literals.join(', ')})`;
+  // Two spaces of indent come before the annotation in the class body.
+  if (oneLine.length + 2 <= KTLINT_MAX_LINE_LENGTH) return [oneLine];
+  return [
+    '@get:JsonIgnoreProperties(',
+    ...literals.map((literal, i) => `  ${literal}${i === literals.length - 1 ? '' : ','}`),
+    ')',
+  ];
+}
+
 function renderFields(fields: Field[], overrideFields: Set<string> = new Set(), catchAll?: Field): string[] {
   const seen = new Set<string>();
   const lines: string[] = [];
+  const namedKeys = catchAll ? namedWireKeys(fields, catchAll) : [];
 
   for (const rawField of fields) {
     const field = promoteFieldType(rawField);
@@ -559,6 +613,8 @@ function renderFields(fields: Field[], overrideFields: Set<string> = new Set(), 
       // then fails on some payloads.
       annotations.push('@param:JsonAnySetter');
       annotations.push('@get:JsonAnyGetter');
+      // A model that is only the map has no named key, and needs no filter.
+      if (namedKeys.length > 0) annotations.push(...ignoredEntryKeysAnnotation(namedKeys));
     } else {
       annotations.push(`@JsonProperty(${ktStringLiteral(field.name)})`);
     }

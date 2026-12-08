@@ -419,6 +419,9 @@ describe('rust/models: catch-all map field', () => {
     expect(rs).not.toContain('rename');
     // An entry of the wrong type is an error, not a silent `None`.
     expect(rs.endsWith(helper)).toBe(true);
+    // No named field, so no key to keep the entries out of: no write filter.
+    expect(rs).not.toContain('"serialize_catch_all"');
+    expect(rs).not.toContain('fn serialize_catch_all');
   });
 
   it('keeps the named fields of a mixed model as they are and flattens the map after them', () => {
@@ -433,13 +436,63 @@ describe('rust/models: catch-all map field', () => {
         '    pub label: Option<String>,',
         '    /// Additional properties not captured by named fields',
         '    #[serde(flatten, deserialize_with = "deserialize_catch_all")]',
+        '    #[serde(serialize_with = "serialize_catch_all")]',
         '    #[serde(skip_serializing_if = "Option::is_none", default)]',
         '    pub additional_properties: Option<std::collections::HashMap<String, String>>,',
         '}',
       ].join('\n'),
     );
-    expect(rs.endsWith(helper)).toBe(true);
+    expect(rs).toContain(helper);
     expect(rs.match(/fn deserialize_catch_all/g)).toHaveLength(1);
+  });
+
+  it('does not write an entry that has the wire key of a named field, set or absent', () => {
+    // serde writes the entries of a flattened map beside the named fields. An
+    // entry with the key of a named field gives that key two times, or takes
+    // the key of a field that is `None`. The write function has the wire key
+    // of each named field, required (`id`, `type`) and optional (`label`).
+    const rs = content('mixed');
+    expect(
+      rs.endsWith(
+        [
+          '',
+          '/// Writes each entry of the catch-all map at the top level. It does not write',
+          '/// an entry that has the key of a named field: that key is the key of the field.',
+          'fn serialize_catch_all<S, T>(',
+          '    entries: &Option<std::collections::HashMap<String, T>>,',
+          '    serializer: S,',
+          ') -> Result<S::Ok, S::Error>',
+          'where',
+          '    S: serde::Serializer,',
+          '    T: Serialize,',
+          '{',
+          '    #[rustfmt::skip]',
+          '    const NAMED_KEYS: &[&str] = &[',
+          '        "id",',
+          '        "type",',
+          '        "label",',
+          '    ];',
+          '    let entries = entries.iter().flatten();',
+          '    serializer.collect_map(entries.filter(|(key, _)| !NAMED_KEYS.contains(&key.as_str())))',
+          '}',
+          '',
+        ].join('\n'),
+      ),
+    ).toBe(true);
+    expect(rs.match(/fn serialize_catch_all/g)).toHaveLength(1);
+  });
+
+  it('keeps the wire key of a declared `additionalProperties` property out of the entries too', () => {
+    // The document declares a map property with that name, and has the
+    // keyword too. The property is a named field with that wire key.
+    const both: Model = {
+      name: 'Both',
+      fields: [{ name: 'additionalProperties', type: { kind: 'map', valueType: str }, required: true }, catchAll(str)],
+    };
+    const rs = generateModels([both], ctx, new UnionRegistry()).find((f) => f.path === 'src/models/both.rs')!.content;
+    expect(rs).toContain('    #[serde(rename = "additionalProperties")]\n    pub additional_properties: ');
+    expect(rs).toContain('    #[serde(serialize_with = "serialize_catch_all")]\n');
+    expect(rs).toContain('    const NAMED_KEYS: &[&str] = &[\n        "additionalProperties",\n    ];');
   });
 
   it('leaves a model with no catch-all map, and a property named `additionalProperties`, as they are', () => {

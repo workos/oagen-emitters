@@ -420,6 +420,32 @@ describe('android/models: catch-all map field', () => {
     expect(kt).not.toContain('@Suppress');
   });
 
+  it('does not write an entry that has the wire key of a named property, set or null', () => {
+    // The serializer writes the named properties and the entries itself. Its
+    // `namedKeys` holds the wire key of each named property, required (`id`)
+    // and optional (`connection_type`), not the Kotlin name. The write drops
+    // each entry with one of those keys. So an entry cannot take the key of a
+    // property that has a value, or of one that is null and thus not written.
+    const kt = render([vaultKey, mixed], 'Mixed');
+    expect(kt).toContain(
+      [
+        '        private val namedKeys =',
+        '            setOf(',
+        '                "id",',
+        '                "connection_type",',
+        '            )',
+      ].join('\n'),
+    );
+    expect(kt).toContain(
+      [
+        '            val fields = output.json.encodeToJsonElement(NamedFields.serializer(), named).jsonObject',
+        '            val rest = output.json.encodeToJsonElement(entries, value.additionalProperties.orEmpty()).jsonObject',
+        '            // A named property owns its key. Do not write an entry that has that key.',
+        '            output.encodeJsonElement(JsonObject(fields + rest.filterKeys { it !in namedKeys }))',
+      ].join('\n'),
+    );
+  });
+
   it('suppresses the deprecation warning when the serializer reads a deprecated property', () => {
     // The SDK build fails on a warning (`allWarningsAsErrors`).
     const model: Model = {
