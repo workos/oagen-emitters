@@ -81,11 +81,14 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
     const suite = typeName(group.name);
     const accessor = accessorName(group.name);
     const resource = resourceTypeName(group.name, rctx);
+    // A public client holds no API key (`EmitterContext.publicClient`), so the
+    // hand-maintained test client of a public-client SDK has none to assert.
+    // The reachability test then only touches the accessor.
     const tests: string[] = [
       `    @Test func resourceIsReachable() {`,
       `        let (client, _) = makeTestClient()`,
       `        _ = client.${accessor}`,
-      `        #expect(client.configuration.apiKey == "sk_test_123")`,
+      ...(ctx.publicClient ? [] : [`        #expect(client.configuration.apiKey == "sk_test_123")`]),
       `    }`,
     ];
     const seen = new Set<string>();

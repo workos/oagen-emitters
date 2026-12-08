@@ -52,6 +52,21 @@ describe('ios/tests', () => {
     expect(paths).not.toContain('Tests/WorkOSTests/TransportBehaviorTests.swift');
   });
 
+  it('asserts the test client API key in a full-surface SDK only', () => {
+    const full = fileByPath(generateTests(spec, ctx), 'Tests/WorkOSTests/OrganizationsTests.swift');
+    expect(full).toContain('#expect(client.configuration.apiKey == "sk_test_123")');
+
+    // A public client holds no API key, so the generated reachability test
+    // must not assert one: the SDK's configuration can drop the field.
+    const publicSuite = fileByPath(
+      generateTests(spec, { ...ctx, publicClient: true }),
+      'Tests/WorkOSTests/OrganizationsTests.swift',
+    );
+    expect(publicSuite).toContain('@Test func resourceIsReachable() {');
+    expect(publicSuite).toContain('_ = client.organizations');
+    expect(publicSuite).not.toContain('configuration.apiKey');
+  });
+
   it('emits a wire-level test per operation in each mount-group suite', () => {
     const files = generateTests(spec, ctx);
     const suite = fileByPath(files, 'Tests/WorkOSTests/OrganizationsTests.swift');
