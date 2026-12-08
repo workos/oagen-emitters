@@ -3,6 +3,7 @@ import type { EmitterContext, Enum, Model, Service } from '@workos/oagen';
 import { runSnippetEmitters } from '@workos/oagen';
 import { kotlinSnippetEmitter } from '../../src/snippets/kotlin.js';
 import { makeCtx, makeOp, makeSpec, makeStringField } from './_helpers.js';
+import { constructorSurface } from '../shared/constructor-baseline-fixture.js';
 
 function makeKotlinCtx(services: Service[], models: Model[] = [], enums: Enum[] = []): EmitterContext {
   const spec = makeSpec(services, models);
@@ -142,6 +143,37 @@ describe('snippets/kotlin (Java-syntax output)', () => {
     expect(content).toContain('import com.workos.types.OrgState;');
     expect(content).toContain('OrgState.Active');
     expect(content).toContain('new DomainData("foo-corp.com")');
+  });
+
+  it("passes constructor arguments in the shipped SDK's order from a Kotlin API surface", () => {
+    // The schema inserted `region` between `domain` and `state`.
+    const ctx = makeKotlinCtx(
+      [createOrganization],
+      [
+        {
+          name: 'CreateOrgReq',
+          fields: [
+            makeStringField('name', 'Foo Corp'),
+            { name: 'domain_data', type: { kind: 'model', name: 'DomainData' }, required: true },
+          ],
+        },
+        {
+          name: 'DomainData',
+          fields: [
+            makeStringField('domain', 'foo-corp.com'),
+            makeStringField('region', 'us', false),
+            makeStringField('state', 'verified', false),
+          ],
+        },
+      ],
+    );
+    expect(render(ctx)).toContain('new DomainData("foo-corp.com", "us", "verified")');
+
+    ctx.apiSurface = constructorSurface('kotlin', 'DomainData', ['domain', 'state?']);
+    expect(render(ctx)).toContain('new DomainData("foo-corp.com", "verified", "us")');
+
+    ctx.apiSurface = constructorSurface('go', 'DomainData', ['domain', 'state?']);
+    expect(render(ctx)).toContain('new DomainData("foo-corp.com", "us", "verified")');
   });
 
   it('constructs a fieldless model with its no-argument constructor', () => {

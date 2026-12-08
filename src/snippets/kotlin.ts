@@ -101,16 +101,21 @@ class Renderer {
     private readonly state: KotlinState,
   ) {}
 
+  /**
+   * The context the SDK emitter reads its baseline from. Use the surface when
+   * it describes the Kotlin SDK; ignore any other language's surface.
+   */
+  private sdkCtx(): EmitterContext {
+    return this.ctx.apiSurface?.language === 'kotlin' ? this.ctx : { ...this.ctx, apiSurface: undefined };
+  }
+
   operationCall(resolved: ResolvedOperation): Call {
     const op = resolved.operation;
     const mountName = resolved.mountOn;
     const method = resolveMethodName(op, findService(this.ctx, op) ?? ({} as Service), this.ctx);
     // The SDK keeps the positional slots of its last release (the api-surface
     // baseline), so a positional Java call is only right against that order.
-    // Use the surface when it describes the Kotlin SDK; ignore any other
-    // language's surface.
-    const sdkCtx = this.ctx.apiSurface?.language === 'kotlin' ? this.ctx : { ...this.ctx, apiSurface: undefined };
-    const signature = planKotlinMethod(mountName, method, op, sdkCtx, resolved);
+    const signature = planKotlinMethod(mountName, method, op, this.sdkCtx(), resolved);
     const { args } = collectSnippetArgs(resolved, this.ctx, this.examples);
     const byWire = new Map<string, SnippetArg>();
     for (const a of args) byWire.set(`${a.source}:${a.wireName}`, a);
@@ -314,9 +319,11 @@ class Renderer {
     this.imports.add(`com.workos.models.${typeName}`);
     // Data-class constructors have no @JvmOverloads: Java passes every
     // parameter, in constructor order, with null for absent optional fields.
+    // The SDK keeps the constructor order of its baseline, as it does for a
+    // method.
     const seen = new Set<string>();
     const args: Node[] = [];
-    for (const raw of constructorFieldOrder(model)) {
+    for (const raw of constructorFieldOrder(model, this.sdkCtx())) {
       const field = promoteFieldType(raw);
       const prop = domainPropertyName(field);
       if (seen.has(prop)) continue;
