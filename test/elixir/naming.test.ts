@@ -21,4 +21,9 @@ describe('elixir acronym casing (oagen-emitters#207)', () => {
     expect(nsPascal(ctxFor('WorkOS'))).toBe('WorkOS');
     expect(nsPascal(ctxFor('AcmeAPI'))).toBe('AcmeAPI');
   });
+
+  it('gives the brand its spelling in a namespace that has capitals', () => {
+    // The runtime modules are under `WorkOS`. `Workos.Client` does not exist.
+    expect(nsPascal(ctxFor('Workos'))).toBe('WorkOS');
+  });
 });

@@ -79,6 +79,16 @@ const BRAND_INPUT = /WorkOS(?![a-z])/g;
 const BRAND_WORD = /Workos(?=[A-Z0-9]|$)/g;
 
 /**
+ * The brand spelling in a name that already has its casing: `Workos` is
+ * `WorkOS`. Use this function for a name that the caller gave, such as a
+ * namespace. `toPascalCase` is not correct there, because it changes the
+ * other capitals of the name (`AcmeAPI` becomes `AcmeApi`).
+ */
+export function withBrandSpelling(s: string): string {
+  return s.replace(BRAND_WORD, 'WorkOS');
+}
+
+/**
  * PascalCase in the `capitals` style: `authentication_mfa_failed` is
  * `AuthenticationMFAFailed` and `workos_connect` is `WorkOSConnect`.
  *
@@ -106,11 +116,19 @@ export function toCamelCase(s: string): string {
  * `@workos/oagen` reads as one word. `M2M` stays `M2M`, because `M2m` is not
  * a word that a reader knows.
  */
-const FIXED_WORDS: Readonly<Record<string, string>> = { oauth: 'OAuth', m2m: 'M2M', workos: 'WorkOS' };
+const FIXED_WORDS: ReadonlyMap<string, string> = new Map([
+  ['oauth', 'OAuth'],
+  ['m2m', 'M2M'],
+  ['workos', 'WorkOS'],
+]);
 
-/** One lowercase word in the `title` style. */
+/**
+ * One lowercase word in the `title` style. `FIXED_WORDS` is a `Map`: an
+ * object literal also answers for `constructor`, which is a valid word in a
+ * schema name.
+ */
 function titleWord(word: string): string {
-  return FIXED_WORDS[word] ?? word.charAt(0).toUpperCase() + word.slice(1);
+  return FIXED_WORDS.get(word) ?? word.charAt(0).toUpperCase() + word.slice(1);
 }
 
 /** The lowercase words of a name. `@workos/oagen` does the split, thus the two styles see the same words. */

@@ -9,6 +9,7 @@ import {
   casingFor,
   toCamelCase,
   toPascalCase,
+  withBrandSpelling,
   type SdkLanguage,
 } from '../../src/shared/naming-utils.js';
 import * as android from '../../src/android/naming.js';
@@ -50,6 +51,8 @@ const TYPE_NAMES: [irName: string, capitals: string, title: string][] = [
   ['M2MApplication', 'M2MApplication', 'M2MApplication'],
   // No acronym.
   ['OrganizationMembership', 'OrganizationMembership', 'OrganizationMembership'],
+  // A word that is also a property of each JavaScript object.
+  ['Constructor', 'Constructor', 'Constructor'],
 ];
 
 const TYPE_NAME: Record<SdkLanguage, (name: string) => string> = {
@@ -175,11 +178,32 @@ describe('title style', () => {
     }
   });
 
+  it('reads a property name of Object.prototype as a plain word', () => {
+    // A lookup in an object literal returns `Object` for `constructor`, and
+    // the name became `function Object() { [native code] }`.
+    expect(title.toPascalCase('Constructor')).toBe('Constructor');
+    expect(title.toCamelCase('get_constructor')).toBe('getConstructor');
+    for (const name of Object.getOwnPropertyNames(Object.prototype)) {
+      expect(title.toPascalCase(name)).toBe(toPascalCase(name));
+      expect(title.toCamelCase(name)).toBe(toCamelCase(name));
+    }
+  });
+
   it('gives the same result as the capitals style for a name without an acronym', () => {
     for (const name of ['organization_membership', 'listUsers', 'OAuth2Token', 'page_2_size', 'user_id']) {
       expect(title.toPascalCase(name)).toBe(toPascalCase(name));
       expect(title.toCamelCase(name)).toBe(toCamelCase(name));
     }
+  });
+});
+
+describe('withBrandSpelling', () => {
+  it('changes the brand only, and keeps the other capitals of the name', () => {
+    expect(withBrandSpelling('Workos')).toBe('WorkOS');
+    expect(withBrandSpelling('WorkosSdk')).toBe('WorkOSSdk');
+    expect(withBrandSpelling('WorkOS')).toBe('WorkOS');
+    expect(withBrandSpelling('AcmeAPI')).toBe('AcmeAPI');
+    expect(withBrandSpelling('Workosaurus')).toBe('Workosaurus');
   });
 });
 

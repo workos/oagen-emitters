@@ -1,6 +1,6 @@
 import type { EmitterContext } from '@workos/oagen';
 import { toSnakeCase } from '@workos/oagen';
-import { stripUrnPrefix, casingFor } from '../shared/naming-utils.js';
+import { stripUrnPrefix, casingFor, withBrandSpelling } from '../shared/naming-utils.js';
 
 /** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
 export const { toPascalCase, toCamelCase } = casingFor('elixir');
@@ -78,12 +78,14 @@ export function moduleName(name: string): string {
  * The SDK's root module name. Consumers conventionally pass a lowercase
  * `--namespace` (e.g. `workos`), so Pascalize when the given namespacePascal
  * carries no casing (`workos` → `WorkOS`, `acme` → `Acme`). A namespace that
- * has capitals keeps the casing that the caller gave. File paths keep
- * `ctx.namespace`.
+ * has capitals keeps the casing that the caller gave (`AcmeAPI`), and only
+ * the brand gets its spelling (`Workos` → `WorkOS`). The hand-maintained
+ * runtime modules are under `WorkOS`, so the two spellings must give one
+ * module name. File paths keep `ctx.namespace`.
  */
 export function nsPascal(ctx: EmitterContext): string {
   const raw = ctx.namespacePascal;
-  return /[A-Z]/.test(raw) ? raw : toPascalCase(raw);
+  return /[A-Z]/.test(raw) ? withBrandSpelling(raw) : toPascalCase(raw);
 }
 
 /** Fully-qualified module name under the SDK namespace (e.g. `WorkOS.Organization`). */
