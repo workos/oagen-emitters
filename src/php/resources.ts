@@ -40,6 +40,7 @@ import { phpDocComment } from './utils.js';
 import { dateTimeWireExpr } from './runtime.js';
 import { buildPhpPathExpression } from './path-expression.js';
 import { operationDoc } from '../shared/operation-doc.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 /**
  * Resolve the resource class name for a service (used by client.ts).
@@ -505,7 +506,10 @@ function generateMethod(
     }
     lines.push('            options: $options,');
     lines.push('        );');
-  } else if (plan.isDelete) {
+  } else if (isDeleteWithoutResponse(plan)) {
+    // A DELETE operation that declares a response body is not written here:
+    // the branches below write it, and they return the model as they do for
+    // a GET or a POST.
     // Build body if the operation has a request body (e.g., DELETE with criteria)
     if (plan.hasBody) {
       const bodyParamMap = buildBodyParamMap(op, bodyModel ?? null, hiddenParams);
@@ -779,7 +783,7 @@ function buildMethodParams(
 }
 
 function getReturnType(plan: ReturnType<typeof planOperation>, ctx: EmitterContext): string {
-  if (plan.isDelete) return 'void';
+  if (isDeleteWithoutResponse(plan)) return 'void';
   if (plan.isPaginated) return `\\${ctx.namespacePascal}\\PaginatedResponse`;
   if (plan.responseModelName) {
     if (plan.operation.response.kind === 'array') {
