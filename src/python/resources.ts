@@ -15,7 +15,6 @@ import { operationDoc } from '../shared/operation-doc.js';
 /** Extend Parameter with `explode` until @workos/oagen publishes the field. */
 type ParameterExt = Parameter & { explode?: boolean };
 import { planOperation, toSnakeCase, collectModelRefs, collectEnumRefs } from '@workos/oagen';
-import { toPascalCase } from '../shared/naming-utils.js';
 import { mapTypeRefUnquoted } from './type-map.js';
 import {
   className,
@@ -28,6 +27,7 @@ import {
   relativeImportPrefix,
   buildExportedClassNameSet,
   resolveServiceTarget,
+  toPascalCase,
 } from './naming.js';
 import {
   buildResolvedLookup,

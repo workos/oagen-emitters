@@ -1,4 +1,31 @@
+import type { EmitterContext } from '@workos/oagen';
 import type { ApiParam } from '@workos/oagen/compat';
+
+/**
+ * The record for `name`. An exact match wins. If there is none, a record
+ * whose name is different in letter case only is the same symbol: a change of
+ * acronym casing renamed it (`SSO` is now `Sso`, `deleteCorsOrigin` is now
+ * `deleteCORSOrigin`). Two such records make the match ambiguous, and then
+ * there is no result.
+ */
+export function lookupIgnoringCase<T>(records: Readonly<Record<string, T>> | undefined, name: string): T | undefined {
+  if (!records) return undefined;
+  if (Object.hasOwn(records, name)) return records[name];
+  const lower = name.toLowerCase();
+  const matches = Object.keys(records).filter((key) => key.toLowerCase() === lower);
+  return matches.length === 1 ? records[matches[0]] : undefined;
+}
+
+/**
+ * The shipped signature of `className.method` from the api-surface baseline,
+ * when the run has one. The lookup survives a rename that changes letter case
+ * only (see `lookupIgnoringCase`). Without that, such a rename drops the
+ * shipped parameter order of each method of the class.
+ */
+export function baselineMethodParams(ctx: EmitterContext, className: string, method: string): ApiParam[] | undefined {
+  const baselineClass = lookupIgnoringCase(ctx.apiSurface?.classes, className);
+  return lookupIgnoringCase(baselineClass?.methods, method)?.[0]?.params;
+}
 
 /** A rendered method parameter: its bare name and whether callers may omit it. */
 export interface BaselineOrderedParam {

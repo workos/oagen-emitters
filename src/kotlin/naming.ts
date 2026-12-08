@@ -9,9 +9,11 @@ import { buildResolvedLookup, lookupMethodName, getMountTarget } from '../shared
 import {
   stripUrnPrefix,
   trimMountedResourceFromMethod as trimMountedResource,
-  toPascalCase,
-  toCamelCase,
+  casingFor,
 } from '../shared/naming-utils.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('kotlin');
 
 /**
  * Type names Kotlin resolves without an import — `kotlin.*`,

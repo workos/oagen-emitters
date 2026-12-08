@@ -8,7 +8,6 @@ import type {
   Enum,
   Service,
 } from '@workos/oagen';
-import { toPascalCase } from '../shared/naming-utils.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -35,6 +34,7 @@ import {
   setDiscriminatedModelNames,
   setStructurallyRenamedDomainNames,
   resolveInterfaceName,
+  toPascalCase,
 } from './naming.js';
 import { withNodeOperationOverrides } from './node-overrides.js';
 import { isNodeOwnedService, nodeOptions } from './options.js';

@@ -1,9 +1,8 @@
 import type { ApiSpec, EmitterContext, GeneratedFile, Service } from '@workos/oagen';
 import { toSnakeCase } from '@workos/oagen';
-import { toPascalCase } from '../shared/naming-utils.js';
 import { resolveResourceClassName } from './resources.js';
 import { className, serviceTypeName, humanize } from './naming.js';
-import { getMountTarget } from '../shared/resolved-ops.js';
+import { getMountTarget, deduplicateByMount } from '../shared/resolved-ops.js';
 
 /**
  * Generate the C# client file with service accessors.
@@ -11,21 +10,6 @@ import { getMountTarget } from '../shared/resolved-ops.js';
  */
 export function generateClient(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
   return [generateClientFile(spec, ctx)];
-}
-
-/**
- * Deduplicate services by mount target.
- */
-function deduplicateByMount(services: Service[], ctx: EmitterContext): Service[] {
-  const byTarget = new Map<string, Service>();
-  for (const s of services) {
-    const target = getMountTarget(s, ctx);
-    const existing = byTarget.get(target);
-    if (!existing || toPascalCase(s.name) === target) {
-      byTarget.set(target, s);
-    }
-  }
-  return [...byTarget.values()];
 }
 
 /**

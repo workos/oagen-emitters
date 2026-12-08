@@ -50,7 +50,7 @@ import { isHandwrittenOverride } from './overrides.js';
 import { buildKotlinPathExpression, KOTLIN_PATH_ENCODE_IMPORT } from './path-expression.js';
 import { emitSuspendVariant, SUSPEND_IMPORTS, type SuspendParam } from './suspend.js';
 import { resolveRequestBodyModel } from '../shared/request-body.js';
-import { preserveParameterOrder } from '../shared/baseline-params.js';
+import { baselineMethodParams, preserveParameterOrder } from '../shared/baseline-params.js';
 import type { ApiParam } from '@workos/oagen/compat';
 import { operationDoc } from '../shared/operation-doc.js';
 
@@ -310,7 +310,7 @@ function resolveServiceDescription(ctx: EmitterContext, _mountName: string, oper
  * call such methods by name.
  */
 export function methodBaselineParams(ctx: EmitterContext, apiClass: string, method: string): ApiParam[] | undefined {
-  return ctx.apiSurface?.classes[apiClass]?.methods[method]?.[0]?.params;
+  return baselineMethodParams(ctx, apiClass, method);
 }
 
 /** Where a Kotlin method parameter's value comes from. */

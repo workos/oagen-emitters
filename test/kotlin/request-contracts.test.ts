@@ -5,6 +5,7 @@ import type { ApiSurface } from '@workos/oagen/compat';
 import { generateResources } from '../../src/kotlin/resources.js';
 import { generateEnums } from '../../src/kotlin/enums.js';
 import { baselineReordersArgs, generateTests } from '../../src/kotlin/tests.js';
+import { className } from '../../src/kotlin/naming.js';
 
 const MOUNTS: Record<string, string> = {
   DataIntegrations: 'Pipes',
@@ -176,9 +177,13 @@ function context(input: ApiSpec = spec, baseline: ApiSurface | null = surface())
   return ctx;
 }
 
+// `cls` is the class name in the shipped SDK, which is the key of the
+// baseline. The emitter can write it with a different letter case: the
+// shipped `SSO` is `Sso` in the Kotlin acronym style.
 function source(cls: string, ctx = context()): string {
-  const file = generateResources(ctx.spec.services, ctx).find((f) => f.path.endsWith(`/${cls}.kt`));
-  if (!file) throw new Error(`no ${cls}.kt`);
+  const emitted = className(cls);
+  const file = generateResources(ctx.spec.services, ctx).find((f) => f.path.endsWith(`/${emitted}.kt`));
+  if (!file) throw new Error(`no ${emitted}.kt`);
   return file.content;
 }
 
@@ -353,7 +358,7 @@ describe('kotlin request contracts', () => {
         'organizationId?',
         'requestOptions?',
       ]);
-      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/\[oagen\] kotlin: SSO\.getProfileAndToken: /));
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/\[oagen\] kotlin: Sso\.getProfileAndToken: /));
       expect(warn).toHaveBeenCalledWith(expect.stringMatching(/subjectToken was removed/));
     } finally {
       warn.mockRestore();

@@ -1,7 +1,6 @@
 import { phpStringLiteral } from './strings.js';
 import type { Enum, EmitterContext, GeneratedFile } from '@workos/oagen';
-import { toPascalCase } from '../shared/naming-utils.js';
-import { className, guardEnumCaseName, resolveEnumName } from './naming.js';
+import { className, guardEnumCaseName, resolveEnumName, toPascalCase } from './naming.js';
 import { phpDocComment } from './utils.js';
 import { isEnumInScope } from '../shared/resolved-ops.js';
 

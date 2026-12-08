@@ -1,6 +1,9 @@
 import type { EmitterContext } from '@workos/oagen';
 import { toSnakeCase } from '@workos/oagen';
-import { stripUrnPrefix, toPascalCase } from '../shared/naming-utils.js';
+import { stripUrnPrefix, casingFor } from '../shared/naming-utils.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('elixir');
 
 /**
  * Core generated module short-names that a model/enum must not shadow.

@@ -4,13 +4,16 @@ import { buildResolvedLookup, lookupMethodName, getMountTarget } from '../shared
 import {
   stripUrnPrefix,
   trimMountedResourceFromMethod as trimMountedResource,
-  toPascalCase,
+  casingFor,
 } from '../shared/naming-utils.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('go');
 
 /**
  * Initialisms that the Go convention writes in capitals. This table is for
  * the Go language only. The acronyms of the WorkOS API (`SSO`, `MFA`, `CORS`)
- * come from the shared `toPascalCase` (see `SDK_ACRONYMS`).
+ * come from the casing functions above (see `SDK_ACRONYMS`).
  */
 const GO_INITIALISMS: [RegExp, string][] = [
   [/Jwks(?=[A-Z]|$)/g, 'JWKS'],

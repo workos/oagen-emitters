@@ -2,12 +2,18 @@ import { describe, it, expect } from 'vitest';
 import { className, fieldName, localName, methodName } from '../../src/dotnet/naming.js';
 
 describe('dotnet acronym casing (oagen-emitters#207)', () => {
-  it('uses the shared acronyms in type, method and property names', () => {
-    expect(className('SsoCreateProtocolOptionsOidc')).toBe('SSOCreateProtocolOptionsOIDC');
-    expect(className('MfaTotpSessionAuthenticateRequest')).toBe('MFATotpSessionAuthenticateRequest');
-    expect(methodName('list_cors_origins')).toBe('ListCORSOrigins');
-    expect(fieldName('cors_origins')).toBe('CORSOrigins');
+  it('writes each acronym as a word, as the .NET conventions do', () => {
+    expect(className('SSOCreateProtocolOptionsOIDC')).toBe('SsoCreateProtocolOptionsOidc');
+    expect(className('MfaTotpSessionAuthenticateRequest')).toBe('MfaTotpSessionAuthenticateRequest');
+    expect(methodName('list_cors_origins')).toBe('ListCorsOrigins');
+    expect(fieldName('cors_origins')).toBe('CorsOrigins');
+    expect(fieldName('uses_pkce')).toBe('UsesPkce');
+  });
+
+  it('keeps the one spelling of a brand and of a compound', () => {
     expect(fieldName('workos_api_key_id')).toBe('WorkOSApiKeyId');
+    expect(className('M2MApplication')).toBe('M2MApplication');
+    expect(className('OauthCredentials')).toBe('OAuthCredentials');
   });
 
   it('writes a local name that starts with an acronym fully in lowercase', () => {

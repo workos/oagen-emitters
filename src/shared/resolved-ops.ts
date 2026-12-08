@@ -244,6 +244,28 @@ export function getMountTarget(service: Service, ctx: EmitterContext): string {
   return toPascalCase(service.name);
 }
 
+/**
+ * One representative service for each mount target. Many services can mount
+ * on one target (Applications and ApplicationClientSecrets mount on Connect).
+ * The representative is the service whose name is the target, or the first
+ * service of the group.
+ *
+ * The comparison uses the IR form of the name, as `getMountTarget` does. Do
+ * not compare a target with a name in the casing of one emitter: a `title`
+ * language writes `Sso` for the target `SSO`.
+ */
+export function deduplicateByMount(services: Service[], ctx: EmitterContext): Service[] {
+  const byTarget = new Map<string, Service>();
+  for (const s of services) {
+    const target = getMountTarget(s, ctx);
+    const existing = byTarget.get(target);
+    if (!existing || toPascalCase(s.name) === target) {
+      byTarget.set(target, s);
+    }
+  }
+  return [...byTarget.values()];
+}
+
 // ---------------------------------------------------------------------------
 // Defaults / inferFromClient helpers
 //

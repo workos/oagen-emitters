@@ -1,8 +1,7 @@
 import { phpStringLiteral } from './strings.js';
 import type { EmitterContext, ResolvedOperation, ResolvedWrapper, TypeRef } from '@workos/oagen';
-import { toCamelCase } from '../shared/naming-utils.js';
 import { mapTypeRef, mapTypeRefForPHPDoc } from './type-map.js';
-import { className, fieldName } from './naming.js';
+import { className, fieldName, toCamelCase } from './naming.js';
 import { phpDocComment } from './utils.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { buildPhpPathExpression } from './path-expression.js';

@@ -1,11 +1,14 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
 import { toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName, getMountTarget } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, toPascalCase } from '../shared/naming-utils.js';
+import { stripUrnPrefix, casingFor } from '../shared/naming-utils.js';
 import {
   buildExportedClassNameSet as buildExportedClassNameSetShared,
   resolveServiceTarget as resolveServiceTargetShared,
 } from '../shared/service-name-collision.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('python');
 
 /**
  * Python class names that collide with builtins or typing imports.

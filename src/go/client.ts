@@ -1,10 +1,9 @@
 import type { ApiSpec, EmitterContext, GeneratedFile, Service } from '@workos/oagen';
 import { toSnakeCase } from '@workos/oagen';
-import { toPascalCase } from '../shared/naming-utils.js';
 // naming utilities used indirectly via resolveResourceClassName
 import { resolveResourceClassName } from './resources.js';
-import { className, unexportedName } from './naming.js';
-import { getMountTarget } from '../shared/resolved-ops.js';
+import { className, unexportedName, toPascalCase } from './naming.js';
+import { getMountTarget, deduplicateByMount } from '../shared/resolved-ops.js';
 import { NON_SPEC_SERVICES } from '../shared/non-spec-services.js';
 
 /**
@@ -26,21 +25,6 @@ export function generateClient(spec: ApiSpec, ctx: EmitterContext): GeneratedFil
  * Other non-spec modules (webhook_verification, actions, etc.) remain fully
  * self-contained in their @oagen-ignore-file files.
  */
-
-/**
- * Deduplicate services by mount target.
- */
-function deduplicateByMount(services: Service[], ctx: EmitterContext): Service[] {
-  const byTarget = new Map<string, Service>();
-  for (const s of services) {
-    const target = getMountTarget(s, ctx);
-    const existing = byTarget.get(target);
-    if (!existing || toPascalCase(s.name) === target) {
-      byTarget.set(target, s);
-    }
-  }
-  return [...byTarget.values()];
-}
 
 /**
  * Build map of service name -> accessor property name.

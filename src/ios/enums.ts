@@ -1,5 +1,4 @@
 import type { Enum, EnumValue, EmitterContext, GeneratedFile } from '@workos/oagen';
-import { toCamelCase } from '../shared/naming-utils.js';
 import {
   typeName,
   fileName,
@@ -7,6 +6,7 @@ import {
   swiftStringLiteral,
   moduleName,
   primeReservedTypeNames,
+  toCamelCase,
 } from './naming.js';
 import { isEnumInScope } from '../shared/resolved-ops.js';
 

@@ -4,9 +4,11 @@ import { buildResolvedLookup, lookupMethodName, lookupResolved, getMountTarget }
 import {
   stripUrnPrefix,
   trimMountedResourceFromMethod as trimMountedResource,
-  toCamelCase,
-  toPascalCase,
+  casingFor,
 } from '../shared/naming-utils.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('dotnet');
 
 /** PascalCase class/type name. */
 export function className(name: string): string {

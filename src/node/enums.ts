@@ -1,8 +1,7 @@
 import { tsStringLiteral } from './strings.js';
 import type { Enum, EmitterContext, GeneratedFile, Model, Service } from '@workos/oagen';
 import { collectFieldDependencies, walkTypeRef } from '@workos/oagen';
-import { toPascalCase } from '../shared/naming-utils.js';
-import { fileName, resolveServiceDir, buildServiceNameMap } from './naming.js';
+import { fileName, resolveServiceDir, buildServiceNameMap, toPascalCase } from './naming.js';
 import { docComment, assignModelsToEmittableServices } from './utils.js';
 import { isInlineEnum } from './type-map.js';
 import { isNodeOwnedService } from './options.js';

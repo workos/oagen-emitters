@@ -64,7 +64,8 @@ export function resolveWrapperParams(wrapper: ResolvedWrapper, ctx: EmitterConte
  * "authenticate_with_password" → "Authenticate with password"
  *
  * Each `_`-separated segment is recased through the shared `toPascalCase`, so
- * acronyms come from the same source of truth the emitted method name uses. Lower-casing the raw segments instead produced a doc line that
+ * prose has each acronym in capitals in all languages, and the list of
+ * acronyms is the list that the emitted method name uses. Lower-casing the raw segments instead produced a doc line that
  * contradicted the symbol directly below it ("Create oauth application" over
  * `createOAuthApplication`).
  *

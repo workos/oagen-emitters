@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiParam } from '@workos/oagen/compat';
-import { preserveParameterOrder } from '../../src/shared/baseline-params.js';
+import type { EmitterContext } from '@workos/oagen';
+import { baselineMethodParams, lookupIgnoringCase, preserveParameterOrder } from '../../src/shared/baseline-params.js';
 
 type Param = { name: string; optional: boolean };
 
@@ -158,5 +159,58 @@ describe('preserveParameterOrder', () => {
         warn.mockRestore();
       }
     });
+  });
+});
+
+describe('lookupIgnoringCase', () => {
+  const records = { SSO: 'service', listUsers: 'method', Cors: 'a', CORS: 'b' };
+
+  it('prefers the exact name', () => {
+    expect(lookupIgnoringCase(records, 'SSO')).toBe('service');
+    expect(lookupIgnoringCase(records, 'Cors')).toBe('a');
+    expect(lookupIgnoringCase(records, 'CORS')).toBe('b');
+  });
+
+  it('finds a record whose name is different in letter case only', () => {
+    // An acronym rename: the shipped `SSO` is `Sso` in a title-style SDK.
+    expect(lookupIgnoringCase(records, 'Sso')).toBe('service');
+    expect(lookupIgnoringCase(records, 'listusers')).toBe('method');
+  });
+
+  it('has no result when two records match, or when none does', () => {
+    expect(lookupIgnoringCase(records, 'cors')).toBeUndefined();
+    expect(lookupIgnoringCase(records, 'Organizations')).toBeUndefined();
+    expect(lookupIgnoringCase(undefined, 'SSO')).toBeUndefined();
+  });
+
+  it('does not read a property of Object.prototype as a record', () => {
+    expect(lookupIgnoringCase({}, 'constructor')).toBeUndefined();
+    expect(lookupIgnoringCase({}, 'toString')).toBeUndefined();
+  });
+});
+
+describe('baselineMethodParams', () => {
+  const shipped = baseline('code?', 'organizationId?');
+  const ctx = {
+    apiSurface: {
+      classes: {
+        SSO: { methods: { getProfileAndToken: [{ params: shipped }], deleteCorsOrigin: [{ params: shipped }] } },
+      },
+    },
+  } as unknown as EmitterContext;
+
+  it('finds the shipped signature of a class that an acronym rename changed', () => {
+    expect(baselineMethodParams(ctx, 'SSO', 'getProfileAndToken')).toBe(shipped);
+    expect(baselineMethodParams(ctx, 'Sso', 'getProfileAndToken')).toBe(shipped);
+  });
+
+  it('finds the shipped signature of a method that an acronym rename changed', () => {
+    expect(baselineMethodParams(ctx, 'SSO', 'deleteCORSOrigin')).toBe(shipped);
+  });
+
+  it('has no result for a new class, a new method, or a run without a baseline', () => {
+    expect(baselineMethodParams(ctx, 'Pipes', 'getProfileAndToken')).toBeUndefined();
+    expect(baselineMethodParams(ctx, 'SSO', 'logout')).toBeUndefined();
+    expect(baselineMethodParams({} as EmitterContext, 'SSO', 'getProfileAndToken')).toBeUndefined();
   });
 });

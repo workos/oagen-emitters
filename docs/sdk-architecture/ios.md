@@ -97,11 +97,12 @@ Swift `camelCase`.
 | Property / parameter         | `camelCase`, reserved words back-tick escaped | `propertyName` |
 | Resource accessor property   | `camelCase` of mount group                    | `accessorName` |
 
-- **Acronyms:** use `toPascalCase`/`toCamelCase` from
-  `src/shared/naming-utils.ts`. They add `SDK_ACRONYMS` (CORS, MFA, OIDC, PKCE, RBAC)
-  and the `WorkOS` brand to the `ACRONYM_SET` of `@workos/oagen` (SSO, FGA,
-  SAML, SCIM, JWT, HMAC, M2M). Do not import the two functions from
-  `@workos/oagen`: that import skips `SDK_ACRONYMS`.
+- **Acronyms:** `naming.ts` gets `toPascalCase`/`toCamelCase` from `casingFor('ios')`.
+  `ACRONYM_STYLE` in `src/shared/naming-utils.ts` gives Swift the `capitals` style, as the
+  Swift API Design Guidelines ask (`SSOProfile`, `usesPKCE`). The acronyms are
+  `SDK_ACRONYMS` (CORS, MFA, OIDC, PKCE, RBAC) and the `ACRONYM_SET` of `@workos/oagen`
+  (SSO, FGA, SAML, SCIM, JWT, HMAC, M2M). Do not import the two functions from
+  `@workos/oagen` or from the shared module.
 - **Reserved words:** Swift keywords used as identifiers are wrapped in back-ticks
   (`` `default` ``, `` `protocol` ``, `` `self` ``, `` `Type` ``, `` `associatedtype` ``, …).
   Note `object` is _not_ reserved in Swift (unlike Kotlin) so no rename is needed —

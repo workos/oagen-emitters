@@ -46,6 +46,11 @@ The SDK follows a service-per-domain pattern. A static `WorkOS` entry point hold
 | Options class  | `{Action}{Entity}Options`    | `CreateOrganizationOptions` |
 | Namespace      | `WorkOS`                     | —                           |
 
+An acronym is a word (`SsoConnection`, `UsesPkce`), as the .NET capitalization
+conventions ask for an acronym of three or more letters. C# has the `title` style in
+`ACRONYM_STYLE` (`src/shared/naming-utils.ts`). `OAuth`, `M2M` and `WorkOS` keep their
+spelling.
+
 ## Type Mapping
 
 | IR TypeRef                     | C# Type                 |

@@ -1,84 +1,82 @@
 import { describe, it, expect } from 'vitest';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ACRONYM_SET } from '@workos/oagen';
-import { SDK_ACRONYMS, toCamelCase, toPascalCase } from '../../src/shared/naming-utils.js';
 import {
-  typeName as androidTypeName,
-  methodName as androidMethodName,
-  propertyName as androidPropertyName,
-} from '../../src/android/naming.js';
-import {
-  className as dotnetClassName,
-  methodName as dotnetMethodName,
-  fieldName as dotnetFieldName,
-} from '../../src/dotnet/naming.js';
-import { moduleName as elixirModuleName } from '../../src/elixir/naming.js';
-import { className as goClassName, methodName as goMethodName, fieldName as goFieldName } from '../../src/go/naming.js';
-import {
-  typeName as iosTypeName,
-  methodName as iosMethodName,
-  propertyName as iosPropertyName,
-} from '../../src/ios/naming.js';
-import {
-  className as kotlinClassName,
-  methodName as kotlinMethodName,
-  propertyName as kotlinPropertyName,
-} from '../../src/kotlin/naming.js';
-import {
-  className as nodeClassName,
-  methodName as nodeMethodName,
-  fieldName as nodeFieldName,
-} from '../../src/node/naming.js';
-import {
-  className as phpClassName,
-  methodName as phpMethodName,
-  fieldName as phpFieldName,
-} from '../../src/php/naming.js';
-import { className as pythonClassName } from '../../src/python/naming.js';
-import { className as rubyClassName } from '../../src/ruby/naming.js';
-import { typeName as rustTypeName } from '../../src/rust/naming.js';
+  ACRONYM_STYLE,
+  SDK_ACRONYMS,
+  casingFor,
+  toCamelCase,
+  toPascalCase,
+  type SdkLanguage,
+} from '../../src/shared/naming-utils.js';
+import * as android from '../../src/android/naming.js';
+import * as dotnet from '../../src/dotnet/naming.js';
+import * as elixir from '../../src/elixir/naming.js';
+import * as go from '../../src/go/naming.js';
+import * as ios from '../../src/ios/naming.js';
+import * as kotlin from '../../src/kotlin/naming.js';
+import * as node from '../../src/node/naming.js';
+import * as php from '../../src/php/naming.js';
+import * as python from '../../src/python/naming.js';
+import * as ruby from '../../src/ruby/naming.js';
+import * as rust from '../../src/rust/naming.js';
 
 // oagen-emitters#207: acronym casing came from three sources, and the SDKs
-// gave different names to one schema. These tests keep one source.
+// gave different names to one schema. Now there is one list of acronyms and
+// one style for each language. These tests keep that design.
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src');
 const SHARED_CASING = 'shared/naming-utils.ts';
+const LANGUAGES = Object.keys(ACRONYM_STYLE) as SdkLanguage[];
 
-/** IR name -> the type name that every SDK must write. No Go initialism in these names. */
-const TYPE_NAMES: [irName: string, sdkName: string][] = [
-  ['AuthenticationMfaFailed', 'AuthenticationMFAFailed'],
-  ['AuthenticationMfaSucceededData', 'AuthenticationMFASucceededData'],
-  ['MfaChallengeErrorBody', 'MFAChallengeErrorBody'],
-  ['CorsOriginResponse', 'CORSOriginResponse'],
-  ['CreateCorsOrigin', 'CreateCORSOrigin'],
-  ['UserManagementCorsOrigins', 'UserManagementCORSOrigins'],
-  ['CreateConnectionOidcOptions', 'CreateConnectionOIDCOptions'],
-  ['RbacPolicy', 'RBACPolicy'],
-  ['PkceNotSupportedOAuthErrorBody', 'PKCENotSupportedOAuthErrorBody'],
-  ['WorkosConnect', 'WorkOSConnect'],
-  // The set of oagen applies as before.
-  ['SsoProfile', 'SSOProfile'],
-  ['SamlSessionRevoked', 'SAMLSessionRevoked'],
-  ['OauthCredentials', 'OAuthCredentials'],
+/** IR name -> the type name in each style. No Go initialism in these names. */
+const TYPE_NAMES: [irName: string, capitals: string, title: string][] = [
+  ['AuthenticationMfaFailed', 'AuthenticationMFAFailed', 'AuthenticationMfaFailed'],
+  ['MfaChallengeErrorBody', 'MFAChallengeErrorBody', 'MfaChallengeErrorBody'],
+  ['CorsOriginResponse', 'CORSOriginResponse', 'CorsOriginResponse'],
+  ['UserManagementCorsOrigins', 'UserManagementCORSOrigins', 'UserManagementCorsOrigins'],
+  ['CreateConnectionOidcOptions', 'CreateConnectionOIDCOptions', 'CreateConnectionOidcOptions'],
+  ['RbacPolicy', 'RBACPolicy', 'RbacPolicy'],
+  ['PkceNotSupportedOAuthErrorBody', 'PKCENotSupportedOAuthErrorBody', 'PkceNotSupportedOAuthErrorBody'],
+  // The IR writes the acronyms of oagen in capitals.
+  ['SSOProfile', 'SSOProfile', 'SsoProfile'],
+  ['SAMLSessionRevoked', 'SAMLSessionRevoked', 'SamlSessionRevoked'],
+  ['JWTTemplate', 'JWTTemplate', 'JwtTemplate'],
+  // A brand or a compound has one spelling in each style.
+  ['WorkosConnect', 'WorkOSConnect', 'WorkOSConnect'],
+  ['OauthCredentials', 'OAuthCredentials', 'OAuthCredentials'],
+  ['M2MApplication', 'M2MApplication', 'M2MApplication'],
   // No acronym.
-  ['OrganizationMembership', 'OrganizationMembership'],
+  ['OrganizationMembership', 'OrganizationMembership', 'OrganizationMembership'],
 ];
 
-const TYPE_NAME_BY_EMITTER: Record<string, (name: string) => string> = {
-  android: androidTypeName,
-  dotnet: dotnetClassName,
-  elixir: elixirModuleName,
-  go: goClassName,
-  ios: iosTypeName,
-  kotlin: kotlinClassName,
-  node: nodeClassName,
-  php: phpClassName,
-  python: pythonClassName,
-  ruby: rubyClassName,
-  rust: rustTypeName,
+const TYPE_NAME: Record<SdkLanguage, (name: string) => string> = {
+  android: android.typeName,
+  dotnet: dotnet.className,
+  elixir: elixir.moduleName,
+  go: go.className,
+  ios: ios.typeName,
+  kotlin: kotlin.className,
+  node: node.className,
+  php: php.className,
+  python: python.className,
+  ruby: ruby.className,
+  rust: rust.typeName,
 };
+
+/** The emitters that write a method or a field in camelCase or PascalCase. The others use snake_case. */
+const MEMBER_NAMES: Partial<Record<SdkLanguage, { method: (n: string) => string; field: (n: string) => string }>> = {
+  android: { method: android.methodName, field: android.propertyName },
+  dotnet: { method: dotnet.methodName, field: dotnet.fieldName },
+  go: { method: go.methodName, field: go.fieldName },
+  ios: { method: ios.methodName, field: ios.propertyName },
+  kotlin: { method: kotlin.methodName, field: kotlin.propertyName },
+  node: { method: node.methodName, field: node.fieldName },
+  php: { method: php.methodName, field: php.fieldName },
+};
+const PASCAL_MEMBERS: SdkLanguage[] = ['dotnet', 'go'];
 
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -88,7 +86,7 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-describe('shared toPascalCase', () => {
+describe('capitals style', () => {
   it('writes each SDK acronym in capitals', () => {
     expect(toPascalCase('authentication_mfa_failed')).toBe('AuthenticationMFAFailed');
     expect(toPascalCase('cors_origin_response')).toBe('CORSOriginResponse');
@@ -118,22 +116,14 @@ describe('shared toPascalCase', () => {
     expect(toPascalCase('network_os')).toBe('NetworkOs');
   });
 
-  it('is idempotent on its own output', () => {
-    for (const [irName, sdkName] of TYPE_NAMES) {
-      expect(toPascalCase(toPascalCase(irName))).toBe(sdkName);
-    }
-  });
-});
-
-describe('shared toCamelCase', () => {
-  it('writes an acronym in capitals after the first word', () => {
+  it('writes an acronym in capitals after the first word of a camelCase name', () => {
     expect(toCamelCase('create_cors_origin')).toBe('createCORSOrigin');
     expect(toCamelCase('enroll_mfa_factor')).toBe('enrollMFAFactor');
     expect(toCamelCase('uses_pkce')).toBe('usesPKCE');
     expect(toCamelCase('get_workos_connect')).toBe('getWorkOSConnect');
   });
 
-  it('writes the first word in lowercase', () => {
+  it('writes the first word of a camelCase name in lowercase', () => {
     expect(toCamelCase('mfa_factor')).toBe('mfaFactor');
     expect(toCamelCase('cors_origins')).toBe('corsOrigins');
     expect(toCamelCase('workos_api_key_id')).toBe('workosApiKeyId');
@@ -141,56 +131,114 @@ describe('shared toCamelCase', () => {
   });
 
   it('is idempotent on its own output', () => {
+    for (const [irName, capitals] of TYPE_NAMES) {
+      expect(toPascalCase(toPascalCase(irName))).toBe(capitals);
+    }
     for (const name of ['create_cors_origin', 'get_workos_connect', 'oidc_options_required', 'mfa_factor']) {
       expect(toCamelCase(toCamelCase(name))).toBe(toCamelCase(name));
     }
   });
 });
 
-describe.each(Object.entries(TYPE_NAME_BY_EMITTER))('%s type names', (_emitter, typeName) => {
-  it.each(TYPE_NAMES)('%s is %s', (irName, sdkName) => {
-    expect(typeName(irName)).toBe(sdkName);
+describe('title style', () => {
+  const title = casingFor('kotlin');
+
+  it('writes each acronym as a word', () => {
+    expect(title.toPascalCase('authentication_mfa_failed')).toBe('AuthenticationMfaFailed');
+    expect(title.toPascalCase('SSOProfile')).toBe('SsoProfile');
+    expect(title.toPascalCase('SAMLSessionRevoked')).toBe('SamlSessionRevoked');
+    expect(title.toPascalCase('CreateConnectionOIDCOptions')).toBe('CreateConnectionOidcOptions');
+    for (const acronym of [...ACRONYM_SET, ...SDK_ACRONYMS].filter((a) => a !== 'M2M')) {
+      const word = acronym.charAt(0) + acronym.slice(1).toLowerCase();
+      expect(title.toPascalCase(`Get${acronym}Profile`)).toBe(`Get${word}Profile`);
+    }
+  });
+
+  it('keeps the one spelling of a brand and of a compound', () => {
+    expect(title.toPascalCase('workos_connect')).toBe('WorkOSConnect');
+    expect(title.toPascalCase('oauth_token')).toBe('OAuthToken');
+    expect(title.toPascalCase('M2MApplication')).toBe('M2MApplication');
+    expect(title.toCamelCase('create_m2m_application')).toBe('createM2MApplication');
+  });
+
+  it('writes a camelCase name with each later word in title case', () => {
+    expect(title.toCamelCase('create_cors_origin')).toBe('createCorsOrigin');
+    expect(title.toCamelCase('updateJWTTemplate')).toBe('updateJwtTemplate');
+    expect(title.toCamelCase('uses_pkce')).toBe('usesPkce');
+    expect(title.toCamelCase('SSOProfile')).toBe('ssoProfile');
+    expect(title.toCamelCase('workos_api_key_id')).toBe('workosApiKeyId');
+  });
+
+  it('is idempotent on its own output', () => {
+    for (const [irName, , titled] of TYPE_NAMES) {
+      expect(title.toPascalCase(title.toPascalCase(irName))).toBe(titled);
+    }
+  });
+
+  it('gives the same result as the capitals style for a name without an acronym', () => {
+    for (const name of ['organization_membership', 'listUsers', 'OAuth2Token', 'page_2_size', 'user_id']) {
+      expect(title.toPascalCase(name)).toBe(toPascalCase(name));
+      expect(title.toCamelCase(name)).toBe(toCamelCase(name));
+    }
   });
 });
 
-describe('method names', () => {
-  it('uses the shared acronyms in each camelCase SDK', () => {
-    for (const methodName of [androidMethodName, iosMethodName, kotlinMethodName, nodeMethodName, phpMethodName]) {
-      expect(methodName('create_cors_origin')).toBe('createCORSOrigin');
-      expect(methodName('listCorsOrigins')).toBe('listCORSOrigins');
-    }
+describe('the style of each language', () => {
+  it('has an entry for each emitter directory', () => {
+    const emitters = readdirSync(SRC, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && existsSync(join(SRC, entry.name, 'naming.ts')))
+      .map((entry) => entry.name)
+      .sort();
+    expect(emitters).toEqual([...LANGUAGES].sort());
   });
 
-  it('uses the shared acronyms in each PascalCase SDK', () => {
-    for (const methodName of [dotnetMethodName, goMethodName]) {
-      expect(methodName('create_cors_origin')).toBe('CreateCORSOrigin');
-    }
-  });
-});
-
-describe('field names', () => {
-  it('uses the shared acronyms in each camelCase SDK', () => {
-    for (const fieldName of [androidPropertyName, iosPropertyName, kotlinPropertyName, nodeFieldName, phpFieldName]) {
-      expect(fieldName('uses_pkce')).toBe('usesPKCE');
-      expect(fieldName('cors_origins')).toBe('corsOrigins');
-    }
+  it('gives the two Kotlin SDKs the same style', () => {
+    expect(ACRONYM_STYLE.android).toBe(ACRONYM_STYLE.kotlin);
   });
 
-  it('uses the shared acronyms in each PascalCase SDK', () => {
-    for (const fieldName of [dotnetFieldName, goFieldName]) {
-      expect(fieldName('uses_pkce')).toBe('UsesPKCE');
-      expect(fieldName('pkce_enabled')).toBe('PKCEEnabled');
-    }
+  describe.each(LANGUAGES)('%s type names', (language) => {
+    it.each(TYPE_NAMES)('%s', (irName, capitals, title) => {
+      const expected = ACRONYM_STYLE[language] === 'title' ? title : capitals;
+      expect(TYPE_NAME[language](irName)).toBe(expected);
+    });
+  });
+
+  it.each(Object.entries(MEMBER_NAMES))('%s method and field names', (language, names) => {
+    const titleStyle = ACRONYM_STYLE[language as SdkLanguage] === 'title';
+    const pascal = PASCAL_MEMBERS.includes(language as SdkLanguage);
+    const method = titleStyle ? 'createCorsOrigin' : 'createCORSOrigin';
+    const field = titleStyle ? 'usesPkce' : 'usesPKCE';
+    const upperFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+    expect(names.method('create_cors_origin')).toBe(pascal ? upperFirst(method) : method);
+    expect(names.field('uses_pkce')).toBe(pascal ? upperFirst(field) : field);
   });
 });
 
 describe('one source for acronym casing', () => {
   const files = sourceFiles(SRC).filter((file) => relative(SRC, file) !== SHARED_CASING);
+  const read = (file: string) => readFileSync(file, 'utf8');
+  const casingImport = (from: string) =>
+    new RegExp(`import\\s*\\{[^}]*\\b(toPascalCase|toCamelCase)\\b[^}]*\\}\\s*from\\s*'${from}'`);
 
-  it('does not import toPascalCase or toCamelCase from @workos/oagen in an emitter', () => {
-    const direct = /import\s*\{[^}]*\b(toPascalCase|toCamelCase)\b[^}]*\}\s*from\s*'@workos\/oagen'/;
-    const offenders = files.filter((file) => direct.test(readFileSync(file, 'utf8'))).map((f) => relative(SRC, f));
+  it('does not import toPascalCase or toCamelCase from @workos/oagen', () => {
+    const direct = casingImport('@workos/oagen');
+    expect(files.filter((file) => direct.test(read(file))).map((f) => relative(SRC, f))).toEqual([]);
+  });
+
+  it('gives each emitter file the casing of its language, not the shared capitals functions', () => {
+    const shared = casingImport('(?:\\.\\./)+shared/naming-utils\\.js');
+    const offenders = files
+      .filter((file) => LANGUAGES.includes(relative(SRC, file).split('/')[0] as SdkLanguage))
+      .filter((file) => shared.test(read(file)))
+      .map((f) => relative(SRC, f));
     expect(offenders).toEqual([]);
+  });
+
+  it.each(LANGUAGES)('binds the casing of %s one time, in its naming.ts', (language) => {
+    const calls = sourceFiles(join(SRC, language)).flatMap((file) =>
+      [...read(file).matchAll(/casingFor\(([^)]*)\)/g)].map((m) => `${relative(SRC, file)}: ${m[1]}`),
+    );
+    expect(calls).toEqual([`${language}/naming.ts: '${language}'`]);
   });
 
   it('does not keep a second table for a shared acronym in an emitter', () => {
@@ -205,10 +253,7 @@ describe('one source for acronym casing', () => {
       `=\\s*\\[\\s*(?:${entry}\\s*,\\s*)*['"](${[...SDK_ACRONYMS].join('|')})['"]\\s*(?:,\\s*${entry}\\s*)*,?\\s*\\]`,
     );
     const offenders = files
-      .filter((file) => {
-        const text = readFileSync(file, 'utf8');
-        return replacementPair.test(text) || acronymList.test(text);
-      })
+      .filter((file) => replacementPair.test(read(file)) || acronymList.test(read(file)))
       .map((f) => relative(SRC, f));
     expect(offenders).toEqual([]);
   });

@@ -166,18 +166,18 @@ matches the iOS/Kotlin/Go emitters and honors consumer `mountRules` /
 
 | IR concept                   | Kotlin form                                         | Function       |
 | ---------------------------- | --------------------------------------------------- | -------------- |
-| Model / Enum / Resource type | `PascalCase` (shared acronyms in capitals)          | `typeName`     |
+| Model / Enum / Resource type | `PascalCase` (an acronym is a word: `SsoProfile`)   | `typeName`     |
 | File name                    | matches type name + `.kt`                           | `fileName`     |
 | Method name                  | `camelCase`                                         | `methodName`   |
 | Property / parameter         | `camelCase`, reserved words back-tick escaped       | `propertyName` |
 | Resource accessor property   | `camelCase` of mount group                          | `accessorName` |
 | Enum member                  | `UPPER_SNAKE_CASE` object name, raw value preserved | `enumCaseName` |
 
-- **Acronyms:** use `toPascalCase`/`toCamelCase` from
-  `src/shared/naming-utils.ts`. They add `SDK_ACRONYMS` (CORS, MFA, OIDC, PKCE, RBAC)
-  and the `WorkOS` brand to the `ACRONYM_SET` of `@workos/oagen` (SSO, FGA,
-  SAML, SCIM, JWT, HMAC, M2M). Do not import the two functions from
-  `@workos/oagen`: that import skips `SDK_ACRONYMS`.
+- **Acronyms:** `naming.ts` gets `toPascalCase`/`toCamelCase` from `casingFor('android')`.
+  `ACRONYM_STYLE` in `src/shared/naming-utils.ts` gives Android the `title` style, as the
+  Kotlin coding conventions ask: an acronym is a word (`SsoProfile`, `usesPkce`). `OAuth`,
+  `M2M` and `WorkOS` keep their spelling. Do not import the two functions from
+  `@workos/oagen` or from the shared module.
 - **Reserved words:** Kotlin keywords used as identifiers are wrapped in
   back-ticks (`` `object` ``, `` `is` ``, `` `in` ``, `` `when` ``, `` `val` ``, …).
   Note `object` **is** reserved in Kotlin (unlike Swift), and it is a common wire

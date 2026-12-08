@@ -3,15 +3,17 @@ import { methodName, propertyName, typeName } from '../../src/android/naming.js'
 import { testLabel } from '../../src/android/tests.js';
 
 describe('android acronym casing (oagen-emitters#207)', () => {
-  it('uses the shared acronyms in type and method names', () => {
-    expect(typeName('AuthenticationMfaFailed')).toBe('AuthenticationMFAFailed');
-    expect(typeName('CorsOriginResponse')).toBe('CORSOriginResponse');
-    expect(methodName('create_cors_origin')).toBe('createCORSOrigin');
-    expect(propertyName('cors_origins')).toBe('corsOrigins');
+  it('writes each acronym as a word, as the Kotlin coding conventions do', () => {
+    expect(typeName('AuthenticationMFAFailed')).toBe('AuthenticationMfaFailed');
+    expect(typeName('CORSOriginResponse')).toBe('CorsOriginResponse');
+    expect(typeName('SSOProfile')).toBe('SsoProfile');
+    expect(methodName('create_cors_origin')).toBe('createCorsOrigin');
+    expect(propertyName('uses_pkce')).toBe('usesPkce');
   });
 
   it('reads an acronym as one word in a test label', () => {
     expect(testLabel('createCORSOrigin')).toBe('create cors origin');
+    expect(testLabel('createCorsOrigin')).toBe('create cors origin');
     expect(testLabel('listJWTTemplate')).toBe('list jwt template');
     expect(testLabel('listOrganizations')).toBe('list organizations');
     expect(testLabel('createOAuthApplication')).toBe('create oauth application');

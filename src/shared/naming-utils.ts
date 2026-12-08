@@ -1,4 +1,8 @@
-import { toCamelCase as oagenToCamelCase, toPascalCase as oagenToPascalCase } from '@workos/oagen';
+import {
+  toCamelCase as oagenToCamelCase,
+  toPascalCase as oagenToPascalCase,
+  toSnakeCase as oagenToSnakeCase,
+} from '@workos/oagen';
 
 // ---------------------------------------------------------------------------
 // Acronym casing
@@ -7,20 +11,63 @@ import { toCamelCase as oagenToCamelCase, toPascalCase as oagenToPascalCase } fr
 const ACRONYMS = new Set(['CORS', 'MFA', 'OIDC', 'PKCE', 'RBAC']);
 
 /**
- * The acronyms that each SDK writes in capitals, in addition to `ACRONYM_SET`
- * of `@workos/oagen` (SSO, FGA, SAML, SCIM, JWT, HMAC, M2M and OAuth).
+ * The acronyms of the WorkOS API, in addition to `ACRONYM_SET` of
+ * `@workos/oagen` (SSO, FGA, SAML, SCIM, JWT, HMAC, M2M and OAuth).
  *
- * This set is the only source for the acronyms of the WorkOS API. Do not add
- * a replacement table to an emitter: a second source lets two SDKs give
+ * This set is the only source for these acronyms. Do not add a replacement
+ * table to an emitter: a second source lets two SDKs of one style give
  * different names to one schema (oagen-emitters#207). A table for the
  * convention of one language can stay in its emitter. The initialisms of Go
  * (`API`, `URL`, `ID`) are an example.
  *
  * An entry applies to a full word only, thus `Corsair` stays `Corsair`. Each
- * new entry renames public identifiers in all SDKs. Regenerate the SDKs and
- * examine the differences before you add one.
+ * new entry renames public identifiers in the SDKs that use the `capitals`
+ * style. Regenerate the SDKs and examine the differences before you add one.
  */
 export const SDK_ACRONYMS: ReadonlySet<string> = ACRONYMS;
+
+/**
+ * How a language writes an acronym in a PascalCase or camelCase name.
+ * `capitals` gives `SSOProfile` and `usesPKCE`. `title` gives `SsoProfile`
+ * and `usesPkce`.
+ */
+export type AcronymStyle = 'capitals' | 'title';
+
+/**
+ * The acronym style of each SDK language. The list of acronyms is the same
+ * for all languages. Only the style is different, and the style guide of the
+ * language decides it:
+ *
+ * - `capitals`: Go (initialisms), Python (PEP 8), Ruby and Elixir (community
+ *   style guides), Swift (API Design Guidelines).
+ * - `title`: C# (.NET capitalization conventions), Rust (API Guidelines,
+ *   C-CASE), Kotlin (coding conventions). The Android SDK is Kotlin.
+ * - TypeScript and PHP have no rule. They use `capitals`, as the
+ *   hand-written code of those SDKs does.
+ *
+ * A change of style renames public identifiers in that SDK.
+ */
+export const ACRONYM_STYLE = {
+  android: 'title',
+  dotnet: 'title',
+  elixir: 'capitals',
+  go: 'capitals',
+  ios: 'capitals',
+  kotlin: 'title',
+  node: 'capitals',
+  php: 'capitals',
+  python: 'capitals',
+  ruby: 'capitals',
+  rust: 'title',
+} as const satisfies Record<string, AcronymStyle>;
+
+export type SdkLanguage = keyof typeof ACRONYM_STYLE;
+
+/** The two casing functions of one emitter. */
+export interface Casing {
+  toPascalCase(s: string): string;
+  toCamelCase(s: string): string;
+}
 
 /**
  * `WorkOS` has capitals in the middle of the word. An acronym set can only
@@ -32,27 +79,62 @@ const BRAND_INPUT = /WorkOS(?![a-z])/g;
 const BRAND_WORD = /Workos(?=[A-Z0-9]|$)/g;
 
 /**
- * PascalCase with the acronyms of the SDKs: `authentication_mfa_failed` is
+ * PascalCase in the `capitals` style: `authentication_mfa_failed` is
  * `AuthenticationMFAFailed` and `workos_connect` is `WorkOSConnect`.
  *
- * Each emitter must use this function. `toPascalCase` of `@workos/oagen`
- * does not know `SDK_ACRONYMS` (test/shared/acronym-casing.test.ts enforces
- * this rule).
+ * This is the form of a name in the IR and in prose, and the shared modules
+ * use it. An emitter must not import this function or `toPascalCase` of
+ * `@workos/oagen`. It gets the casing of its language from `casingFor`
+ * (test/shared/acronym-casing.test.ts enforces this rule).
  */
 export function toPascalCase(s: string): string {
   return oagenToPascalCase(s.replace(BRAND_INPUT, 'Workos'), ACRONYMS).replace(BRAND_WORD, 'WorkOS');
 }
 
 /**
- * camelCase with the acronyms of the SDKs: `create_cors_origin` is
+ * camelCase in the `capitals` style: `create_cors_origin` is
  * `createCORSOrigin`. The first word is always in lowercase, thus
- * `mfa_factor` is `mfaFactor`.
- *
- * Each emitter must use this function and not `toCamelCase` of
- * `@workos/oagen`.
+ * `mfa_factor` is `mfaFactor`. The rule for `toPascalCase` applies: an
+ * emitter gets this function from `casingFor`.
  */
 export function toCamelCase(s: string): string {
   return oagenToCamelCase(s.replace(BRAND_INPUT, 'Workos'), ACRONYMS).replace(BRAND_WORD, 'WorkOS');
+}
+
+/**
+ * Words that have one spelling in each style: a brand, or a compound that
+ * `@workos/oagen` reads as one word. `M2M` stays `M2M`, because `M2m` is not
+ * a word that a reader knows.
+ */
+const FIXED_WORDS: Readonly<Record<string, string>> = { oauth: 'OAuth', m2m: 'M2M', workos: 'WorkOS' };
+
+/** One lowercase word in the `title` style. */
+function titleWord(word: string): string {
+  return FIXED_WORDS[word] ?? word.charAt(0).toUpperCase() + word.slice(1);
+}
+
+/** The lowercase words of a name. `@workos/oagen` does the split, thus the two styles see the same words. */
+function wordsOf(s: string): string[] {
+  return oagenToSnakeCase(s.replace(BRAND_INPUT, 'Workos')).split('_').filter(Boolean);
+}
+
+const CAPITALS: Casing = { toPascalCase, toCamelCase };
+
+const TITLE: Casing = {
+  toPascalCase: (s) => wordsOf(s).map(titleWord).join(''),
+  toCamelCase: (s) =>
+    wordsOf(s)
+      .map((word, i) => (i === 0 ? word : titleWord(word)))
+      .join(''),
+};
+
+/**
+ * The casing functions of one emitter, in the acronym style of its language.
+ * Each emitter calls this function one time, in its `naming.ts`, and all
+ * files of the emitter use that result.
+ */
+export function casingFor(language: SdkLanguage): Casing {
+  return ACRONYM_STYLE[language] === 'title' ? TITLE : CAPITALS;
 }
 
 // ---------------------------------------------------------------------------

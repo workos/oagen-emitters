@@ -12,7 +12,6 @@ import type { ApiParam } from '@workos/oagen/compat';
 import { resolveRequestBodyModel } from '../shared/request-body.js';
 import { phpStringLiteral } from './strings.js';
 import { planOperation } from '@workos/oagen';
-import { toCamelCase, toPascalCase } from '../shared/naming-utils.js';
 import {
   className,
   enumClassName,
@@ -23,6 +22,8 @@ import {
   domainFieldName,
   resolveServiceTarget,
   buildExportedClassNameSet,
+  toCamelCase,
+  toPascalCase,
 } from './naming.js';
 import { isListWrapperModel } from './models.js';
 import { generateFixtures } from './fixtures.js';
@@ -37,6 +38,7 @@ import {
 } from '../shared/resolved-ops.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { buildParamNames, isRedirectEndpoint, deriveVariantFieldName } from './resources.js';
+import { baselineMethodParams } from '../shared/baseline-params.js';
 
 // Deterministic date-time seed shared by generated call args and request-body
 // assertions so the two stay in sync. TEST_DATE_TIME_WIRE is the form the
@@ -155,7 +157,7 @@ function generateMountGroupTest(
     const method = resolveMethodName(op, service, ctx);
     const testName = `test${method.charAt(0).toUpperCase()}${method.slice(1)}`;
     const hidden = buildHiddenParams(resolvedOp);
-    const baseline = ctx.apiSurface?.classes[resourceName]?.methods[method]?.[0]?.params;
+    const baseline = baselineMethodParams(ctx, resourceName, method);
 
     if (emitted.has(testName)) continue;
     emitted.add(testName);
@@ -298,7 +300,7 @@ function generateMountGroupTest(
       const itemType = op.pagination!.itemType as { name: string };
       const fixtureStem = `list_${resolveFixtureModelName(itemType.name, ctx)}`;
       const method = resolveMethodName(op, firstPaginatedOp.service, ctx);
-      const baseline = ctx.apiSurface?.classes[resourceName]?.methods[method]?.[0]?.params;
+      const baseline = baselineMethodParams(ctx, resourceName, method);
 
       lines.push('');
       lines.push(`    public function ${testName}(): void`);

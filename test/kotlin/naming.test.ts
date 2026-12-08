@@ -2,24 +2,25 @@ import { describe, it, expect } from 'vitest';
 import { className, methodName, propertyName } from '../../src/kotlin/naming.js';
 
 describe('kotlin acronym casing (oagen-emitters#207)', () => {
-  it('writes MFA and CORS the same way', () => {
+  it('writes each acronym as a word, as the Kotlin coding conventions do', () => {
     // workos-kotlin had `AuthenticationMFAFailed` beside `CorsOriginResponse`.
-    expect(className('AuthenticationMfaFailed')).toBe('AuthenticationMFAFailed');
-    expect(className('CorsOriginResponse')).toBe('CORSOriginResponse');
-    expect(className('CreateConnectionOidcOptions')).toBe('CreateConnectionOIDCOptions');
-    expect(className('SsoConnection')).toBe('SSOConnection');
+    expect(className('AuthenticationMfaFailed')).toBe('AuthenticationMfaFailed');
+    expect(className('CorsOriginResponse')).toBe('CorsOriginResponse');
+    expect(className('CreateConnectionOIDCOptions')).toBe('CreateConnectionOidcOptions');
+    expect(className('SSOConnection')).toBe('SsoConnection');
+    expect(className('PkceNotSupportedOAuthErrorBody')).toBe('PkceNotSupportedOAuthErrorBody');
   });
 
-  it('uses the same acronyms for a method as for a type', () => {
-    expect(methodName('create_cors_origin')).toBe('createCORSOrigin');
-    expect(methodName('list_cors_origins')).toBe('listCORSOrigins');
+  it('uses the same style for a method and a property as for a type', () => {
+    expect(methodName('create_cors_origin')).toBe('createCorsOrigin');
+    expect(methodName('updateJWTTemplate')).toBe('updateJwtTemplate');
     expect(propertyName('cors_origins')).toBe('corsOrigins');
+    expect(propertyName('uses_pkce')).toBe('usesPkce');
   });
 
-  it('writes PKCE in a property the same way as in a type', () => {
-    // The Kotlin list changed type names only. `usesPkce` was beside
-    // `PKCENotSupportedOAuthErrorBody`.
-    expect(className('PkceNotSupportedOAuthErrorBody')).toBe('PKCENotSupportedOAuthErrorBody');
-    expect(propertyName('uses_pkce')).toBe('usesPKCE');
+  it('keeps the one spelling of a brand and of a compound', () => {
+    expect(className('WorkosConnect')).toBe('WorkOSConnect');
+    expect(className('OauthCredentials')).toBe('OAuthCredentials');
+    expect(methodName('create_m2m_application')).toBe('createM2MApplication');
   });
 });

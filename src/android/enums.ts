@@ -1,7 +1,14 @@
 import type { Enum, EnumValue, EmitterContext, GeneratedFile } from '@workos/oagen';
-import { toPascalCase } from '../shared/naming-utils.js';
 import { isEnumInScope } from '../shared/resolved-ops.js';
-import { typeName, fileName, mainSourcePath, subPackage, deprecatedAnnotation, ktStringLiteral } from './naming.js';
+import {
+  typeName,
+  fileName,
+  mainSourcePath,
+  subPackage,
+  deprecatedAnnotation,
+  ktStringLiteral,
+  toPascalCase,
+} from './naming.js';
 import { renderImportBlock } from './imports.js';
 import { renderDocComment } from './doc-comments.js';
 

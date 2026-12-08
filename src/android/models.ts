@@ -1,5 +1,4 @@
 import type { Model, Field, EmitterContext, GeneratedFile } from '@workos/oagen';
-import { toCamelCase } from '../shared/naming-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import {
   typeName,
@@ -9,6 +8,7 @@ import {
   subPackage,
   deprecatedAnnotation,
   ktStringLiteral,
+  toCamelCase,
 } from './naming.js';
 import { fieldKotlinType, implicitImportsFor } from './type-map.js';
 import { resolveTypeImports, renderImportBlock } from './imports.js';

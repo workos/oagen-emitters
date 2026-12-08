@@ -1,6 +1,6 @@
 import { phpStringLiteral } from './strings.js';
 import { resolveRequestBodyModel } from '../shared/request-body.js';
-import { preserveParameterOrder } from '../shared/baseline-params.js';
+import { baselineMethodParams, preserveParameterOrder } from '../shared/baseline-params.js';
 import type { ApiParam } from '@workos/oagen/compat';
 import type {
   Service,
@@ -13,7 +13,6 @@ import type {
   ParameterGroupVariant,
 } from '@workos/oagen';
 import { planOperation } from '@workos/oagen';
-import { toCamelCase, toPascalCase } from '../shared/naming-utils.js';
 import { mapTypeRef, mapTypeRefForPHPDoc } from './type-map.js';
 import {
   className,
@@ -22,6 +21,8 @@ import {
   resolveMethodName,
   buildExportedClassNameSet,
   resolveServiceTarget,
+  toCamelCase,
+  toPascalCase,
 } from './naming.js';
 import { isListWrapperModel } from './models.js';
 import {
@@ -317,7 +318,7 @@ function generateMethod(
   const materializeQueryDefaults = !isRedirect;
   const bodyModel = plan.hasBody ? resolveRequestBodyModel(op, [...modelMap.values()], 'PHP') : null;
   const resourceName = className(resolveServiceTarget(service.name, buildExportedClassNameSet(ctx)));
-  const baseline = ctx.apiSurface?.classes[resourceName]?.methods[method]?.[0]?.params;
+  const baseline = baselineMethodParams(ctx, resourceName, method);
   const params = preserveMethodParameters(
     buildMethodParams(op, bodyModel, ctx, hiddenParams, { materializeQueryDefaults }),
     baseline,

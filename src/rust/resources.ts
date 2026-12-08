@@ -25,6 +25,7 @@ import {
 import { resolveWrapperParams, type ResolvedWrapperParam } from '../shared/wrapper-utils.js';
 import { bearerOverrideScheme } from '../shared/security.js';
 import { operationDoc } from '../shared/operation-doc.js';
+import { baselineMethodParams } from '../shared/baseline-params.js';
 
 /**
  * Generate one resource file per mount target under `src/resources/`, plus a
@@ -788,7 +789,7 @@ export function ctorParams(typeName: string, fields: CtorField[], ctx: EmitterCo
   const byName = new Map(fields.map((f) => [f.name, f]));
   const required = fields.filter((f) => f.required);
 
-  const baselineParams = ctx.apiSurface?.classes?.[typeName]?.methods?.['new']?.[0]?.params;
+  const baselineParams = baselineMethodParams(ctx, typeName, 'new');
   if (!baselineParams || baselineParams.length === 0) {
     return required.map((f) => ({ name: f.name, rust: f.rust, retained: false }));
   }

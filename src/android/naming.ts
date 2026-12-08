@@ -1,15 +1,18 @@
 import type { EmitterContext, Operation } from '@workos/oagen';
 import { resolveOperations } from '@workos/oagen';
 import { buildResolvedLookup, lookupResolved } from '../shared/resolved-ops.js';
-import { stripUrnPrefix, trimMountedResourceFromMethod, toPascalCase, toCamelCase } from '../shared/naming-utils.js';
+import { stripUrnPrefix, trimMountedResourceFromMethod, casingFor } from '../shared/naming-utils.js';
 import { deprecationMessage } from '../shared/deprecation.js';
+
+/** The casing functions of this emitter. `ACRONYM_STYLE` gives the acronym style of the language. */
+export const { toPascalCase, toCamelCase } = casingFor('android');
 
 /**
  * Kotlin identifier naming, reserved-word escaping, package resolution, and
  * operation method-name resolution for the Android/Kotlin emitter.
  *
- * IR names are PascalCase; Kotlin types stay PascalCase (with acronym casing via
- * the shared `toPascalCase`), methods/properties are camelCase.
+ * IR names are PascalCase; Kotlin types stay PascalCase (an acronym is a word, the `title`
+ * style of `ACRONYM_STYLE`), methods/properties are camelCase.
  */
 
 /** Source-set roots for an Android library module. */
