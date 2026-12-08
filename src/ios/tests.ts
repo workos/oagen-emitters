@@ -81,13 +81,10 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
     const suite = typeName(group.name);
     const accessor = accessorName(group.name);
     const resource = resourceTypeName(group.name, rctx);
-    const tests: string[] = [
-      `    @Test func resourceIsReachable() {`,
-      `        let (client, _) = makeTestClient()`,
-      `        _ = client.${accessor}`,
-      `        #expect(client.configuration.apiKey == "sk_test_123")`,
-      `    }`,
-    ];
+    // No existence-only "resource is reachable" test: the runtime contract's §6
+    // anti-patterns forbid asserting that a symbol exists. Reachability is proven
+    // by the per-operation tests, which call through the accessor for real.
+    const tests: string[] = [];
     const seen = new Set<string>();
     for (const resolved of [...group.resolvedOps].sort((a, b) => a.operation.path.localeCompare(b.operation.path))) {
       if (resolved.urlBuilder) {
@@ -121,6 +118,10 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
         }
       }
     }
+
+    // A mount group whose every operation is unsampleable would otherwise emit an
+    // empty test suite: noise that also reads as coverage. Skip the file instead.
+    if (tests.length === 0) continue;
 
     const lines: string[] = [];
     lines.push('import Foundation');
