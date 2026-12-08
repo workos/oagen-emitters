@@ -47,7 +47,7 @@ describe('go/models', () => {
     expect(content).toContain('type Organization struct {');
     expect(content).toContain('ID string `json:"id"`');
     expect(content).toContain('Name string `json:"name"`');
-    expect(content).toContain('Metadata map[string]string `json:"metadata,omitempty"`');
+    expect(content).toContain('Metadata map[string]string `json:"metadata,omitzero"`');
   });
 
   it('handles model refs as pointer types', () => {

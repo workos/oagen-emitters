@@ -75,7 +75,7 @@ type Organization struct {
     ID          string            `json:"id"`
     Name        string            `json:"name"`
     Domains     []string          `json:"domains"`
-    Metadata    map[string]string `json:"metadata,omitempty"`
+    Metadata    map[string]string `json:"metadata,omitzero"`
     CreatedAt   string            `json:"created_at"`
     UpdatedAt   string            `json:"updated_at"`
 }
@@ -83,8 +83,40 @@ type Organization struct {
 
 - Required fields: value types (no pointer)
 - Optional fields: pointer types with `omitempty`
+- Optional slices and maps: no pointer, with `omitzero` (see below)
 - Nested models: always pointers
 - JSON tags: snake_case matching the API wire format
+
+### Optional slices and maps
+
+An optional slice or map has three states, and the API can give each one a
+different meaning. For `allowed_auth_methods`, an absent field takes the
+defaults and an empty list allows no method.
+
+| Go value                 | JSON               |
+| ------------------------ | ------------------ |
+| `nil` (field not set)    | key left out       |
+| `[]T{}` or `map[K]V{}`   | `[]` or `{}`       |
+| a slice or map of values | the encoded values |
+
+`omitempty` cannot express this: it drops the empty value together with the nil
+value. The emitter writes `omitzero` on every optional slice or map
+(`optionalJsonTag` in `src/go/strings.ts`). `omitzero` drops only the zero
+value, and the zero value of a slice or a map is nil. Every other optional
+field is a pointer, where the two options agree, and keeps `omitempty`.
+
+`encoding/json` reads `omitzero` from Go 1.24. An older release ignores the
+option and encodes a nil slice as `null`, so the `go.mod` of the SDK must say
+`go 1.24` or later. The emitter reads the `go` directive of the `go.mod` in
+the output directory and refuses to generate below that version
+(`assertGoVersionReadsOmitzero` in `src/go/go-version.ts`).
+
+A required slice or map has no option, as before. The caller can already send
+an empty one as `[]` or `{}`; a nil one encodes as `null`.
+
+Query parameters keep `url:"name,omitempty"`. `go-querystring` skips an empty
+slice with or without the option, and a query string of repeated keys cannot
+express an empty list.
 
 ## Discriminated Union Pattern
 
@@ -201,8 +233,8 @@ func (s *organizationService) DeleteOrganization(
 ```go
 type CreateOrganizationParams struct {
     Name     string            `json:"name"`
-    Domains  []string          `json:"domains,omitempty"`
-    Metadata map[string]string `json:"metadata,omitempty"`
+    Domains  []string          `json:"domains,omitzero"`
+    Metadata map[string]string `json:"metadata,omitzero"`
 }
 
 type ListOrganizationsParams struct {

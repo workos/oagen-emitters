@@ -24,6 +24,7 @@ import { generateResources } from './resources.js';
 import { generateClient } from './client.js';
 import { generateTests, resolveModulePath } from './tests.js';
 import { buildOperationsMap } from './manifest.js';
+import { assertGoVersionReadsOmitzero } from './go-version.js';
 
 /** Ensure every generated file's content ends with a trailing newline. */
 function ensureTrailingNewlines(files: GeneratedFile[]): GeneratedFile[] {
@@ -39,6 +40,7 @@ export const goEmitter: Emitter = {
   language: 'go',
 
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
+    assertGoVersionReadsOmitzero(ctx);
     // Enrich models by flattening oneOf/allOf+oneOf variant fields from the raw
     // spec. Pass the IR enums so enrichment seeds their names and does NOT mint a
     // synthetic enum that duplicates one the parser already emitted (e.g. an
@@ -83,6 +85,7 @@ export const goEmitter: Emitter = {
   },
 
   generateResources(services: Service[], ctx: EmitterContext): GeneratedFile[] {
+    assertGoVersionReadsOmitzero(ctx);
     return ensureTrailingNewlines(generateResources(services, ctx));
   },
 

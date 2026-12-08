@@ -1,4 +1,4 @@
-import { goStructTag, goStringLiteral } from './strings.js';
+import { goStructTag, goStringLiteral, optionalJsonTag } from './strings.js';
 import type {
   Service,
   Operation,
@@ -512,7 +512,7 @@ function generateParamsStruct(
         if (!field.required && field.type.kind === 'nullable') clearableBodyFieldNames.push(field.name);
         const isOptional = !field.required;
         const goType = isOptional ? makeOptional(mapTypeRef(field.type)) : mapTypeRef(field.type);
-        const jsonTag = field.name + (field.required ? '' : ',omitempty');
+        const jsonTag = isOptional ? optionalJsonTag(field.name, goType) : field.name;
         // Body fields are JSON-marshaled into the request body. Emit `url:"-"`
         // so go-querystring's default field-name fallback doesn't also place
         // them in the URL — important when the spec duplicates a field as both
@@ -1095,7 +1095,7 @@ function emitHiddenParamsBodyStruct(
     lines.push(`\t${goField} string ${goStructTag({ json: inferred + ',omitempty' })}`);
   }
 
-  // Optional exposed body fields (pointer/slice/map + omitempty)
+  // Optional exposed body fields (pointer + omitempty, slice/map + omitzero)
   const clearableBodyFieldNames: string[] = [];
   if (bodyModel) {
     for (const field of bodyModel.fields) {
@@ -1105,7 +1105,7 @@ function emitHiddenParamsBodyStruct(
       // Domain struct field; the json tag below keeps deriving from field.name.
       const goField = domainFieldName(field);
       const goType = makeOptional(mapTypeRef(field.type));
-      lines.push(`\t${goField} ${goType} ${goStructTag({ json: field.name + ',omitempty' })}`);
+      lines.push(`\t${goField} ${goType} ${goStructTag({ json: optionalJsonTag(field.name, goType) })}`);
       if (field.type.kind === 'nullable') clearableBodyFieldNames.push(field.name);
     }
   }
@@ -1206,7 +1206,7 @@ function emitBodyWithHiddenParams(
     lines.push(`\tbody.${goField} = ${clientFieldExpression(inferred)}`);
   }
 
-  // Optional exposed body fields — copy through; omitempty drops nil/empty
+  // Optional exposed body fields — copy through; the tag option drops a nil value
   const groupedParamNames = collectGroupedParamNames(op);
   let hasClearableField = false;
   if (paramsType && bodyModel) {
