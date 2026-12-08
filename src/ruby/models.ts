@@ -290,12 +290,18 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
 
     if (catchAll) {
       // HashProvider#to_h writes the map under its HASH_ATTRS key. Lift the
-      // entries to the top level; a named field wins its own key.
+      // entries to the top level. An entry with the key of a named field is
+      // left out first, as `initialize` leaves it out. The result then does
+      // not depend on what HashProvider writes for a named field that is nil.
+      // A named key that HASH_ATTRS holds as a String (a wire name that is no
+      // identifier) also cannot come a second time as a Symbol.
+      const named = namedFields.map((f) => rubySymbolLiteral(f.name)).join(', ');
+      const entries = 'entries.transform_keys(&:to_sym)' + (namedFields.length > 0 ? `.except(${named})` : '');
       lines.push('');
       lines.push('    def to_h');
       lines.push('      hash = super');
       lines.push(`      entries = hash.delete(${rubySymbolLiteral(catchAll.name)}) || {}`);
-      lines.push('      entries.transform_keys(&:to_sym).merge(hash)');
+      lines.push(`      ${entries}.merge(hash)`);
       lines.push('    end');
     }
 
