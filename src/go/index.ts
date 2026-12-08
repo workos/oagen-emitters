@@ -10,12 +10,19 @@ import type {
 } from '@workos/oagen';
 
 import { generateModels } from './models.js';
+import {
+  emittableModelPredicate,
+  generateUnions,
+  generateUnionTests,
+  hasUnionWrapper,
+  prepareGoUnions,
+} from './unions.js';
 import { enrichModelsFromSpec, getSyntheticEnums, restoreRequiredVariantFields } from '../shared/model-utils.js';
 import { flattenDiscriminatedUnionFields } from '../shared/union-flatten.js';
 import { generateEnums } from './enums.js';
 import { generateResources } from './resources.js';
 import { generateClient } from './client.js';
-import { generateTests } from './tests.js';
+import { generateTests, resolveModulePath } from './tests.js';
 import { buildOperationsMap } from './manifest.js';
 
 /** Ensure every generated file's content ends with a trailing newline. */
@@ -57,11 +64,15 @@ export const goEmitter: Emitter = {
     // one flat model with every field optional; a field every variant requires
     // is required on the struct, not a pointer.
     const withRequired = restoreRequiredVariantFields(goModels);
-    // Go has no sum types: a discriminated-union field (e.g. ApiKey.owner)
-    // renders as its first variant, dropping fields that only exist on later
-    // variants (organization_id on the user owner). Flatten such unions into a
-    // single superset struct so every variant field survives.
-    return ensureTrailingNewlines(generateModels(flattenDiscriminatedUnionFields(withRequired), ctx));
+    // Resolve the discriminated-union wrappers before anything maps a TypeRef:
+    // the flatten opt-out below and the type map both read that registry, so
+    // they can never disagree about which unions have a wrapper type.
+    const unions = prepareGoUnions(withRequired, ctx.spec.enums, emittableModelPredicate(withRequired, ctx), ctx);
+    // A wrapped union (e.g. ApiKey.owner) keeps its union TypeRef so unions.go
+    // can see the variants. Anything left still flattens into a superset struct
+    // — without that, fields present only on a later variant would be dropped.
+    const flatModels = flattenDiscriminatedUnionFields(withRequired, { skipUnion: hasUnionWrapper });
+    return ensureTrailingNewlines([...generateModels(flatModels, ctx), ...generateUnions(unions, ctx)]);
   },
 
   generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile[] {
@@ -89,7 +100,8 @@ export const goEmitter: Emitter = {
   },
 
   generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateTests(spec, ctx));
+    // unions_test.go covers the wrappers that generateModels resolved for this run.
+    return ensureTrailingNewlines([...generateTests(spec, ctx), ...generateUnionTests(ctx, resolveModulePath(ctx))]);
   },
 
   buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {

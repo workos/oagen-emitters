@@ -1,8 +1,15 @@
 import type { Model, Field, TypeRef, UnionType } from '@workos/oagen';
 
+/** Options for {@link flattenDiscriminatedUnionFields}. */
+export interface FlattenOptions {
+  /** Return true to leave a union un-flattened (the caller emits it itself). */
+  skipUnion?: (union: UnionType) => boolean;
+}
+
 /**
  * Flatten field-level discriminated unions into a single superset model for
- * the flat-emit languages (Go, Kotlin, Node) that have no native sum type.
+ * the flat-emit languages (Go, Kotlin, Node, iOS, Android) that have no native
+ * sum type.
  *
  * Background: a property like `ApiKey.owner` is a discriminated `oneOf` whose
  * variants are inline objects — `{ type: 'organization', id }` and
@@ -26,8 +33,14 @@ import type { Model, Field, TypeRef, UnionType } from '@workos/oagen';
  * Returns a new models array; the input models are not mutated. Union-emitting
  * languages (Python, PHP, Rust, Ruby, .NET) must NOT call this — they emit a
  * real discriminated union and lose nothing.
+ *
+ * `options.skipUnion` opts individual unions out of the flatten so the caller
+ * can emit a real union for them instead. Go uses this for the unions it emits
+ * as sealed wrappers; those keep their `union` TypeRef so the wrapper emitter
+ * can still see the variants. Callers that pass nothing get the flatten for
+ * every discriminated union, unchanged.
  */
-export function flattenDiscriminatedUnionFields(models: Model[]): Model[] {
+export function flattenDiscriminatedUnionFields(models: Model[], options: FlattenOptions = {}): Model[] {
   const byName = new Map(models.map((m) => [m.name, m]));
   // Canonical (first-variant) model name → its merged superset field list.
   const mergedFieldsByCanonical = new Map<string, Field[]>();
@@ -39,6 +52,8 @@ export function flattenDiscriminatedUnionFields(models: Model[]): Model[] {
    */
   function planUnion(union: UnionType): string | null {
     if (!union.discriminator) return null;
+    // The caller emits this one as a real union; leave the TypeRef intact.
+    if (options.skipUnion?.(union)) return null;
 
     const variantNames = union.variants.map((v) => (v.kind === 'model' ? v.name : null));
     // Require that *every* variant is a model ref (the inline-object oneOf
@@ -130,6 +145,11 @@ export function flattenDiscriminatedUnionFields(models: Model[]): Model[] {
  *   variant's constant. (Flat-emit type maps collapse a single-typed literal
  *   union to a plain string, so this is a no-op for Go/Kotlin and a precise
  *   `'organization' | 'user'` for Node.)
+ * - A field whose type differs across variants (`value` as `boolean`, `string`
+ *   or `number`, keyed on `value_type`) takes the union of those types. One
+ *   flat model has one field for it, so that union is its exact type; each
+ *   emitter writes it as it writes any untagged union (`boolean | string |
+ *   number` in Node, the open type elsewhere). No variant's value is lost.
  * - Field order follows the first variant, then newly-seen fields from later
  *   variants.
  */
@@ -139,22 +159,18 @@ function mergeVariantFields(variants: Model[], discriminatorProp: string): Field
   const defByName = new Map<string, Field>();
   const presence = new Map<string, number>();
   const requiredCount = new Map<string, number>();
+  // Every distinct type a field has across the variants, in first-seen order.
+  const typesByName = new Map<string, TypeRef[]>();
 
   for (const variant of variants) {
     for (const field of variant.fields) {
-      const seen = defByName.get(field.name);
-      if (!seen) {
+      const types = typesByName.get(field.name);
+      if (!types) {
         defByName.set(field.name, field);
         order.push(field.name);
-      } else if (field.name !== discriminatorProp && !sameTypeRef(seen.type, field.type)) {
-        // Only the first-seen definition is kept, so a shared field whose type
-        // differs across variants would be merged with the wrong type for the
-        // other variants. The discriminator is exempt (it is widened below).
-        throw new Error(
-          `flattenDiscriminatedUnionFields: field "${field.name}" has conflicting types across variants ` +
-            'of a discriminated union; a flat superset model cannot represent both. Align the field type ' +
-            'across variants in the spec.',
-        );
+        typesByName.set(field.name, [field.type]);
+      } else if (!types.some((t) => sameTypeRef(t, field.type))) {
+        types.push(field.type);
       }
       presence.set(field.name, (presence.get(field.name) ?? 0) + 1);
       if (field.required) requiredCount.set(field.name, (requiredCount.get(field.name) ?? 0) + 1);
@@ -173,8 +189,34 @@ function mergeVariantFields(variants: Model[], discriminatorProp: string): Field
     }
 
     const required = presence.get(name) === total && requiredCount.get(name) === total;
+    const types = typesByName.get(name)!;
+    if (types.length > 1) return { ...def, type: unionOfTypes(types), required };
     return required === def.required ? def : { ...def, required };
   });
+}
+
+/**
+ * The one type that admits every given type: their untagged union. A nullable
+ * member makes the whole union nullable, and an untagged union member
+ * contributes its own variants, so the result never nests.
+ */
+function unionOfTypes(types: TypeRef[]): TypeRef {
+  let nullable = false;
+  const variants: TypeRef[] = [];
+  const add = (type: TypeRef): void => {
+    if (type.kind === 'nullable') {
+      nullable = true;
+      add(type.inner);
+    } else if (type.kind === 'union' && !type.discriminator && type.compositionKind !== 'allOf') {
+      for (const variant of type.variants) add(variant);
+    } else if (!variants.some((v) => sameTypeRef(v, type))) {
+      variants.push(type);
+    }
+  };
+  for (const type of types) add(type);
+
+  const inner: TypeRef = variants.length === 1 ? variants[0] : { kind: 'union', variants };
+  return nullable ? { kind: 'nullable', inner } : inner;
 }
 
 /** Structural equality of two TypeRefs (IR refs have a stable, deterministic shape). */

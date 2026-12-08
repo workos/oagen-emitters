@@ -61,7 +61,8 @@ The acronyms have two sources:
 | `model`                      | `*ModelName` (pointer for nested) |
 | `enum`                       | `EnumType`                        |
 | `nullable`                   | `*T` (pointer)                    |
-| `union`                      | `interface{}`                     |
+| `union` (discriminated)      | `*NameUnion` (see below)          |
+| `union` (untagged)           | `interface{}`                     |
 | `map`                        | `map[string]T`                    |
 | `literal:string`             | `string`                          |
 | `literal:null`               | `interface{}`                     |
@@ -84,6 +85,60 @@ type Organization struct {
 - Optional fields: pointer types with `omitempty`
 - Nested models: always pointers
 - JSON tags: snake_case matching the API wire format
+
+## Discriminated Union Pattern
+
+Go has no sum types, so a discriminated `oneOf` on a model field becomes a
+sealed wrapper in `unions.go`: the discriminator plus one nil-able pointer per
+variant. Each arm decodes into its own struct, so a payload never lands in the
+wrong variant and no variant loses a field the others don't have.
+
+```go
+// APIKeyOwnerUnion is a discriminated union: exactly one variant pointer is set,
+// and Type says which. Use the As* accessors to read a variant safely.
+type APIKeyOwnerUnion struct {
+    Type         APIKeyOwnerUnionType `json:"type"`
+    Organization *APIKeyOwner         `json:"-"`
+    User         *UserAPIKeyOwner     `json:"-"`
+
+    raw json.RawMessage
+}
+
+type APIKeyOwnerUnionType string
+
+const (
+    APIKeyOwnerUnionTypeOrganization APIKeyOwnerUnionType = "organization"
+    APIKeyOwnerUnionTypeUser         APIKeyOwnerUnionType = "user"
+)
+
+if user, ok := key.Owner.AsUser(); ok {
+    fmt.Println(user.OrganizationID)
+}
+```
+
+- Named `{FirstVariant}Union`; the discriminator type is `{Wrapper}{Field}`
+- `As*` accessors have pointer receivers and return `nil, false` on a nil union, so
+  `key.Owner.AsUser()` is safe when the API omits `owner`
+- `UnmarshalJSON` switches on the discriminator. `MarshalJSON` encodes the variant
+  that is set, and reads the discriminator only when more than one is set, so
+  `APIKeyOwnerUnion{User: &owner}` encodes the user
+- Unexported `raw` holds the payload of an unrecognized discriminator value only, so
+  a variant this SDK version predates round-trips instead of being dropped
+- Single-variant unions get a wrapper too, so adding a variant later is additive
+- A union the spec states more than once (the owner of an API key, and the owner in
+  each API key event) is one Go type: the first is the struct, and each repeat is
+  `type APIKeyCreatedDataOwnerUnion = APIKeyOwnerUnion`
+- `unions_test.go` has one test per wrapper: each discriminator value decodes into
+  its own variant, an unrecognized value keeps its payload, and a nil union is safe
+- **Scoped runs.** A `--services` run rewrites only the models the selection
+  reaches. A union takes its wrapper in the first run that rewrites every model
+  with a field of that union; until then it stays merged into its first variant, so
+  a model the run does not rewrite never loses the fields of the later variants. A
+  wrapper that is on disk stays, with its prior text when no selected service
+  reaches it
+- **Model fields only.** Per-operation error unions are discriminated as well, but
+  the parser names every leading variant after the status code (dozens of unrelated
+  unions all want `Error400`), so those keep collapsing to their first variant
 
 ## Enum Pattern
 
@@ -341,6 +396,8 @@ workos-go/
 +-- client.go              // Client struct, HTTP request execution, retry logic
 +-- errors.go              // Error types
 +-- pagination.go          // Iterator[T]
++-- unions.go              // Sealed wrappers for discriminated unions
++-- unions_test.go         // One test per wrapper
 +-- {service}.go           // Models, enums, params, service client for each service
 +-- {service}_test.go      // Tests for each service
 +-- testdata/
