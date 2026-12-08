@@ -35,6 +35,7 @@ import { parsePathTemplate } from '../shared/path-template.js';
 import { getSyntheticEnums, resolvePaginationItemType } from '../shared/model-utils.js';
 import { resolveWrapperParams, formatWrapperDescription } from '../shared/wrapper-utils.js';
 import { operationDoc } from '../shared/operation-doc.js';
+import { mountTargetDescription } from '../shared/mount-docs.js';
 import { reverseCursorParam } from '../shared/pagination.js';
 
 /**
@@ -93,9 +94,14 @@ function renderService(group: MountGroup, target: string, ctx: EmitterContext, n
   }
   if (methods.length === 0) return null;
 
+  // The text that the document gives for the mount target, and not the
+  // description of the first operation's service (see `mountTargetDescription`).
   const description =
-    group.resolvedOps.map((r) => r.service.description).find((d) => d && d.trim().length > 0) ??
-    `Operations for the ${group.name} API.`;
+    mountTargetDescription(
+      ctx,
+      group.name,
+      group.resolvedOps.map((r) => r.service),
+    ) ?? `Operations for the ${group.name} API.`;
 
   const lines: string[] = [];
   lines.push(`defmodule ${fullModuleName(ctx, target)} do`);

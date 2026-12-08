@@ -86,6 +86,7 @@ import {
   getOpInferFromClient,
 } from '../shared/resolved-ops.js';
 import { generateWrapperMethods, collectWrapperResponseModels } from './wrappers.js';
+import { mountTargetDescription } from '../shared/mount-docs.js';
 import { buildNodePathExpression } from './path-expression.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { isNodeOwnedService, operationOverrideFor, planOperationFor } from './options.js';
@@ -723,7 +724,18 @@ export function generateResources(services: Service[], ctx: EmitterContext): Gen
   const mountGroups = groupByMount(ctx);
   const mergedServices: Service[] =
     mountGroups.size > 0 || ctx.scopedServices?.size
-      ? [...mountGroups].map(([name, group]) => ({ name, operations: group.operations }))
+      ? [...mountGroups].map(([name, group]) => {
+          // The class of a mount target is not one of the IR services, so it
+          // takes the text that the document gives for the target (see
+          // `mountTargetDescription`). Without this the class has no doc
+          // comment at all.
+          const description = mountTargetDescription(
+            ctx,
+            name,
+            group.resolvedOps.map((r) => r.service),
+          );
+          return { name, ...(description !== undefined ? { description } : {}), operations: group.operations };
+        })
       : services;
 
   const topLevelEnumNames = new Set(ctx.spec.enums.map((e) => e.name));
