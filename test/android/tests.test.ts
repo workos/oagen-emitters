@@ -387,6 +387,15 @@ describe('android/tests: catch-all map field', () => {
     { name: 'VaultKey', fields: [{ name: 'id', type: str, required: true }] },
     { name: 'VaultKeyMap', fields: [catchAll({ kind: 'model', name: 'VaultKey' })] },
     { name: 'Mixed', fields: [{ name: 'key', type: str, required: true }, catchAll(str)] },
+    // A required named field and an optional one: the sample sets `id` only.
+    {
+      name: 'Labeled',
+      fields: [
+        { name: 'id', type: str, required: true },
+        { name: 'connection_type', type: str, required: false },
+        catchAll(str),
+      ],
+    },
     { name: 'Tree', fields: [{ name: 'id', type: str, required: true }, catchAll({ kind: 'model', name: 'Tree' })] },
   ];
   const get = (name: string, path: string, model: string): Service['operations'][number] => ({
@@ -454,6 +463,38 @@ describe('android/tests: catch-all map field', () => {
     expect(content).toContain(
       '        val original = Tree(id = "test_id", additionalProperties = mapOf("key" to Tree(id = "test_id", additionalProperties = emptyMap())))',
     );
+  });
+
+  it('asserts that an entry does not take the wire key of a named property, set or null', () => {
+    // The test puts the sample entry under each named wire key of a copy:
+    // `id`, which the sample sets, and `connection_type`, which is null. The
+    // JSON of the copy must be the JSON of the sample, and a read of it must
+    // give the sample back.
+    const content = file('ModelRoundTripTest');
+    expect(content).toContain(
+      [
+        '    fun `Labeled round-trips through JSON`() {',
+        '        val original = Labeled(id = "test_id", additionalProperties = mapOf("key" to "test_value"))',
+        '',
+        '        val encoded = json.encodeToString(Labeled.serializer(), original)',
+        '        val decoded = json.decodeFromString(Labeled.serializer(), encoded)',
+        '',
+        '        assertEquals(original, decoded)',
+        '        val wire = json.parseToJsonElement(encoded).jsonObject',
+        '        assertTrue("key" in wire)',
+        '        assertFalse("additionalProperties" in wire)',
+        '',
+        '        val entry = original.additionalProperties.orEmpty().getValue("key")',
+        '        val clashing = original.copy(additionalProperties = original.additionalProperties.orEmpty() + listOf("id", "connection_type").associateWith { entry })',
+        '        val encodedClashing = json.encodeToString(Labeled.serializer(), clashing)',
+        '        assertEquals(encoded, encodedClashing)',
+        '        assertEquals(original, json.decodeFromString(Labeled.serializer(), encodedClashing))',
+        '    }',
+      ].join('\n'),
+    );
+    // A model that is only the map has no named key: its test does not change
+    // (see the VaultKeyMap test above).
+    expect(content.match(/val clashing = /g)).toHaveLength(3);
   });
 
   it('covers a model with a catch-all map beyond the 40-model limit of the suite', () => {

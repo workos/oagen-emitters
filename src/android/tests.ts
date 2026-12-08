@@ -37,7 +37,7 @@ import type { RenderedParam } from './resources.js';
 import { fieldKotlinType } from './type-map.js';
 import { renderImportBlock } from './imports.js';
 import { generateModelFixture } from './fixtures.js';
-import { modelCatchAll } from './models.js';
+import { modelCatchAll, modelNamedWireKeys } from './models.js';
 
 /**
  * Generate the spec-driven test suites:
@@ -282,8 +282,13 @@ function generateModelRoundTripTests(
   const pkg = subPackage(ctx, '');
 
   // A model with a catch-all map has `wireKeys`: the key of the sample entry,
-  // and the name that the map must not have on the wire.
-  const cases: Array<{ type: string; expr: string; wireKeys?: { entry: string; wrapper: string | null } }> = [];
+  // the name that the map must not have on the wire, the wire keys of the
+  // named properties, and the Kotlin expression for the entries of the sample.
+  const cases: Array<{
+    type: string;
+    expr: string;
+    wireKeys?: { entry: string; wrapper: string | null; named: string[]; prop: string; entries: string };
+  }> = [];
   let plainCases = 0;
   for (const model of [...models].sort((a, b) => a.name.localeCompare(b.name))) {
     if (model.fields.length === 0) continue;
@@ -302,11 +307,19 @@ function generateModelRoundTripTests(
       continue;
     }
     const named = model.fields.some((f) => f !== catchAll && f.name === 'additionalProperties');
+    const prop = propertyName(catchAll.domainName ?? catchAll.name);
     cases.push({
       type: typeName(model.name),
       expr: built.expr,
       wireKeys: built.catchAllKey
-        ? { entry: built.catchAllKey, wrapper: named ? null : 'additionalProperties' }
+        ? {
+            entry: built.catchAllKey,
+            wrapper: named ? null : 'additionalProperties',
+            named: modelNamedWireKeys(model),
+            prop,
+            // The property is nullable unless the field is required.
+            entries: catchAll.required ? `original.${prop}` : `original.${prop}.orEmpty()`,
+          }
         : undefined,
     });
   }
@@ -352,6 +365,24 @@ function generateModelRoundTripTests(
       lines.push('        val wire = json.parseToJsonElement(encoded).jsonObject');
       lines.push(`        assertTrue(${ktStringLiteral(c.wireKeys.entry)} in wire)`);
       if (c.wireKeys.wrapper) lines.push(`        assertFalse(${ktStringLiteral(c.wireKeys.wrapper)} in wire)`);
+    }
+    if (c.wireKeys && c.wireKeys.named.length > 0) {
+      // A model with named properties too: an entry of the map must not have
+      // the wire key of a named property, set or null. The sample sets each
+      // required property and no optional one, so one model covers the two
+      // cases. Put the sample entry under each named key of a copy. The JSON
+      // of the copy must be the JSON of the sample, and a read must give the
+      // sample back.
+      const { entries, prop } = c.wireKeys;
+      const namedKeys = c.wireKeys.named.map((key) => ktStringLiteral(key)).join(', ');
+      lines.push('');
+      lines.push(`        val entry = ${entries}.getValue(${ktStringLiteral(c.wireKeys.entry)})`);
+      lines.push(
+        `        val clashing = original.copy(${prop} = ${entries} + listOf(${namedKeys}).associateWith { entry })`,
+      );
+      lines.push(`        val encodedClashing = json.encodeToString(${c.type}.serializer(), clashing)`);
+      lines.push('        assertEquals(encoded, encodedClashing)');
+      lines.push(`        assertEquals(original, json.decodeFromString(${c.type}.serializer(), encodedClashing))`);
     }
     lines.push('    }');
   }

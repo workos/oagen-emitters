@@ -65,6 +65,27 @@ export function modelCatchAll(model: Pick<Model, 'fields'>): Field | undefined {
   return dedupedCatchAllField(model, modelFieldPropertyName);
 }
 
+/**
+ * The wire keys of the named properties that the data class of `model` has
+ * beside its catch-all map: the `namedKeys` of its serializer (see
+ * `renderCatchAllModel`). The class keeps the first field of each property
+ * name. The result is empty when the class has no catch-all map, or is only
+ * the map. The test emitter uses it.
+ */
+export function modelNamedWireKeys(model: Pick<Model, 'fields'>): string[] {
+  const catchAll = modelCatchAll(model);
+  if (!catchAll) return [];
+  const seenProps = new Set<string>();
+  const keys: string[] = [];
+  for (const field of model.fields) {
+    const prop = modelFieldPropertyName(field);
+    if (seenProps.has(prop)) continue;
+    seenProps.add(prop);
+    if (field !== catchAll) keys.push(field.name);
+  }
+  return keys;
+}
+
 function renderModel(model: Model, ctx: EmitterContext): string {
   const name = typeName(model.name);
   const pkg = subPackage(ctx, 'models');
@@ -146,8 +167,10 @@ function renderModel(model: Model, ctx: EmitterContext): string {
  *   other model. The serializer divides the JSON object by the wire keys of
  *   that class: the named keys go to `NamedFields`, and each other key goes
  *   to the map. It writes the named properties first, then the entries. It
- *   does not write an entry that has the key of a named property, because no
- *   read can give that entry back.
+ *   does not write an entry that has the wire key of a named property. This
+ *   is true when the property has a value and when it is null: a null
+ *   property is not on the wire, and the entry must not take its key. A read
+ *   of such a key gives the named property, not the entry.
  *
  * The map serializer is `lazy` in the two shapes. A map with values that lead
  * back to the model needs the serializer of the model, and that serializer is
