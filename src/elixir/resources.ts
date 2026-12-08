@@ -35,6 +35,7 @@ import { parsePathTemplate } from '../shared/path-template.js';
 import { getSyntheticEnums, resolvePaginationItemType } from '../shared/model-utils.js';
 import { resolveWrapperParams, formatWrapperDescription } from '../shared/wrapper-utils.js';
 import { operationDoc } from '../shared/operation-doc.js';
+import { reverseCursorParam } from '../shared/pagination.js';
 
 /**
  * Generate one resource module per mount group. Functions take the client as
@@ -330,13 +331,19 @@ function renderMethod(resolved: ResolvedOperation, fname: string, ctx: EmitterCo
     const itemCaster = casterFun(pageItemType ?? op.pagination.itemType, ctx, names) ?? '&Function.identity/1';
     const cursorParam = op.pagination.param;
     const recallArgs = ['client', ...pathParams.map((p) => p.variable)];
+    // `Page.next_params/3` sets the new cursor and keeps all other keys, with
+    // string keys in the result. The reverse cursor of the caller applies to
+    // the first page only, so the follow-up call removes it.
+    const nextParams = `${ns}.Page.next_params(params, "${escapeString(cursorParam)}", cursor)`;
+    const reverseCursor = reverseCursorParam(op);
+    const followUpParams = reverseCursor ? `Map.delete(${nextParams}, "${escapeString(reverseCursor)}")` : nextParams;
     lines.push(`    with {:ok, body} <- ${requestCall} do`);
     lines.push('      fetch_next = fn cursor ->');
     lines.push(`        ${fname}(`);
     for (const arg of recallArgs) {
       lines.push(`          ${arg},`);
     }
-    lines.push(`          ${ns}.Page.next_params(params, "${escapeString(cursorParam)}", cursor),`);
+    lines.push(`          ${followUpParams},`);
     lines.push('          opts');
     lines.push('        )');
     lines.push('      end');
