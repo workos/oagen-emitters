@@ -516,6 +516,11 @@ describe('kotlin/tests: catch-all map field', () => {
     { name: 'AMapFirst', fields: [catchAll(str)] },
     { name: 'VaultKeyMap', fields: [catchAll({ kind: 'model', name: 'VaultKey' })] },
     { name: 'Mixed', fields: [{ name: 'key', type: str, required: true }, catchAll(str)] },
+    // A required named field and an optional one: the JSON sets `id` only.
+    {
+      name: 'Labeled',
+      fields: [{ name: 'id', type: str, required: true }, { name: 'label', type: str, required: false }, catchAll(str)],
+    },
     { name: 'Tree', fields: [{ name: 'id', type: str, required: true }, catchAll({ kind: 'model', name: 'Tree' })] },
   ];
   const get = (name: string, path: string, model: string): Service['operations'][number] => ({
@@ -590,6 +595,37 @@ describe('kotlin/tests: catch-all map field', () => {
     // The values of `Tree` lead back to `Tree`: the JSON has no entry, so
     // there is nothing to round-trip.
     expect(content).not.toContain('`Tree round-trips');
+  });
+
+  it('asserts that an entry does not take the wire key of a named property, set or null', () => {
+    // The test puts the sample entry under each named key of a copy: `id`,
+    // which the JSON sets, and `label`, which is null. The JSON of the copy
+    // must be the JSON of the model: no entry under a named key, and no key
+    // two times.
+    const content = file('GeneratedModelRoundTripTest.kt');
+    expect(content).toContain(
+      [
+        '  fun `Labeled round-trips through Jackson`() {',
+        '    val json = "{\\"id\\": \\"sample\\", \\"key\\": \\"sample\\"}"',
+        '    val parsed = mapper.readValue(json, Labeled::class.java)',
+        '    assertEquals(setOf("key"), parsed.additionalProperties?.keys)',
+        '    val written = mapper.readTree(mapper.writeValueAsString(parsed))',
+        '    assertTrue(written.has("key"))',
+        '    assertFalse(written.has("additionalProperties"))',
+        '    val reparsed = mapper.treeToValue(written, Labeled::class.java)',
+        '    assertEquals(setOf("key"), reparsed.additionalProperties?.keys)',
+        '    assertEquals(mapper.writeValueAsString(parsed), mapper.writeValueAsString(reparsed))',
+        '    val namedKeys = listOf("id", "label")',
+        '    val entry = parsed.additionalProperties.orEmpty().getValue("key")',
+        '    val clashing = parsed.copy(additionalProperties = parsed.additionalProperties.orEmpty() + namedKeys.associateWith { entry })',
+        '    assertEquals(mapper.writeValueAsString(parsed), mapper.writeValueAsString(clashing))',
+        '  }',
+      ].join('\n'),
+    );
+    // A model that is only the map has no named key: its test does not change
+    // (see the VaultKeyMap test above).
+    expect(content.match(/val clashing = /g)).toHaveLength(2);
+    for (const line of content.split('\n')) expect(line.length).toBeLessThanOrEqual(140);
   });
 
   it('imports only assertEquals when no model has a catch-all map', () => {

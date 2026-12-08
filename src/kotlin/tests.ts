@@ -35,7 +35,7 @@ import {
   groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import { isListWrapperModel, isListMetadataModel, catchAllFixtureKey } from '../shared/model-utils.js';
-import { dataClassCatchAll } from './models.js';
+import { dataClassCatchAll, dataClassNamedWireKeys } from './models.js';
 import {
   type AggregateBlock,
   keysWithInScopeOwner,
@@ -1206,7 +1206,7 @@ function generateModelRoundTripTest(spec: ApiSpec, ctx: EmitterContext): Generat
     const catchAll = catchAllAssertion(m, ctx);
     if (catchAll) {
       const json = synthJsonForModelName(m.name, ctx, new Set());
-      if (json !== null) targets.push({ model: m, text: renderCatchAllRoundTripMethod(cls, json, m, catchAll) });
+      if (json !== null) targets.push({ model: m, text: renderCatchAllRoundTripMethod(cls, json, m, catchAll, ctx) });
       continue;
     }
     // Only include models where ALL fields are required AND all types are
@@ -1292,6 +1292,8 @@ function renderRoundTripMethod(cls: string, json: string): string {
  * fails if the entry is not in the map after the read, is not at the top
  * level after the write, or is not in the map after a second read.
  *
+ * A model with named properties too gets the lines of `namedKeyClashLines`.
+ *
  * The method has the name and the block shape of `renderRoundTripMethod`.
  * Thus `parseRoundTripMethods` can read it back in a scoped run.
  */
@@ -1300,6 +1302,7 @@ function renderCatchAllRoundTripMethod(
   json: string,
   model: Model,
   catchAll: { accessor: string; expectedExpr: string },
+  ctx: EmitterContext,
 ): string {
   const key = ktStringLiteral(catchAllFixtureKey(model)!);
   const lines = ['  @Test', `  fun \`${cls} round-trips through Jackson\`() {`];
@@ -1319,9 +1322,45 @@ function renderCatchAllRoundTripMethod(
   lines.push(
     `    val reparsed = mapper.treeToValue(written, ${cls}::class.java)`,
     `    assertEquals(${catchAll.expectedExpr}, reparsed.${catchAll.accessor})`,
-    '  }',
   );
+  lines.push(...namedKeyClashLines(model, ctx), '  }');
   return lines.join('\n');
+}
+
+/**
+ * The lines of a catch-all round-trip test that apply to a model with named
+ * properties too. An entry of the map must not have the wire key of a named
+ * property, set or null. The lines put the sample entry under each named key
+ * of a copy, and assert that the JSON of the copy is the JSON of the model:
+ * no entry under a named key, and no key two times. They also assert that a
+ * second read gives the same JSON. The result is empty for a model that is
+ * only the map.
+ */
+function namedKeyClashLines(model: Model, ctx: EmitterContext): string[] {
+  const catchAll = dataClassCatchAll(model);
+  const namedKeys = dataClassNamedWireKeys(model, ctx);
+  if (!catchAll || namedKeys.length === 0) return [];
+  const prop = domainPropertyName(catchAll);
+  // The property is nullable unless the field is required.
+  const entries = catchAll.required ? `parsed.${prop}` : `parsed.${prop}.orEmpty()`;
+  const literals = namedKeys.map((key) => ktStringLiteral(key));
+  const oneLine = `    val namedKeys = listOf(${literals.join(', ')})`;
+  const namedKeysLines =
+    oneLine.length <= KTLINT_MAX_LINE_LENGTH
+      ? [oneLine]
+      : [
+          '    val namedKeys =',
+          '      listOf(',
+          ...literals.map((literal, i) => `        ${literal}${i === literals.length - 1 ? '' : ','}`),
+          '      )',
+        ];
+  return [
+    '    assertEquals(mapper.writeValueAsString(parsed), mapper.writeValueAsString(reparsed))',
+    ...namedKeysLines,
+    `    val entry = ${entries}.getValue(${ktStringLiteral(catchAllFixtureKey(model)!)})`,
+    `    val clashing = parsed.copy(${prop} = ${entries} + namedKeys.associateWith { entry })`,
+    '    assertEquals(mapper.writeValueAsString(parsed), mapper.writeValueAsString(clashing))',
+  ];
 }
 
 /**

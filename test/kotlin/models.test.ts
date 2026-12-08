@@ -507,11 +507,69 @@ describe('kotlin/models: catch-all map field', () => {
         '  /** Additional properties not captured by named fields */',
         '  @param:JsonAnySetter',
         '  @get:JsonAnyGetter',
+        '  @get:JsonIgnoreProperties("id", "label")',
         '  val additionalProperties: Map<String, String>? = null',
         ')',
       ].join('\n'),
     );
     expect(kt).not.toContain('@JsonProperty("additionalProperties")');
+  });
+
+  it('does not write an entry that has the wire key of a named property, set or null', () => {
+    // `@JsonAnyGetter` gives Jackson the full map. An entry with the JSON
+    // name of a named property gives that key two times, also for a null
+    // property: the mapper of the SDK writes nulls. `@JsonIgnoreProperties`
+    // on the getter makes Jackson ignore the entries with those keys. The
+    // list has the wire key of each named property, required (`id`) and
+    // optional (`label`), not the Kotlin name.
+    const model: Model = {
+      name: 'Renamed',
+      fields: [
+        { name: 'id', type: str, required: true },
+        { name: 'connection_type', type: str, required: false },
+        catchAll(str),
+      ],
+    };
+    const kt = render([model], 'Renamed');
+    expect(kt).toContain(
+      [
+        '  @param:JsonAnySetter',
+        '  @get:JsonAnyGetter',
+        '  @get:JsonIgnoreProperties("id", "connection_type")',
+        '  val additionalProperties: Map<String, String>? = null',
+      ].join('\n'),
+    );
+    // The class annotation is for the read of one key. It stays as it is.
+    expect(kt).toContain('@JsonIgnoreProperties("additionalProperties")\ndata class Renamed(');
+  });
+
+  it('writes one key on each line when the keys do not fit in the ktlint line limit', () => {
+    const names = [
+      'organization_membership_id',
+      'directory_synchronization_state',
+      'authentication_factor_identifier',
+      'verification_challenge_expires',
+      'external_identity_provider_id',
+    ];
+    const model: Model = {
+      name: 'Wide',
+      fields: [...names.map((name) => ({ name, type: str, required: false })), catchAll(str)],
+    };
+    const kt = render([model], 'Wide');
+    expect(kt).toContain(
+      [
+        '  @get:JsonAnyGetter',
+        '  @get:JsonIgnoreProperties(',
+        '    "organization_membership_id",',
+        '    "directory_synchronization_state",',
+        '    "authentication_factor_identifier",',
+        '    "verification_challenge_expires",',
+        '    "external_identity_provider_id"',
+        '  )',
+        '  val additionalProperties: Map<String, String>? = null',
+      ].join('\n'),
+    );
+    for (const line of kt.split('\n')) expect(line.length).toBeLessThanOrEqual(140);
   });
 
   it('leaves a model with no catch-all map as it is', () => {
