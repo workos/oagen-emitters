@@ -765,20 +765,23 @@ function emitResponseHandling(
         : null;
 
     const cursorLocal = safeParamName('after');
+    const reverseCursorLocal = safeParamName('before');
     const hasCursorInSignature = forwardableParams.includes(cursorLocal);
 
     const out: string[] = [];
 
     if (hasCursorInSignature) {
       // Build a fetch_next lambda that accepts a cursor string and replays
-      // the current call with the new cursor.
+      // the current call with the new cursor. The caller's `before` cursor is
+      // dropped on follow-up pages: re-sending it next to the new `after`
+      // cursor asks the API for a conflicting window.
       out.push(`fetch_next = ->(cursor) {`);
       out.push(`  ${currentMethod}(`);
       const allForwards = [...forwardableParams, 'request_options'];
       for (let i = 0; i < allForwards.length; i++) {
         const param = allForwards[i];
         const sep = i === allForwards.length - 1 ? '' : ',';
-        const value = param === cursorLocal ? 'cursor' : param;
+        const value = param === cursorLocal ? 'cursor' : param === reverseCursorLocal ? 'nil' : param;
         out.push(`    ${param}: ${value}${sep}`);
       }
       out.push(`  )`);
@@ -821,6 +824,7 @@ function emitResponseHandling(
     const itemCls = items.kind === 'model' && modelNames.has(items.name) ? `WorkOS::${className(items.name)}` : null;
 
     const cursorLocal = safeParamName('after');
+    const reverseCursorLocal = safeParamName('before');
     const hasCursorInSignature = forwardableParams.includes(cursorLocal);
 
     const out: string[] = [];
@@ -832,7 +836,7 @@ function emitResponseHandling(
       for (let i = 0; i < allForwards.length; i++) {
         const param = allForwards[i];
         const sep = i === allForwards.length - 1 ? '' : ',';
-        const value = param === cursorLocal ? 'cursor' : param;
+        const value = param === cursorLocal ? 'cursor' : param === reverseCursorLocal ? 'nil' : param;
         out.push(`    ${param}: ${value}${sep}`);
       }
       out.push(`  )`);

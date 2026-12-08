@@ -250,7 +250,8 @@ Function signature rules:
 5. Returns `{:ok, struct}`, `{:ok, Page.t(item)}` for paginated lists, `{:ok, nil}` for void
    responses, `{:error, error}` on failure. Primitive/unknown responses return the decoded term.
 6. Paginated operations build a `fetch_next` closure that re-invokes the same function with the
-   `after` cursor merged into `params`.
+   `after` cursor merged into `params`. The closure removes the `before` cursor of the caller,
+   which applies to the first page only.
 
 ## Pagination Pattern
 

@@ -134,6 +134,39 @@ describe('elixir/resources', () => {
     expect(content).toContain('Acme.Page.next_params(params, "after", cursor)');
     expect(content).toContain('{:ok, Acme.Page.from_map(body, "data", &Acme.Organization.from_map/1, fetch_next)}');
     expect(content).toContain('Acme.Page.t(Acme.Organization.t())');
+    // No reverse cursor in the spec: the follow-up call has nothing to remove.
+    expect(content).not.toContain('Map.delete(');
+  });
+
+  it('removes the before cursor from the follow-up page request', () => {
+    // `Page.next_params/3` keeps every key of the caller. A follow-up page that
+    // sends `before` together with the new `after` asks for two different windows.
+    const services: Service[] = [
+      {
+        name: 'Organizations',
+        operations: [
+          makeOp({
+            name: 'listOrganizations',
+            queryParams: [
+              { name: 'before', type: { kind: 'primitive', type: 'string' }, required: false },
+              { name: 'after', type: { kind: 'primitive', type: 'string' }, required: false },
+              { name: 'limit', type: { kind: 'primitive', type: 'integer' }, required: false },
+            ],
+            pagination: {
+              strategy: 'cursor',
+              param: 'after',
+              dataPath: 'data',
+              itemType: { kind: 'model', name: 'Organization' },
+            },
+          }),
+        ],
+      },
+    ];
+    const content = generateResources(services, ctxFor(services))[0].content;
+    const fetchNext = content.match(/fetch_next = fn cursor ->[\s\S]*?\n {6}end/)![0];
+    expect(fetchNext).toContain('Map.delete(Acme.Page.next_params(params, "after", cursor), "before"),');
+    // The first request sends the params of the caller, `before` included.
+    expect(content).toContain('Acme.Client.request(client, :get, "/organizations", params, opts)');
   });
 
   it('unwraps a list-envelope itemType to the element caster', () => {
