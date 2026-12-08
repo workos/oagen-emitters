@@ -1,5 +1,6 @@
 import type { Model, Field, EmitterContext, GeneratedFile } from '@workos/oagen';
 import { isModelInScope } from '../shared/resolved-ops.js';
+import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
 import {
   typeName,
   fileName,
@@ -19,7 +20,8 @@ import { renderDocComment } from './doc-comments.js';
  *
  * Each class gets: a KDoc block, primary-constructor `val` properties (camelCase,
  * required first then nullable-with-`= null`), and an explicit `@SerialName` per
- * property mapping it to its wire key.
+ * property mapping it to its wire key. A class that the api-surface baseline
+ * states the constructor of keeps that constructor's order (see `renderModel`).
  */
 export function generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
   const files: GeneratedFile[] = [];
@@ -94,7 +96,18 @@ function renderModel(model: Model, ctx: EmitterContext): string {
 
   // Required properties first, then nullable ones (which get `= null`), so
   // callers can omit optionals and rely on named arguments.
-  const ordered = [...fields].sort((a, b) => Number(a.optional) - Number(b.optional));
+  const schemaOrder = [...fields].sort((a, b) => Number(a.optional) - Number(b.optional));
+  // When the api-surface baseline states the constructor of the class, the
+  // properties that it has keep their order, and each newer property comes
+  // after them. A positional call that compiles against the shipped class then
+  // keeps its meaning. Kotlin accepts a parameter without a default after a
+  // parameter with one, so a new required property is the last group: an old
+  // positional call does not compile.
+  const ordered = preserveConstructorOrder(schemaOrder, baselineConstructorParams(ctx, name), {
+    name: (f) => f.prop.replace(/`/g, ''),
+    hasDefault: (f) => f.optional,
+    defaultsLast: false,
+  }).fields;
 
   lines.push('@Serializable');
   lines.push(`public data class ${name}(`);
