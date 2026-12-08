@@ -150,7 +150,10 @@ Key patterns:
 - Catch-all map: the deserializer fills `additionalProperties` with every key of
   the wire object no named field claims (`Object.entries` → `Object.fromEntries`),
   each value converted as a named field of that type is. The serializer spreads
-  the entries first, so a named field keeps its own key
+  the entries first and writes each named field after them as an explicit key,
+  also when its value is `undefined`. So an entry never reaches the wire under
+  the key of a named field: the named key hides it, and `JSON.stringify` leaves
+  out a key whose value is `undefined`
 
 ## Resource Pattern
 

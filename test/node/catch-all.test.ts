@@ -365,3 +365,94 @@ describe('node/serializers: catch-all values whose legacy serializer file this r
     }
   });
 });
+
+describe('node/serializers: an entry never reaches the wire under the key of a named field', () => {
+  // These tests run the generated serializers. They are the proof that the
+  // object literal needs no filter: each named field is an explicit key after
+  // the spread of the entries, also when its value is `undefined`, so it hides
+  // an entry of the same key, and `JSON.stringify` then leaves the key out.
+  type Serializers = Record<string, (value: any) => any>;
+
+  async function loadSerializers(name: string): Promise<{ module: Serializers; cleanup: () => void }> {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-catch-all-run-'));
+    for (const file of generateSerializers(models, ctx)) {
+      const target = path.join(root, file.path);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, file.content);
+    }
+    const module = (await import(
+      path.join(root, 'src', 'vault', 'serializers', `${name}.serializer.ts`)
+    )) as Serializers;
+    return { module, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+  }
+
+  // What the HTTP client sends: `JSON.stringify` of the serialized object.
+  const onTheWire = (value: unknown): Record<string, unknown> => JSON.parse(JSON.stringify(value));
+
+  it('keeps the entry out when the named value is set and when it is absent', async () => {
+    const { module, cleanup } = await loadSerializers('vault-labels');
+    try {
+      const { serializeVaultLabels, deserializeVaultLabels } = module;
+
+      // The named value is set: it holds its key.
+      const set = { name: 'n', displayLabel: 'd', additionalProperties: { display_label: 'entry', name: 'entry' } };
+      expect(onTheWire(serializeVaultLabels(set))).toEqual({ name: 'n', display_label: 'd' });
+
+      // The named value is absent: the key is not written at all.
+      const absent = { name: 'n', additionalProperties: { display_label: 'entry', team: 'core' } };
+      const wire = onTheWire(serializeVaultLabels(absent));
+      expect(wire).toEqual({ name: 'n', team: 'core' });
+
+      // So the entry cannot read back into the named member.
+      const back = deserializeVaultLabels(wire);
+      expect(back.displayLabel).toBeUndefined();
+      expect(back.additionalProperties).toEqual({ team: 'core' });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('still writes a normal entry, and the round trip gives back an equal value', async () => {
+    const { module, cleanup } = await loadSerializers('vault-labels');
+    try {
+      const { serializeVaultLabels, deserializeVaultLabels } = module;
+      const value = { name: 'n', displayLabel: 'd', additionalProperties: { team: 'core', env: 'prod' } };
+      const wire = onTheWire(serializeVaultLabels(value));
+      expect(wire).toEqual({ name: 'n', display_label: 'd', team: 'core', env: 'prod' });
+      expect(deserializeVaultLabels(wire)).toEqual(value);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('holds for entries that go through a nested serializer', async () => {
+    const { module, cleanup } = await loadSerializers('vault-keys-by-name');
+    try {
+      const { serializeVaultKeysByName, deserializeVaultKeysByName } = module;
+      const createdAt = new Date('2024-06-15T10:30:00.000Z');
+      const value = {
+        key: 'primary',
+        additionalProperties: { key: { id: 'entry', createdAt }, a: { id: 'k1', createdAt }, b: null },
+      };
+      const wire = onTheWire(serializeVaultKeysByName(value));
+      expect(wire).toEqual({ key: 'primary', a: { id: 'k1', created_at: '2024-06-15T10:30:00.000Z' }, b: null });
+      expect(deserializeVaultKeysByName(wire)).toEqual({
+        key: 'primary',
+        additionalProperties: { a: { id: 'k1', createdAt }, b: null },
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('writes each named field as an explicit key after the spread of the entries', () => {
+    // The guarantee above rests on this shape. A conditional spread of a named
+    // field would let an entry through when the field is absent.
+    const ts = fileContent(generateSerializers(models, ctx), 'src/vault/serializers/vault-labels.serializer.ts');
+    const body = ts.split('export const serializeVaultLabels')[1];
+    expect(body).toContain(
+      '=> ({\n  ...model.additionalProperties,\n  name: model.name,\n  display_label: model.displayLabel,\n});',
+    );
+    expect(body.indexOf('...model.additionalProperties')).toBeLessThan(body.indexOf('  name: model.name'));
+  });
+});

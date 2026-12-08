@@ -911,8 +911,15 @@ function catchAllDeserializeLine(model: Model, catchAll: Field, domainName: stri
 
 /**
  * The serializer line of the catch-all map: its entries spread into the wire
- * object, each value converted as the map's values are. The line comes first
- * in the object literal, so a named field written after it wins its own key.
+ * object, each value converted as the map's values are.
+ *
+ * An entry never reaches the wire under the key of a named field, and the
+ * line needs no filter for that. It comes first in the object literal, and
+ * `emitSerializerBody` writes each named field after it as an explicit key,
+ * also when the value is `undefined`. The named key then hides an entry of
+ * the same key, and `JSON.stringify` leaves out a key whose value is
+ * `undefined`. A named field written as a conditional spread would break
+ * this, so the tests run the generated serializers.
  */
 function catchAllSerializeLine(catchAll: Field, ctx: EmitterContext): string {
   const access = `model.${fieldName(catchAll.domainName ?? catchAll.name)}`;
