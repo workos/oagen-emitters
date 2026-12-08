@@ -2,6 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { generateModels } from '../../src/python/models.js';
 import type { EmitterContext, ApiSpec, Model, Service } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
+import {
+  constructorSurface,
+  fieldsSurface,
+  stringModel,
+  withBaseline,
+} from '../shared/constructor-baseline-fixture.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -1374,5 +1380,75 @@ describe('generateModels catch-all map field', () => {
       expect(states).toContain('additional_properties={key: KeyState(value) for key, value in data.items()},');
       expect(states).toContain('            result[key] = value.value if isinstance(value, Enum) else value\n');
     });
+  });
+});
+
+describe('generateModels constructor order', () => {
+  // The fields of a dataclass are the parameters of its `__init__`, in
+  // declaration order, and a caller can pass them by position.
+  const emitContent = (model: Model, baseline?: EmitterContext['apiSurface']): string =>
+    generateModels([model], withBaseline({ ...ctx, spec: { ...emptySpec, models: [model] } }, baseline)).find((f) =>
+      f.path.endsWith('/models/token.py'),
+    )!.content;
+  /** The fields of the dataclass in `content`, in declaration order; `name?` has a default. */
+  const fieldsOf = (content: string): string[] => {
+    const body = content.slice(content.indexOf('class Token:'), content.indexOf('@classmethod'));
+    return [...body.matchAll(/^ {4}(\w+): [^=\n]+?( = .+)?$/gm)].map((m) => `${m[1]}${m[2] ? '?' : ''}`);
+  };
+  const emit = (model: Model, baseline?: EmitterContext['apiSurface']): string[] =>
+    fieldsOf(emitContent(model, baseline));
+
+  // The schema inserted the optional `x` between `a` and `b`.
+  const inserted = stringModel('Token', ['id', 'a?', 'x?', 'b?']);
+
+  it('keeps the schema order without a baseline', () => {
+    expect(emit(inserted)).toEqual(['id', 'a?', 'x?', 'b?']);
+    expect(emit(inserted, constructorSurface('python', 'Other', ['id', 'a?', 'b?']))).toEqual(['id', 'a?', 'x?', 'b?']);
+  });
+
+  it('keeps the schema order when the baseline has sorted fields only', () => {
+    // The Python extractor of oagen 0.42.0 writes the fields of a dataclass
+    // with sorted keys, and no constructor. Sorted keys are not an order.
+    const sorted = fieldsSurface('python', 'Token', ['id', 'b?', 'a?'], { sorted: true });
+    expect(emit(inserted, sorted)).toEqual(['id', 'a?', 'x?', 'b?']);
+  });
+
+  it('puts an optional field that the schema inserted after the baseline fields', () => {
+    expect(emit(inserted, constructorSurface('python', 'Token', ['id', 'a?', 'b?']))).toEqual(['id', 'a?', 'b?', 'x?']);
+  });
+
+  it('keeps the required group first for a new required field', () => {
+    // A dataclass does not accept a field without a default after a field with one.
+    const model = stringModel('Token', ['tenant', 'id', 'a?', 'x?']);
+    expect(emit(model, constructorSurface('python', 'Token', ['id', 'a?']))).toEqual(['id', 'tenant', 'a?', 'x?']);
+  });
+
+  it('keeps a relaxed field in its slot, without a default, while a required one follows it', () => {
+    // `id` was required and is optional now. `name` is still required.
+    const model = stringModel('Token', ['id?', 'name', 'a?']);
+    const content = emitContent(model, constructorSurface('python', 'Token', ['id', 'name', 'a?']));
+    expect(fieldsOf(content)).toEqual(['id', 'name', 'a?']);
+    expect(content).toContain('    id: Optional[str]\n');
+    // `from_dict` passes each argument by keyword, so it does not need the default.
+    expect(content).toContain('id=data.get("id"),');
+  });
+
+  it('keeps the catch-all field last, and does not change the order of the keys that to_dict writes', () => {
+    const model: Model = {
+      ...inserted,
+      fields: [
+        ...inserted.fields,
+        {
+          name: 'additionalProperties',
+          type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+          required: false,
+        },
+      ],
+    };
+    const baseline = constructorSurface('python', 'Token', ['id', 'a?', 'b?', 'additional_properties?']);
+    expect(emit(model, baseline)).toEqual(['id', 'a?', 'b?', 'x?', 'additional_properties?']);
+    const keys = (content: string) =>
+      [...content.split('def to_dict(self)')[1].matchAll(/result\["(\w+)"\]/g)].map((m) => m[1]);
+    expect(keys(emitContent(model, baseline))).toEqual(keys(emitContent(model)));
   });
 });

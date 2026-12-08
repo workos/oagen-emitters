@@ -16,6 +16,7 @@ import {
   forcedModelNames,
   forcedEnumNamesWithCanonicals,
 } from '../shared/resolved-ops.js';
+import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
 
 /**
  * Generate Python dataclass model files from IR Model definitions.
@@ -399,35 +400,50 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       return typeStr;
     };
 
-    for (const field of requiredFields) {
-      // DOMAIN identifier: the dataclass attribute name (honors `domainName`).
-      const pyFieldName = domainFieldName(field);
-      const pyType = rewriteDiscriminatorType(resolveModelFieldType(field.type));
-      if (field.description || field.deprecated) {
-        const parts: string[] = [];
-        if (field.description) parts.push(field.description);
-        if (field.deprecated) parts.push('.. deprecated:: This field is deprecated.');
-        lines.push(`    ${pyFieldName}: ${pyType}`);
-        lines.push(`    """${pythonDocstring(parts.join('\n\n    '))}"""`);
-      } else {
-        lines.push(`    ${pyFieldName}: ${pyType}`);
-      }
-    }
+    // The fields of a dataclass are the parameters of its `__init__`, in
+    // declaration order, and a caller can pass them by position. When the
+    // api-surface baseline states the constructor of the class, the fields
+    // that it has keep their order, and each newer field comes after them: a
+    // positional call that works against the shipped class then keeps its
+    // meaning. A dataclass does not accept a field without a default after a
+    // field with one, so the required group stays first. A field that was
+    // required and that the schema now lets a caller omit stays in its slot,
+    // without a default while a required field follows it.
+    const optionalFieldSet = new Set(optionalFields);
+    const declared = preserveConstructorOrder(
+      [...requiredFields, ...optionalFields],
+      baselineConstructorParams(ctx, modelClassName),
+      { name: domainFieldName, hasDefault: (f) => optionalFieldSet.has(f), defaultsLast: true },
+    );
 
-    for (const field of optionalFields) {
+    for (const field of declared.fields) {
       // DOMAIN identifier: the dataclass attribute name (honors `domainName`).
       const pyFieldName = domainFieldName(field);
+      if (!optionalFieldSet.has(field)) {
+        const pyType = rewriteDiscriminatorType(resolveModelFieldType(field.type));
+        if (field.description || field.deprecated) {
+          const parts: string[] = [];
+          if (field.description) parts.push(field.description);
+          if (field.deprecated) parts.push('.. deprecated:: This field is deprecated.');
+          lines.push(`    ${pyFieldName}: ${pyType}`);
+          lines.push(`    """${pythonDocstring(parts.join('\n\n    '))}"""`);
+        } else {
+          lines.push(`    ${pyFieldName}: ${pyType}`);
+        }
+        continue;
+      }
       const innerType =
         field.type.kind === 'nullable' ? resolveModelFieldType(field.type.inner) : resolveModelFieldType(field.type);
       const pyType = `Optional[${rewriteDiscriminatorType(innerType)}]`;
+      const defaultValue = declared.withoutDefault.has(field) ? '' : ' = None';
       if (field.description || field.deprecated) {
         const parts: string[] = [];
         if (field.description) parts.push(field.description);
         if (field.deprecated) parts.push('.. deprecated:: This field is deprecated.');
-        lines.push(`    ${pyFieldName}: ${pyType} = None`);
+        lines.push(`    ${pyFieldName}: ${pyType}${defaultValue}`);
         lines.push(`    """${pythonDocstring(parts.join('\n\n    '))}"""`);
       } else {
-        lines.push(`    ${pyFieldName}: ${pyType} = None`);
+        lines.push(`    ${pyFieldName}: ${pyType}${defaultValue}`);
       }
     }
 
