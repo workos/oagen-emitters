@@ -11,7 +11,7 @@ import type {
 import { planOperation } from '@workos/oagen';
 import { scopedMountGroups, getOpDefaults, isModelInScope, isEnumInScope } from '../shared/resolved-ops.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
-import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
+import { enrichModelsFromSpec, getSyntheticEnums, catchAllFixtureKey } from '../shared/model-utils.js';
 import { flattenDiscriminatedUnionFields } from '../shared/union-flatten.js';
 import { parsePathTemplate } from '../shared/path-template.js';
 import {
@@ -37,6 +37,7 @@ import type { RenderedParam } from './resources.js';
 import { fieldKotlinType } from './type-map.js';
 import { renderImportBlock } from './imports.js';
 import { generateModelFixture } from './fixtures.js';
+import { modelCatchAll, modelNamedWireKeys } from './models.js';
 
 /**
  * Generate the spec-driven test suites:
@@ -280,15 +281,47 @@ function generateModelRoundTripTests(
   const gen = new SuiteGenerator(ctx, modelMap, enumMap);
   const pkg = subPackage(ctx, '');
 
-  const cases: Array<{ type: string; expr: string }> = [];
+  // A model with a catch-all map has `wireKeys`: the key of the sample entry,
+  // the name that the map must not have on the wire, the wire keys of the
+  // named properties, and the Kotlin expression for the entries of the sample.
+  const cases: Array<{
+    type: string;
+    expr: string;
+    wireKeys?: { entry: string; wrapper: string | null; named: string[]; prop: string; entries: string };
+  }> = [];
+  let plainCases = 0;
   for (const model of [...models].sort((a, b) => a.name.localeCompare(b.name))) {
     if (model.fields.length === 0) continue;
     if (!isModelInScope(model.name, ctx)) continue;
+    // The limit does not apply to a model with a catch-all map. This emitter
+    // writes its serializer, not the plugin, and no other test reads the wire
+    // shape of the entries.
+    const catchAll = modelCatchAll(model);
+    // Keep the suite proportionate; the shapes repeat heavily across 500+ models.
+    if (!catchAll && plainCases >= 40) continue;
     const built = gen.sampleModelExpression(model.name);
     if (!built) continue;
-    cases.push({ type: typeName(model.name), expr: built.expr });
-    // Keep the suite proportionate; the shapes repeat heavily across 500+ models.
-    if (cases.length >= 40) break;
+    if (!catchAll) {
+      plainCases++;
+      cases.push({ type: typeName(model.name), expr: built.expr });
+      continue;
+    }
+    const named = model.fields.some((f) => f !== catchAll && f.name === 'additionalProperties');
+    const prop = propertyName(catchAll.domainName ?? catchAll.name);
+    cases.push({
+      type: typeName(model.name),
+      expr: built.expr,
+      wireKeys: built.catchAllKey
+        ? {
+            entry: built.catchAllKey,
+            wrapper: named ? null : 'additionalProperties',
+            named: modelNamedWireKeys(model),
+            prop,
+            // The property is nullable unless the field is required.
+            entries: catchAll.required ? `original.${prop}` : `original.${prop}.orEmpty()`,
+          }
+        : undefined,
+    });
   }
   if (cases.length === 0) return null;
 
@@ -298,6 +331,11 @@ function generateModelRoundTripTests(
     'org.junit.jupiter.api.Test',
     ...gen.imports,
   ]);
+  if (cases.some((c) => c.wireKeys)) {
+    imports.add('kotlin.test.assertTrue');
+    imports.add('kotlinx.serialization.json.jsonObject');
+  }
+  if (cases.some((c) => c.wireKeys?.wrapper)) imports.add('kotlin.test.assertFalse');
 
   const lines: string[] = [];
   lines.push(`package ${pkg}`);
@@ -321,6 +359,31 @@ function generateModelRoundTripTests(
     lines.push(`        val decoded = json.decodeFromString(${c.type}.serializer(), encoded)`);
     lines.push('');
     lines.push('        assertEquals(original, decoded)');
+    if (c.wireKeys) {
+      // The equality above is true also when the serializer writes and reads
+      // the same incorrect shape. Read the JSON: the entry is at the top level.
+      lines.push('        val wire = json.parseToJsonElement(encoded).jsonObject');
+      lines.push(`        assertTrue(${ktStringLiteral(c.wireKeys.entry)} in wire)`);
+      if (c.wireKeys.wrapper) lines.push(`        assertFalse(${ktStringLiteral(c.wireKeys.wrapper)} in wire)`);
+    }
+    if (c.wireKeys && c.wireKeys.named.length > 0) {
+      // A model with named properties too: an entry of the map must not have
+      // the wire key of a named property, set or null. The sample sets each
+      // required property and no optional one, so one model covers the two
+      // cases. Put the sample entry under each named key of a copy. The JSON
+      // of the copy must be the JSON of the sample, and a read must give the
+      // sample back.
+      const { entries, prop } = c.wireKeys;
+      const namedKeys = c.wireKeys.named.map((key) => ktStringLiteral(key)).join(', ');
+      lines.push('');
+      lines.push(`        val entry = ${entries}.getValue(${ktStringLiteral(c.wireKeys.entry)})`);
+      lines.push(
+        `        val clashing = original.copy(${prop} = ${entries} + listOf(${namedKeys}).associateWith { entry })`,
+      );
+      lines.push(`        val encodedClashing = json.encodeToString(${c.type}.serializer(), clashing)`);
+      lines.push('        assertEquals(encoded, encodedClashing)');
+      lines.push(`        assertEquals(original, json.decodeFromString(${c.type}.serializer(), encodedClashing))`);
+    }
     lines.push('    }');
   }
   lines.push('}');
@@ -338,6 +401,8 @@ interface SampleArg {
   queryValue?: string;
   /** Imports the expression requires. */
   imports?: string[];
+  /** For a model with a catch-all map: the key of the sample entry in the map. */
+  catchAllKey?: string;
 }
 
 class SuiteGenerator {
@@ -846,7 +911,7 @@ class SuiteGenerator {
    * cannot be built. Accumulates the imports the expression needs.
    */
   sampleModelExpression(modelName: string): SampleArg | null {
-    const sample = this.sampleForRef({ kind: 'model', name: modelName }, modelName, 'body');
+    const sample = this.sampleForRef({ kind: 'model', name: modelName }, modelName, 'body', 0, true);
     if (sample?.imports) for (const imp of sample.imports) this.imports.add(imp);
     return sample;
   }
@@ -858,7 +923,17 @@ class SuiteGenerator {
     return sample;
   }
 
-  private sampleForRef(ref: TypeRef, wire: string, kind: RenderedParam['kind'], depth = 0): SampleArg | null {
+  /**
+   * `catchAllEntry` adds one entry to the catch-all map of the model itself,
+   * not of a model inside it. A round trip then has an entry to carry.
+   */
+  private sampleForRef(
+    ref: TypeRef,
+    wire: string,
+    kind: RenderedParam['kind'],
+    depth = 0,
+    catchAllEntry = false,
+  ): SampleArg | null {
     if (depth > 4) return null; // guard against recursive model graphs
     switch (ref.kind) {
       case 'nullable':
@@ -957,6 +1032,26 @@ class SuiteGenerator {
           if (inner.imports) imports.push(...inner.imports);
           args.push(`${propertyName(f.domainName ?? f.name)} = ${inner.expr}`);
         }
+        // The catch-all map is not required, so the loop above does not add it.
+        const catchAll = modelCatchAll(model);
+        if (catchAll && !catchAll.required && catchAll.type.kind === 'map') {
+          const prop = propertyName(catchAll.domainName ?? catchAll.name);
+          // The entry has the key of the fixture, which no named property
+          // claims. The serializer does not write an entry that has the key
+          // of a named property.
+          const catchAllKey = catchAllEntry ? catchAllFixtureKey(model) : undefined;
+          const value =
+            catchAllKey !== undefined ? this.sampleForRef(catchAll.type.valueType, 'value', 'body', depth + 1) : null;
+          if (catchAllKey !== undefined && value) {
+            if (value.imports) imports.push(...value.imports);
+            args.push(`${prop} = mapOf(${ktStringLiteral(catchAllKey)} to ${value.expr})`);
+            return { expr: `${modelType}(${args.join(', ')})`, imports, catchAllKey };
+          }
+          // A decoded model always holds a map. The map is empty when the
+          // object has no other key. Thus a sample with the default `null` is
+          // not equal to its own round trip. Give the map the value of a read.
+          args.push(`${prop} = emptyMap()`);
+        }
         return { expr: `${modelType}(${args.join(', ')})`, imports };
       }
       default:
@@ -1024,9 +1119,27 @@ class SuiteGenerator {
    */
   private fieldAssertion(model: Model, fixture: Record<string, unknown>, target: string): string[] {
     const found = this.scalarAssertion(model, fixture, target, 0, new Set());
-    if (found) return found;
+    const catchAll = this.catchAllAssertion(model, fixture, target);
+    if (found) return [...found, ...catchAll];
+    if (catchAll.length > 0) return catchAll;
     this.imports.add('kotlin.test.assertNotNull');
     return [`assertNotNull(${target})`];
+  }
+
+  /**
+   * Assert that the catch-all map of a decoded model holds the sample entry
+   * that the fixture has at the top level, and no other key. Thus a named
+   * property that goes into the map fails the assertion too. The result is
+   * empty when the fixture has no such entry.
+   */
+  private catchAllAssertion(model: Model, fixture: Record<string, unknown>, target: string): string[] {
+    const catchAll = modelCatchAll(model);
+    const key = catchAll ? catchAllFixtureKey(model) : undefined;
+    if (!catchAll || key === undefined || !(key in fixture)) return [];
+    const prop = propertyName(catchAll.domainName ?? catchAll.name);
+    // The property is nullable unless the field is required.
+    const keys = catchAll.required ? `${prop}.keys` : `${prop}?.keys`;
+    return [`assertEquals(setOf(${ktStringLiteral(key)}), ${target}.${keys})`];
   }
 
   /**

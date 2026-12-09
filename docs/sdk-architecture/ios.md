@@ -205,6 +205,18 @@ Rules:
 - **Deprecated fields** → `@available(*, deprecated, message: "...")` on the property.
 - **Empty models** → an empty struct with an empty `public init()`.
 - Discriminated-union base models are emitted as flat structs (see Type Mapping).
+- **Catch-all map** (`additionalProperties` on a component, the last IR field)
+  → the `additionalProperties: [String: T]?` property, with no `CodingKeys`
+  case: it names no wire key. The struct gets an explicit `init(from:)` and
+  `encode(to:)`. The named fields go through `CodingKeys` as the synthesized
+  conformance does. Every other key is an entry of the map, read and written
+  at the top level through the runtime's `DynamicCodingKey`
+  (`Internal/RequestBody.swift`). An entry never takes the key of a named
+  field: `encode(to:)` skips an entry whose key `CodingKeys` declares, because
+  `encodeIfPresent` writes nothing for a named value of `nil` and the entry
+  would read back as that field. A request body with a catch-all sets each
+  entry on the `EncodableBody` at the top level, and skips an entry whose key
+  the method sets by name.
 
 ---
 

@@ -34,6 +34,7 @@ import {
   hasMethodsAbsentFromBaseline,
   unwrapListModel,
   baselineFieldCompatible,
+  emittedCatchAllField,
 } from './utils.js';
 import { assignEnumsToServices } from './enums.js';
 import {
@@ -611,11 +612,16 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
     // call site with `import type { ReadObjectResponse, ReadObjectResponse }`.
     if (responseName !== domainName) {
       const seenWireFields = new Set<string>();
+      // The catch-all `additionalProperties` map (oagen pushes it last) is no
+      // wire key: on the wire its entries are every key no named field
+      // claims, so the wire interface carries them as an index signature.
+      const catchAll = emittedCatchAllField(model);
       if (model.fields.length === 0) {
         lines.push(`export type ${responseName}${typeParams} = object;`);
       } else {
         lines.push(`export interface ${responseName}${typeParams} {`);
         for (const field of model.fields) {
+          if (field === catchAll) continue;
           const wireField = wireFieldName(field.name);
           if (seenWireFields.has(wireField)) continue;
           seenWireFields.add(wireField);
@@ -646,6 +652,13 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
             const opt = baselineSaysOptional || !field.required || isNewFieldOnExistingModel ? '?' : '';
             lines.push(`  ${wireField}${opt}: ${mapWireTypeRef(field.type, modelWireTypeRefOpts)};`);
           }
+        }
+        if (catchAll) {
+          // TypeScript makes every named property fit the index signature, so
+          // only a model that is nothing but the map can type its values.
+          const valueType = (catchAll.type as { valueType: TypeRef }).valueType;
+          const entryType = seenWireFields.size === 0 ? mapWireTypeRef(valueType, modelWireTypeRefOpts) : 'unknown';
+          lines.push(`  [key: string]: ${entryType};`);
         }
         lines.push('}');
       }

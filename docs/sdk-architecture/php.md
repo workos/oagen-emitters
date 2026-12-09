@@ -84,6 +84,26 @@ readonly class Organization implements \JsonSerializable
 }
 ```
 
+### Catch-all map
+
+A component can give its `additionalProperties` keyword a schema. oagen then
+gives the model a catch-all map as its last field. The map names no wire key:
+its entries are the keys of the object that no named field claims.
+
+The class keeps the property (`?array $additionalProperties`, with
+`@var array<string, T>|null`). `fromArray()` fills it with each key that no
+named field claims, and reads each value as the type of the map values.
+`toArray()` writes the entries at the top level, after the named fields. A
+value crosses the wire the same way in the two directions.
+
+- An entry never takes the wire key of a named field. `fromArray()` and
+  `toArray()` take the keys of the `NAMED_KEYS` constant out of the entries
+  with `array_diff_key`. That holds when the named field is set and when
+  `array_filter` leaves a null one out: the constant does not depend on the
+  values.
+- A property that the document itself names `additionalProperties`, with no
+  keyword, is a normal property with that wire key.
+
 ## Enum Pattern
 
 PHP 8.1+ backed enums:

@@ -134,23 +134,98 @@ export function resolvePaginatedItemModelName(name: string, models: readonly Mod
 
 /** Strip one `nullable` layer off a type reference. */
 /**
+ * The doc text that the parser of oagen gives the catch-all map field, and
+ * no other field. It is `CATCH_ALL_FIELD_DESCRIPTION` in `@workos/oagen`
+ * (`src/ir/body-field.ts`), which the package does not export yet.
+ */
+export const CATCH_ALL_FIELD_DESCRIPTION = 'Additional properties not captured by named fields';
+
+/**
  * The catch-all map field a model carries its `additionalProperties` values
- * in: the last field named `additionalProperties` whose type is a map. oagen's
- * `extractModel` pushes it after the named properties, or alone for a
- * component that declares none (a map of keys by key ID, say). It names no
- * wire key: on the wire its entries are every key no named field claims.
+ * in. oagen's `extractModel` pushes it after the named properties, or alone
+ * for a component that declares none (a map of keys by key ID, say). It names
+ * no wire key: on the wire its entries are every key no named field claims.
+ *
+ * The field has the name `additionalProperties`, a map type, and the doc text
+ * `CATCH_ALL_FIELD_DESCRIPTION`. A document can also declare a property with
+ * that name and a map type. Such a property is a field as each other: its
+ * wire key is `additionalProperties`. Only the doc text tells the two apart,
+ * as in `isCatchAllField` of oagen, so a model can have the two: the
+ * property, and after it the field of the keyword.
  */
 export function catchAllField(model: Pick<Model, 'fields'>): Model['fields'][number] | undefined {
   for (let index = model.fields.length - 1; index >= 0; index--) {
     const field = model.fields[index]!;
-    if (field.name === 'additionalProperties' && field.type.kind === 'map') return field;
+    if (
+      field.name === 'additionalProperties' &&
+      field.type.kind === 'map' &&
+      field.description === CATCH_ALL_FIELD_DESCRIPTION
+    ) {
+      return field;
+    }
   }
   return undefined;
+}
+
+/**
+ * Returns the mark that the hash of the shape of `model` takes for one of its
+ * fields: `:catch-all` for the catch-all field (see `catchAllField`), and an
+ * empty text for each other field.
+ *
+ * An emitter that gives one type to models of the same shape compares the
+ * name, the type and the `required` value of each field. A property that a
+ * document names `additionalProperties` and the catch-all field are equal in
+ * these three. Their wire shapes are different: the property has the wire key
+ * `additionalProperties`, and the entries of the catch-all are top-level
+ * keys. With one type for the two models, one of them reads and writes the
+ * wire shape of the other. Each such emitter adds this mark to the hash of
+ * each field.
+ */
+export function catchAllHashMark(model: Pick<Model, 'fields'>): (field: Model['fields'][number]) => string {
+  const catchAll = catchAllField(model);
+  return (field) => (field === catchAll ? ':catch-all' : '');
+}
+
+/**
+ * The catch-all field of `model` (see `catchAllField`), or undefined when an
+ * earlier field takes the same member name. An emitter that keeps the first
+ * field of each member name drops the catch-all then (a spec can declare a
+ * real `additionalProperties` property beside the keyword), so the model has
+ * no member to hold the entries. `memberName` is the name the emitter
+ * deduplicates fields by.
+ */
+export function dedupedCatchAllField(
+  model: Pick<Model, 'fields'>,
+  memberName: (field: Model['fields'][number]) => string,
+): Model['fields'][number] | undefined {
+  const catchAll = catchAllField(model);
+  if (!catchAll) return undefined;
+  const name = memberName(catchAll);
+  for (const field of model.fields) {
+    if (field === catchAll) break;
+    if (memberName(field) === name) return undefined;
+  }
+  return catchAll;
 }
 
 /** Whether `field` is the catch-all map field of `model` (see `catchAllField`). */
 export function isCatchAllField(model: Pick<Model, 'fields'>, field: Model['fields'][number]): boolean {
   return catchAllField(model) === field;
+}
+
+/**
+ * The key a fixture writes the sample entry of the catch-all map under: `key`,
+ * or `extra_key`, `extra_key_2`, … when a named field already claims each
+ * earlier one. Undefined for a model with no catch-all field.
+ */
+export function catchAllFixtureKey(model: Pick<Model, 'fields'>): string | undefined {
+  const catchAll = catchAllField(model);
+  if (!catchAll) return undefined;
+  const named = new Set(model.fields.filter((f) => f !== catchAll).map((f) => f.name));
+  if (!named.has('key')) return 'key';
+  let key = 'extra_key';
+  for (let n = 2; named.has(key); n++) key = `extra_key_${n}`;
+  return key;
 }
 
 export function unwrapNullableRef(ref: TypeRef): TypeRef {
@@ -160,6 +235,29 @@ export function unwrapNullableRef(ref: TypeRef): TypeRef {
 /** Whether a type reference is an enum, ignoring nullability. */
 export function isEnumTypeRef(ref: TypeRef): boolean {
   return unwrapNullableRef(ref).kind === 'enum';
+}
+
+/**
+ * Whether `type` names a model of `names`, at any depth of its own structure:
+ * the items of an array, the values of a map, the variants of a union. It
+ * does not look into the fields of a model. A fixture builder uses it to find
+ * a value that leads back to a model in progress.
+ */
+export function typeRefersToModel(type: TypeRef, names: ReadonlySet<string>): boolean {
+  switch (type.kind) {
+    case 'model':
+      return names.has(type.name);
+    case 'array':
+      return typeRefersToModel(type.items, names);
+    case 'map':
+      return typeRefersToModel(type.valueType, names);
+    case 'nullable':
+      return typeRefersToModel(type.inner, names);
+    case 'union':
+      return type.variants.some((variant) => typeRefersToModel(variant, names));
+    default:
+      return false;
+  }
 }
 
 /**

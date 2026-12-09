@@ -4,6 +4,7 @@ import { mapTypeRef, makeOptional, UnionRegistry } from './type-map.js';
 import { applySecretRedaction } from './secret.js';
 import { deprecatedAttr, docCommentLines } from './doc-comments.js';
 import { isModelInScope, fileExistsAfterRun, priorManifestBasenames } from '../shared/resolved-ops.js';
+import { catchAllField } from '../shared/model-utils.js';
 
 const HEADER_PLACEHOLDER = ''; // engine prepends fileHeader()
 
@@ -155,8 +156,18 @@ function renderModel(model: Model, registry: UnionRegistry, tagField?: string): 
   lines.push('#[derive(Debug, Clone, Serialize, Deserialize)]');
 
   const resolvedNames = resolveFieldNames(model.fields);
+  // The catch-all `additionalProperties` map is not a wire key. oagen puts it
+  // last. serde flattens it: the map reads each key that no named field
+  // claims, and serde writes its entries at the top level.
+  const catchAll = catchAllField(model);
+  // The wire keys of the named fields. On write, an entry of the map must not
+  // have one of them (`catchAllSerializer`). A model that is only the map has
+  // no named key, and needs no filter.
+  const namedKeys = [...new Set(model.fields.filter((f) => f !== catchAll).map((f) => f.name))];
   const fieldLines = model.fields.map((f, i) =>
-    renderField(f, resolvedNames[i]!, model.name, registry, model.fields, tagField),
+    f === catchAll
+      ? renderCatchAllField(f, resolvedNames[i]!, model.name, registry, namedKeys.length > 0)
+      : renderField(f, resolvedNames[i]!, model.name, registry, model.fields, tagField),
   );
 
   // rustfmt collapses zero-field structs to `pub struct Foo {}` on a single
@@ -168,7 +179,125 @@ function renderModel(model: Model, registry: UnionRegistry, tagField?: string): 
     lines.push(...fieldLines);
     lines.push('}');
   }
+  // The filter below removes each empty line. The newline at the start of
+  // each entry keeps one blank line above the function.
+  if (catchAll && isOptionalCatchAll(catchAll)) lines.push(`\n${CATCH_ALL_DESERIALIZER.join('\n')}`);
+  if (catchAll && namedKeys.length > 0) {
+    lines.push(`\n${catchAllSerializer(namedKeys, isOptionalCatchAll(catchAll)).join('\n')}`);
+  }
   return lines.filter((l) => l !== HEADER_PLACEHOLDER).join('\n') + '\n';
+}
+
+/** The serde `deserialize_with` function of an optional catch-all map field. */
+const CATCH_ALL_DESERIALIZER_NAME = 'deserialize_catch_all';
+
+/**
+ * The Rust source of that function. Without it, a flattened
+ * `Option<HashMap<..>>` is `None` when one entry does not match the value
+ * type: serde hides the error, and the other entries go with it. The function
+ * reads the map itself, so such an entry is an error. The map holds each key
+ * that no named field claims. It is empty when there is no such key.
+ *
+ * Each model file has its own copy, so a scoped run needs no shared module.
+ */
+const CATCH_ALL_DESERIALIZER = [
+  '/// Reads each key that no named field claims into the catch-all map. A value',
+  '/// that does not match the value type of the map is an error.',
+  `fn ${CATCH_ALL_DESERIALIZER_NAME}<'de, D, T>(`,
+  '    deserializer: D,',
+  ') -> Result<Option<std::collections::HashMap<String, T>>, D::Error>',
+  'where',
+  "    D: serde::Deserializer<'de>,",
+  "    T: Deserialize<'de>,",
+  '{',
+  '    std::collections::HashMap::deserialize(deserializer).map(Some)',
+  '}',
+];
+
+/** The serde `serialize_with` function of a catch-all map field beside named fields. */
+const CATCH_ALL_SERIALIZER_NAME = 'serialize_catch_all';
+
+/**
+ * The Rust source of that function. `#[serde(flatten)]` writes each entry of
+ * the map beside the named fields. Without the function, an entry that has
+ * the wire key of a named field gives that key two times, or takes the key
+ * when the field is `None`. A read of that JSON fails, or moves the entry
+ * into the named field. The function does not write such an entry.
+ *
+ * `namedKeys` holds the wire keys of the named fields. The list has one key
+ * on each line and a `#[rustfmt::skip]`, so its layout does not change with
+ * the number of keys or their length.
+ */
+function catchAllSerializer(namedKeys: string[], optional: boolean): string[] {
+  const map = 'std::collections::HashMap<String, T>';
+  return [
+    '/// Writes each entry of the catch-all map at the top level. It does not write',
+    '/// an entry that has the key of a named field: that key is the key of the field.',
+    `fn ${CATCH_ALL_SERIALIZER_NAME}<S, T>(`,
+    `    entries: &${optional ? `Option<${map}>` : map},`,
+    '    serializer: S,',
+    ') -> Result<S::Ok, S::Error>',
+    'where',
+    '    S: serde::Serializer,',
+    '    T: Serialize,',
+    '{',
+    '    #[rustfmt::skip]',
+    '    const NAMED_KEYS: &[&str] = &[',
+    ...namedKeys.map((key) => `        ${JSON.stringify(key)},`),
+    '    ];',
+    `    let entries = ${optional ? 'entries.iter().flatten()' : 'entries.iter()'};`,
+    '    serializer.collect_map(entries.filter(|(key, _)| !NAMED_KEYS.contains(&key.as_str())))',
+    '}',
+  ];
+}
+
+/**
+ * Whether the catch-all map is an `Option`, as each field that is not required
+ * is. oagen never marks the catch-all required, and its type is a map, never
+ * a nullable one (`catchAllField`).
+ */
+function isOptionalCatchAll(field: Field): boolean {
+  return !field.required;
+}
+
+/**
+ * Render the catch-all map field. The field keeps its name and its type. It
+ * has no `rename`: `#[serde(flatten)]` puts its entries beside the named
+ * fields when serde reads and when serde writes. The secret redaction does
+ * not apply, because the name of the field is not a wire key.
+ *
+ * `besideNamedFields` is true when the model has a named field. The field
+ * then writes its entries with `catchAllSerializer`.
+ */
+function renderCatchAllField(
+  field: Field,
+  rustField: string,
+  modelName: string,
+  registry: UnionRegistry,
+  besideNamedFields: boolean,
+): string {
+  const lines: string[] = [];
+  if (field.description) {
+    for (const c of docCommentLines(field.description)) lines.push(`    ${c}`);
+  }
+  let baseType = mapTypeRef(field.type, {
+    hint: `${typeName(modelName)}${typeName(field.name)}`,
+    registry,
+  });
+  // One attribute for each function keeps each line in the rustfmt width.
+  const serializeWith = `    #[serde(serialize_with = ${JSON.stringify(CATCH_ALL_SERIALIZER_NAME)})]`;
+  if (isOptionalCatchAll(field)) {
+    baseType = makeOptional(baseType);
+    lines.push(`    #[serde(flatten, deserialize_with = ${JSON.stringify(CATCH_ALL_DESERIALIZER_NAME)})]`);
+    if (besideNamedFields) lines.push(serializeWith);
+    lines.push('    #[serde(skip_serializing_if = "Option::is_none", default)]');
+  } else {
+    lines.push('    #[serde(flatten)]');
+    if (besideNamedFields) lines.push(serializeWith);
+  }
+  if (field.deprecated) lines.push(`    ${deprecatedAttr(field.description, 'field')}`);
+  lines.push(`    pub ${rustField}: ${baseType},`);
+  return lines.join('\n');
 }
 
 /**

@@ -114,6 +114,13 @@ Key patterns:
 - Nested model refs deserialized recursively via their own `from_dict`
 - Array fields use list comprehension for nested deserialization
 - Optional fields use `data.get()` for safe access
+- Catch-all map (`additionalProperties` on a component, the last IR field): the
+  `additional_properties: Dict[str, T]` attribute, with an empty dict as its
+  default. It names no wire key. `from_dict` fills it with each key that no
+  named field claims, and `to_dict` writes its entries at the top level. An
+  entry never takes the wire key of a named field: `to_dict` skips it with the
+  same key set, because an optional named field that is `None` writes nothing
+  and the entry would read back as that field
 
 ## Enum Pattern
 

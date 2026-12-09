@@ -12,7 +12,9 @@ import type {
 } from '@workos/oagen';
 import { methodName, moduleName, typeName } from './naming.js';
 import { scopedMountGroups, groupTypeBaseName } from '../shared/resolved-ops.js';
-import { exampleFor, generateFixtures } from './fixtures.js';
+import { exampleFor, generateFixtures, generateModelFixture } from './fixtures.js';
+import { resolveFieldNames } from './models.js';
+import { catchAllField, catchAllFixtureKey } from '../shared/model-utils.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { isInlineEnvelopeList } from './resources.js';
 import { bearerOverrideScheme } from '../shared/security.js';
@@ -124,10 +126,140 @@ function renderMountTest(
     lines.push('');
   }
 
+  // Add one test of the wire shape for each model with a catch-all map that
+  // these operations reach. The round-trip tests above do not read the response.
+  // Two model names can have one module name. The model emitter keeps the
+  // first such model, and the name of the test comes from the module name.
+  const testedModules = new Set<string>();
+  for (const model of catchAllModelsReachedBy(resolvedOps, modelMap)) {
+    const module = moduleName(model.name);
+    if (testedModules.has(module)) continue;
+    const test = renderCatchAllTest(model, crate, modelMap, enumMap);
+    if (!test) continue;
+    testedModules.add(module);
+    lines.push(...test);
+    lines.push('');
+  }
+
   // Trim a trailing blank line.
   while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
 
   return lines.join('\n') + '\n';
+}
+
+/**
+ * The models with a catch-all map (`catchAllField`) that `resolvedOps` reach.
+ * The search starts at each response and each request body, and follows the
+ * fields of each model. The result keeps the sequence of the operations, and
+ * holds each model one time.
+ */
+function catchAllModelsReachedBy(resolvedOps: ResolvedOperation[], modelMap: Map<string, Model>): Model[] {
+  const found: Model[] = [];
+  const visited = new Set<string>();
+  const visit = (ref: TypeRef | undefined): void => {
+    if (!ref) return;
+    switch (ref.kind) {
+      case 'model': {
+        if (visited.has(ref.name)) return;
+        visited.add(ref.name);
+        const model = modelMap.get(ref.name);
+        if (!model) return;
+        if (catchAllField(model)) found.push(model);
+        for (const field of model.fields) visit(field.type);
+        return;
+      }
+      case 'array':
+        return visit(ref.items);
+      case 'map':
+        return visit(ref.valueType);
+      case 'nullable':
+        return visit(ref.inner);
+      case 'union':
+        return ref.variants.forEach(visit);
+      default:
+        return;
+    }
+  };
+  for (const r of resolvedOps) {
+    visit(r.operation.response);
+    visit(r.operation.requestBody);
+    for (const w of r.wrappers ?? []) {
+      if (w.responseModelName) visit({ kind: 'model', name: w.responseModelName });
+    }
+  }
+  return found;
+}
+
+/**
+ * A test that reads the fixture of a model with a catch-all map and writes
+ * the model back. The fixture holds the sample entry at the top level
+ * (`catchAllFixtureKey`), as the API sends it. The test fails if the entry is
+ * not in the map after the read, or not at the top level after the write.
+ * For a model with named fields, it also fails if an entry takes the wire key
+ * of a named field on write. The result is null when the fixture has no
+ * sample entry.
+ */
+function renderCatchAllTest(
+  model: Model,
+  crate: string,
+  modelMap: Map<string, Model>,
+  enumMap: Map<string, Enum>,
+): string[] | null {
+  const catchAll = catchAllField(model);
+  const key = catchAllFixtureKey(model);
+  if (!catchAll || key === undefined) return null;
+  if (!(key in generateModelFixture(model, modelMap, enumMap, new Set()))) return null;
+
+  const field = resolveFieldNames(model.fields)[model.fields.indexOf(catchAll)]!;
+  const entries = catchAll.required ? `&model.${field}` : `model.${field}.as_ref().expect("the catch-all map")`;
+  const keyLiteral = JSON.stringify(key);
+  const lines: string[] = [];
+  lines.push('#[test]');
+  lines.push(`fn ${moduleName(model.name)}_catch_all_round_trip() {`);
+  lines.push(`    let fixture = ${modelFixtureExpr(model.name)};`);
+  lines.push(
+    `    let model: ${crate}::models::${typeName(model.name)} = serde_json::from_str(fixture).expect("parse fixture");`,
+  );
+  lines.push(`    let entries = ${entries};`);
+  lines.push(`    assert!(entries.contains_key(${keyLiteral}), "expected the fixture entry in the catch-all map");`);
+  lines.push('    assert_eq!(entries.len(), 1, "expected no named field in the catch-all map");');
+  lines.push('    let written = serde_json::to_value(&model).expect("serialize model");');
+  lines.push(`    assert!(written.get(${keyLiteral}).is_some(), "expected the entry at the top level");`);
+  // A property that the spec names `additionalProperties` is a real wire key.
+  // Only the catch-all map must not have that name on the wire.
+  if (!model.fields.some((f) => f !== catchAll && f.name === 'additionalProperties')) {
+    lines.push('    assert!(written.get("additionalProperties").is_none(), "expected no wrapper key");');
+  }
+  // A model with named fields: an entry of the map must not have the wire key
+  // of a named field, set or not. The fixture sets each required field and no
+  // optional field, so one model covers the two cases. Put the sample entry
+  // under each named key: the JSON must stay the same, with no key two times.
+  const namedKeys = [...new Set(model.fields.filter((f) => f !== catchAll).map((f) => f.name))];
+  if (namedKeys.length > 0) {
+    const type = `${crate}::models::${typeName(model.name)}`;
+    lines.push(
+      `    let read_back: ${type} = serde_json::from_value(written.clone()).expect("read the written model");`,
+    );
+    lines.push(
+      '    assert_eq!(serde_json::to_value(&read_back).expect("serialize model"), written, "expected an equal value after the round trip");',
+    );
+    lines.push(`    let entry = entries.get(${keyLiteral}).cloned().expect("the fixture entry");`);
+    lines.push('    let mut clashing = model.clone();');
+    lines.push(
+      catchAll.required
+        ? `    let map = &mut clashing.${field};`
+        : `    let map = clashing.${field}.get_or_insert_default();`,
+    );
+    // One statement for each key: clippy refuses a loop over one element.
+    for (const named of namedKeys) {
+      lines.push(`    map.insert(${JSON.stringify(named)}.to_string(), entry.clone());`);
+    }
+    lines.push(
+      '    assert_eq!(serde_json::to_string(&clashing).expect("serialize model"), serde_json::to_string(&model).expect("serialize model"), "expected no entry under the key of a named field");',
+    );
+  }
+  lines.push('}');
+  return lines;
 }
 
 /**
@@ -790,7 +922,7 @@ function responseBodyExpr(ref: TypeRef | undefined, modelMap: Map<string, Model>
   if (ref.kind === 'primitive' && ref.type === 'unknown') return JSON.stringify('{}');
   if (ref.kind === 'model') {
     const m = modelMap.get(ref.name);
-    if (!m || m.fields.length === 0 || m.fields.every((f) => !f.required)) {
+    if (!m || !hasFixtureContent(m)) {
       return JSON.stringify('{}');
     }
     return modelFixtureExpr(ref.name);
@@ -799,6 +931,15 @@ function responseBodyExpr(ref: TypeRef | undefined, modelMap: Map<string, Model>
   // For arrays/primitives/maps/enums/literals/unions, synthesise inline JSON.
   const example = exampleFor(ref, modelMap, enumMap, new Set(), 'value');
   return JSON.stringify(JSON.stringify(example));
+}
+
+/**
+ * Whether the fixture file of a model holds more than `{}`: a required field,
+ * or the sample entry of a catch-all map. A test reads a model with neither
+ * from an inline `{}`.
+ */
+function hasFixtureContent(model: Model): boolean {
+  return model.fields.some((f) => f.required) || catchAllField(model) !== undefined;
 }
 
 /** `include_str!("fixtures/<snake>.json")` for a model name. */
@@ -827,7 +968,7 @@ function stubExpr(ref: TypeRef, hint: string, modelMap: Map<string, Model>, enum
     // Fixture generator skips models with no required fields; fall back to
     // an inline `{}` so the test still compiles.
     const m = modelMap.get(ref.name);
-    if (!m || m.fields.length === 0 || m.fields.every((f) => !f.required)) {
+    if (!m || !hasFixtureContent(m)) {
       return `serde_json::from_str("{}").expect("parse stub for ${ref.name}")`;
     }
     return `serde_json::from_str(${modelFixtureExpr(ref.name)}).expect("parse fixture for ${ref.name}")`;

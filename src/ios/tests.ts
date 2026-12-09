@@ -4,6 +4,7 @@ import type {
   GeneratedFile,
   Model,
   Enum,
+  Operation,
   TypeRef,
   ResolvedOperation,
   ResolvedWrapper,
@@ -11,7 +12,7 @@ import type {
 import { planOperation } from '@workos/oagen';
 import { scopedMountGroups, getOpDefaults } from '../shared/resolved-ops.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
-import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
+import { catchAllFixtureKey, enrichModelsFromSpec, getSyntheticEnums, isCatchAllField } from '../shared/model-utils.js';
 import { flattenDiscriminatedUnionFields } from '../shared/union-flatten.js';
 import { parsePathTemplate } from '../shared/path-template.js';
 import {
@@ -32,7 +33,7 @@ import {
   resolvePaginatedItemName,
 } from './resources.js';
 import type { RenderedParam } from './resources.js';
-import { generateModelFixture, swiftRawString } from './fixtures.js';
+import { catchAllSample, generateModelFixture, swiftRawString } from './fixtures.js';
 import { initializerFieldOrder } from './models.js';
 
 /**
@@ -153,6 +154,16 @@ interface SampleArg {
   queryValue?: string;
 }
 
+/** The sample entry a test passes for the catch-all map of a request body. */
+interface CatchAllBodyEntry {
+  /** Swift dictionary literal holding the one entry. */
+  expr: string;
+  /** The key of the entry, which the body carries at its top level. */
+  key: string;
+  /** The key the body must not carry: the IR name of the map. Null when a named field claims it. */
+  wrapperKey: string | null;
+}
+
 class SuiteGenerator {
   constructor(
     private module: string,
@@ -171,7 +182,15 @@ class SuiteGenerator {
     const args: string[] = [];
     const pathValues = new Map<string, string>();
     let firstBodyWire: string | null = null;
+    let catchAllEntry: CatchAllBodyEntry | null = null;
     for (const p of ordered) {
+      // The catch-all map of the request body is optional, but the test passes
+      // one entry so it can assert where the entry lands on the wire.
+      if (p.catchAll) {
+        catchAllEntry = this.catchAllBodyEntry(op, p);
+        if (catchAllEntry) args.push(`${p.name}: ${catchAllEntry.expr}`);
+        continue;
+      }
       if (p.optional) continue;
       const sample = this.sampleArg(p);
       if (!sample) return null;
@@ -198,10 +217,19 @@ class SuiteGenerator {
     lines.push('        let request = try #require(recorder.lastRequest)');
     lines.push(`        #expect(request.httpMethod == "${op.httpMethod.toUpperCase()}")`);
     lines.push(`        #expect(request.url?.path == "${expectedPath}")`);
-    if (firstBodyWire) {
+    if (firstBodyWire || catchAllEntry) {
       lines.push('        let body = try #require(recorder.lastBody)');
       lines.push('        let json = try JSONSerialization.jsonObject(with: body) as? [String: Any]');
+    }
+    if (firstBodyWire) {
       lines.push(`        #expect(json?[${JSON.stringify(firstBodyWire)}] != nil)`);
+    }
+    if (catchAllEntry) {
+      // The entry sits at the top level of the body, under no wrapper key.
+      lines.push(`        #expect(json?[${JSON.stringify(catchAllEntry.key)}] != nil)`);
+      if (catchAllEntry.wrapperKey) {
+        lines.push(`        #expect(json?[${JSON.stringify(catchAllEntry.wrapperKey)}] == nil)`);
+      }
     }
     for (const q of ordered) {
       if (q.kind !== 'query' || q.optional) continue;
@@ -337,7 +365,7 @@ class SuiteGenerator {
       lines.push(`        #expect(json?[${JSON.stringify(firstBodyWire)}] != nil)`);
     }
     if (model && fixture) {
-      for (const assertion of this.idAssertion(model, fixture, 'result')) {
+      for (const assertion of this.modelAssertions(model, fixture, 'result')) {
         lines.push(`        ${assertion}`);
       }
     }
@@ -396,6 +424,27 @@ class SuiteGenerator {
       }
     }
     return `/${path}`;
+  }
+
+  /**
+   * One sample entry for the catch-all map parameter of a request body, or
+   * null when the test cannot build a sample value of the map. The key is the
+   * one the fixtures use: a key no named field of the body claims.
+   */
+  private catchAllBodyEntry(op: Operation, p: RenderedParam): CatchAllBodyEntry | null {
+    const body = op.requestBody;
+    const model = body?.kind === 'model' ? this.ctx.spec.models.find((m) => m.name === body.name) : undefined;
+    const key = model ? catchAllFixtureKey(model) : undefined;
+    if (!model || !key || p.ref.kind !== 'map') return null;
+    const value = this.sampleForRef(p.ref.valueType, key, 'body', 1);
+    if (!value) return null;
+    const named = new Set(model.fields.filter((f) => !isCatchAllField(model, f)).map((f) => f.name));
+    return {
+      expr: `[${JSON.stringify(key)}: ${value.expr}]`,
+      key,
+      // The IR name of the map is no wire key, unless a named field claims it.
+      wrapperKey: named.has(p.wire) ? null : p.wire,
+    };
   }
 
   /** Sample Swift expression for a required parameter, or null if unsupported. */
@@ -500,6 +549,7 @@ class SuiteGenerator {
       const assertions = [
         '#expect(result.data.count == 1)',
         ...this.idAssertion(itemModel, item, 'result.data.first?'),
+        ...this.catchAllEntryAssertion(itemModel, item, 'result.data.first?'),
       ];
       return { json, binding: true, assertions };
     }
@@ -507,7 +557,11 @@ class SuiteGenerator {
       const model = this.modelMap.get(plan.responseModelName);
       if (!model || model.fields.length === 0) return null;
       const item = generateModelFixture(model, this.modelMap, this.enumMap);
-      return { json: `[${JSON.stringify(item)}]`, binding: true, assertions: ['#expect(result.count == 1)'] };
+      return {
+        json: `[${JSON.stringify(item)}]`,
+        binding: true,
+        assertions: ['#expect(result.count == 1)', ...this.catchAllEntryAssertion(model, item, 'result.first?')],
+      };
     }
     if (plan.responseModelName) {
       const model = this.modelMap.get(plan.responseModelName);
@@ -516,10 +570,70 @@ class SuiteGenerator {
       return {
         json: JSON.stringify(fixture),
         binding: true,
-        assertions: model.fields.length === 0 ? ['_ = result'] : this.idAssertion(model, fixture, 'result'),
+        assertions: model.fields.length === 0 ? ['_ = result'] : this.modelAssertions(model, fixture, 'result'),
       };
     }
     return { json: '{}', binding: false, assertions: [] };
+  }
+
+  /**
+   * Assertions on a model decoded into `target`: its `id`, and, for a model
+   * with a catch-all map, that the map round-trips. A catch-all assertion reads
+   * `target`, so it replaces the `_ = result` placeholder.
+   */
+  private modelAssertions(model: Model, fixture: Record<string, unknown>, target: string): string[] {
+    const catchAll = [
+      ...this.catchAllEntryAssertion(model, fixture, target),
+      ...this.catchAllRoundTripAssertions(model, target),
+    ];
+    const id = this.idAssertion(model, fixture, target);
+    return catchAll.length > 0 ? [...id.filter((line) => !line.startsWith('_ = ')), ...catchAll] : id;
+  }
+
+  /**
+   * Assert that the catch-all map holds the sample entry that the fixture
+   * writes at the top level: by its `id` when the values of the map are models
+   * with a plain string id, else by its presence.
+   */
+  private catchAllEntryAssertion(model: Model, fixture: Record<string, unknown>, target: string): string[] {
+    const catchAll = catchAllSample(model);
+    if (!catchAll || !(catchAll.key in fixture)) return [];
+    const prop = propertyName(catchAll.field.domainName ?? catchAll.field.name);
+    // The property is optional (the parser never marks the catch-all required).
+    const entry = `${target}.${prop}${catchAll.field.required ? '' : '?'}[${JSON.stringify(catchAll.key)}]`;
+    const valueType = (catchAll.field.type as { valueType: TypeRef }).valueType;
+    const valueModel = valueType.kind === 'model' ? this.modelMap.get(valueType.name) : undefined;
+    const sample = fixture[catchAll.key];
+    if (valueModel && typeof sample === 'object' && sample !== null) {
+      const [byId] = this.idAssertion(valueModel, sample as Record<string, unknown>, `${entry}?`);
+      if (byId.startsWith('#expect')) return [byId];
+    }
+    if (valueType.kind === 'primitive' && valueType.type === 'string' && !valueType.format) {
+      if (typeof sample === 'string') return [`#expect(${entry} == ${JSON.stringify(sample)})`];
+    }
+    return [`#expect(${entry} != nil)`];
+  }
+
+  /**
+   * Assert that a decoded model with a catch-all map encodes its entries back
+   * at the top level, under no wrapper key, and that the encoded form decodes
+   * to an equal value.
+   */
+  private catchAllRoundTripAssertions(model: Model, target: string): string[] {
+    const catchAll = catchAllSample(model);
+    if (!catchAll) return [];
+    const named = new Set(model.fields.filter((f) => f !== catchAll.field).map((f) => f.name));
+    const lines = [
+      `let encoded = try Coding.makeEncoder().encode(${target})`,
+      'let wire = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]',
+      `#expect(wire?[${JSON.stringify(catchAll.key)}] != nil)`,
+    ];
+    // The catch-all is no wire key, unless a named field claims that very key.
+    if (!named.has(catchAll.field.name)) {
+      lines.push(`#expect(wire?[${JSON.stringify(catchAll.field.name)}] == nil)`);
+    }
+    lines.push(`#expect(try Coding.makeDecoder().decode(${typeName(model.name)}.self, from: encoded) == ${target})`);
+    return lines;
   }
 
   /** Assert the decoded `id` when the model has a plain required string id. */

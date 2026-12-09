@@ -11,6 +11,7 @@ import type {
   GeneratedFile,
 } from '@workos/oagen';
 import { ID_PREFIXES } from './fixtures.js';
+import { tsStringLiteral } from './strings.js';
 import {
   fieldName,
   wireFieldName,
@@ -24,7 +25,7 @@ import {
   toCamelCase,
   toPascalCase,
 } from './naming.js';
-import { generateFixtures } from './fixtures.js';
+import { catchAllSample, generateFixtures } from './fixtures.js';
 import {
   assertDeleteResponseIsSupported,
   resolveResourceClassName,
@@ -1131,7 +1132,61 @@ function buildFieldAssertions(model: Model, accessor: string, modelMap?: Map<str
     }
   }
 
+  assertions.push(...buildCatchAllAssertions(model, accessor, modelMap));
+
   return assertions;
+}
+
+/**
+ * Assertions on the catch-all map of a deserialized model: the sample entry
+ * the fixture writes at the top level (`catchAllSample`) is the one entry of
+ * the map. The test compares a value it can predict as a whole. For a model
+ * value it applies the field assertions of that model, one level deep. They
+ * also prove that the entry went through the deserializer of the model.
+ */
+function buildCatchAllAssertions(model: Model, accessor: string, modelMap?: Map<string, Model>): string[] {
+  const catchAll = catchAllSample(model);
+  if (!catchAll) return [];
+  const map = `${accessor}.${fieldName(catchAll.field.domainName ?? catchAll.field.name)}`;
+  const literal = fixtureValueForType(catchAll.valueType, 'value', model.name);
+  if (literal !== null) return [`expect(${map}).toEqual({ ${catchAll.key}: ${literal} });`];
+
+  const assertions = [`expect(Object.keys(${map} ?? {})).toEqual([${tsStringLiteral(catchAll.key)}]);`];
+  const valueType = catchAll.valueType.kind === 'nullable' ? catchAll.valueType.inner : catchAll.valueType;
+  const valueModel = valueType.kind === 'model' ? modelMap?.get(valueType.name) : undefined;
+  // Recurse without modelMap to limit depth to one level
+  if (valueModel) assertions.push(...buildFieldAssertions(valueModel, `${map}?.${catchAll.key}`));
+  return assertions;
+}
+
+/**
+ * The wire keys the named fields of a model claim. A deserializer puts every
+ * other key of the wire object into the catch-all map.
+ */
+function namedWireKeys(model: Model): string[] {
+  const catchAll = catchAllSample(model);
+  const keys = new Set<string>();
+  for (const field of model.fields) {
+    if (field !== catchAll?.field) keys.add(wireFieldName(field.name));
+  }
+  return [...keys];
+}
+
+/**
+ * Serializer-test assertion for a model with a catch-all map: every top-level
+ * key of the fixture that no named field claims is an entry of the map. It
+ * reads the keys from the fixture, so it holds for a hand-owned fixture too.
+ */
+function catchAllFixtureAssertion(model: Model, deserialized: string, fixture: string): string | null {
+  const catchAll = catchAllSample(model);
+  if (!catchAll) return null;
+  const map = `${deserialized}.${fieldName(catchAll.field.domainName ?? catchAll.field.name)}`;
+  const named = namedWireKeys(model).map((key) => tsStringLiteral(key));
+  const entryKeys =
+    named.length > 0
+      ? `Object.keys(${fixture}).filter((key) => ![${named.join(', ')}].includes(key))`
+      : `Object.keys(${fixture})`;
+  return `expect(Object.keys(${map} ?? {})).toEqual(${entryKeys});`;
 }
 
 /**
@@ -1451,6 +1506,8 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
       const domainName = resolveInterfaceName(model.name, ctx);
       const fixtureName = `${toCamelCase(domainName)}Fixture`;
       const wireName = wireInterfaceName(domainName);
+      // Only a test that deserializes can read the catch-all map back.
+      const catchAllAssertion = catchAllFixtureAssertion(model, 'deserialized', 'fixture');
 
       if (deserializeOnlyModels.has(model.name)) {
         // Deserialize-only test for hand-owned fixtures or models without a serializer.
@@ -1459,6 +1516,7 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
         lines.push(`    const fixture = ${fixtureName} as ${wireName};`);
         lines.push(`    const deserialized = deserialize${domainName}(fixture);`);
         lines.push('    expect(deserialized).toBeDefined();');
+        if (catchAllAssertion) lines.push(`    ${catchAllAssertion}`);
         lines.push('  });');
         lines.push('});');
       } else if (serializeOnlyModels.has(model.name)) {
@@ -1476,6 +1534,7 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
         lines.push("  it('round-trips through serialize/deserialize', () => {");
         lines.push(`    const fixture = ${fixtureName} as ${wireName};`);
         lines.push(`    const deserialized = deserialize${domainName}(fixture);`);
+        if (catchAllAssertion) lines.push(`    ${catchAllAssertion}`);
         lines.push(`    const reserialized = serialize${domainName}(deserialized);`);
         lines.push('    expect(reserialized).toEqual(expect.objectContaining(fixture));');
         lines.push('  });');

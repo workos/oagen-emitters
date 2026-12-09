@@ -68,7 +68,9 @@ export function readPriorFile(relPath: string, ctx: EmitterContext): string | nu
  * to the verbatim text of each declaration block (including its leading doc
  * comment). Used to recover the per-type "present before" signal a scoped run
  * needs. Recognizes the exact shapes the Go emitter produces:
- *   - `type Name struct { ... }`        (brace-balanced)
+ *   - `type Name struct { ... }`        (brace-balanced), with the methods the
+ *     emitter declares on it right after (`func (m *Name) ...`, the JSON
+ *     methods of a model with a catch-all map): they are part of its block
  *   - `type Name = Other`               (single-line alias)
  *   - `type Name string` + `const ( ... )`  (string enum)
  *   - `type ( A = X\n B = X )`          (batched alias block — declares many)
@@ -129,6 +131,7 @@ export function parseFlatGoBlocks(content: string): {
         i++;
         if (sawOpen && depth === 0) break;
       }
+      i = endOfMethods(lines, i, name);
       blocks.push({ names: [name], text: lines.slice(start, i).join('\n') });
     } else if (/^type\s+(\w+)\s+\w+\s+string\b/.test(trimmed) || /^type\s+(\w+)\s+string\b/.test(trimmed)) {
       // String enum: `type Name string` possibly followed by a `const ( ... )`.
@@ -161,6 +164,38 @@ export function parseFlatGoBlocks(content: string): {
   const byName = new Map<string, NamedBlock>();
   for (const b of blocks) for (const n of b.names) byName.set(n, b);
   return { blocks, byName };
+}
+
+/**
+ * The index after the last method of `typeName` in the run of methods that
+ * starts at `from`, or `from` when no method of that type follows. A method
+ * is `func (recv Name) ...` or `func (recv *Name) ...` with its doc comment,
+ * brace-balanced, after any blank lines. The run stops at the first
+ * declaration that is not one (the doc comment of the next type stays with
+ * that type).
+ */
+function endOfMethods(lines: string[], from: number, typeName: string): number {
+  const method = new RegExp(`^func \\(\\w+ \\*?${typeName}\\) `);
+  let end = from;
+  for (;;) {
+    let i = end;
+    while (i < lines.length && lines[i].trim() === '') i++;
+    while (i < lines.length && lines[i].trim().startsWith('//')) i++;
+    if (i >= lines.length || !method.test(lines[i])) return end;
+    let depth = 0;
+    let sawOpen = false;
+    while (i < lines.length) {
+      for (const ch of lines[i]) {
+        if (ch === '{') {
+          depth++;
+          sawOpen = true;
+        } else if (ch === '}') depth--;
+      }
+      i++;
+      if (sawOpen && depth === 0) break;
+    }
+    end = i;
+  }
 }
 
 /**

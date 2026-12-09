@@ -1,10 +1,20 @@
-import type { ApiSpec, Service, Operation, EmitterContext, GeneratedFile } from '@workos/oagen';
+import type { ApiSpec, Service, Operation, EmitterContext, GeneratedFile, Model, TypeRef } from '@workos/oagen';
 import { planOperation, toSnakeCase } from '@workos/oagen';
-import { fileName, fieldName as goFieldName, resolveMethodName, methodName as goMethodName } from './naming.js';
+import {
+  className,
+  domainFieldName,
+  fileName,
+  fieldName as goFieldName,
+  resolveMethodName,
+  methodName as goMethodName,
+} from './naming.js';
 import { resolveResourceClassName, paramsStructName, sortPathParamsByTemplateOrder } from './resources.js';
 import { buildServiceAccessPaths } from './client.js';
 import { generateFixtures } from './fixtures.js';
-import { isListWrapperModel } from './models.js';
+import { goCatchAllField, isListWrapperModel } from './models.js';
+import { mapTypeRef } from './type-map.js';
+import { goStringLiteral } from './strings.js';
+import { catchAllFixtureKey } from '../shared/model-utils.js';
 import { scopedMountGroups, buildResolvedLookup, lookupResolved, buildHiddenParams } from '../shared/resolved-ops.js';
 import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 import { existsSync, readFileSync } from 'node:fs';
@@ -384,6 +394,9 @@ function generateServiceTest(
           for (const assertion of fixtureAssertions) {
             lines.push(`\t${assertion}`);
           }
+          for (const assertion of buildCatchAllAssertions(respModelDef, ctx.namespace)) {
+            lines.push(`\t${assertion}`);
+          }
         }
       }
       lines.push('}');
@@ -534,6 +547,13 @@ function generateServiceTest(
     }
     lines.push('}');
     lines.push('');
+  }
+
+  // The catch-all assertions marshal the response. Import encoding/json for
+  // them when no request-body test of this file did. The test reads the lines
+  // it wrote, so the import is there exactly when a test uses it.
+  if (!hasBodyOps && lines.some((line) => /\bjson\.(?:Marshal|Unmarshal)\(/.test(line))) {
+    lines.splice(lines.indexOf('\t"context"') + 1, 0, '\t"encoding/json"');
   }
 
   return {
@@ -766,6 +786,40 @@ function buildFixtureAssertions(model: import('@workos/oagen').Model, _namespace
     }
   }
 
+  return assertions;
+}
+
+/**
+ * Assertions for a response model that has a catch-all map (lines without the
+ * leading tab): the fixture's sample entry, and no named field, is in the map;
+ * the model writes the entry at the top level, with no `additionalProperties`
+ * key; and the entries survive a round trip through JSON.
+ */
+function buildCatchAllAssertions(model: Model, namespace: string): string[] {
+  const catchAll = goCatchAllField(model);
+  if (!catchAll) return [];
+  const field = domainFieldName(catchAll);
+  const key = goStringLiteral(catchAllFixtureKey(model)!);
+  const valueType = mapTypeRef((catchAll.type as { valueType: TypeRef }).valueType);
+
+  const assertions: string[] = [];
+  assertions.push(`require.Len(t, result.${field}, 1)`);
+  assertions.push(
+    valueType.startsWith('*')
+      ? `require.NotNil(t, result.${field}[${key}])`
+      : `require.Contains(t, result.${field}, ${key})`,
+  );
+  assertions.push('encoded, err := json.Marshal(result)');
+  assertions.push('require.NoError(t, err)');
+  assertions.push('var wire map[string]json.RawMessage');
+  assertions.push('require.NoError(t, json.Unmarshal(encoded, &wire))');
+  assertions.push(`require.Contains(t, wire, ${key})`);
+  if (!model.fields.some((f) => f !== catchAll && f.name === catchAll.name)) {
+    assertions.push(`require.NotContains(t, wire, ${goStringLiteral(catchAll.name)})`);
+  }
+  assertions.push(`var decoded ${namespace}.${className(model.name)}`);
+  assertions.push('require.NoError(t, json.Unmarshal(encoded, &decoded))');
+  assertions.push(`require.Equal(t, result.${field}, decoded.${field})`);
   return assertions;
 }
 

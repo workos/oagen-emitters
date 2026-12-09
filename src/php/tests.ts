@@ -27,6 +27,7 @@ import {
 } from './naming.js';
 import { isListWrapperModel } from './models.js';
 import { generateFixtures } from './fixtures.js';
+import { catchAllField, catchAllFixtureKey } from '../shared/model-utils.js';
 import {
   getMountTarget,
   scopedMountGroups,
@@ -224,11 +225,13 @@ function generateMountGroupTest(
         emitFieldHydrationAssertions(lines, plan.responseModelName, '$result[0]', '$fixture', ctx);
         // Round-trip: fromArray -> toArray must not throw
         lines.push('        $this->assertIsArray($result[0]->toArray());');
+        emitCatchAllAssertions(lines, plan.responseModelName, '$result[0]', ctx);
       } else {
         lines.push(`        $this->assertInstanceOf(\\${ns}\\Resource\\${modelName}::class, $result);`);
         emitFieldHydrationAssertions(lines, plan.responseModelName, '$result', '$fixture', ctx);
         // Round-trip: fromArray -> toArray must not throw
         lines.push('        $this->assertIsArray($result->toArray());');
+        emitCatchAllAssertions(lines, plan.responseModelName, '$result', ctx);
       }
       // Request assertions
       lines.push('        $request = $this->getLastRequest();');
@@ -608,6 +611,38 @@ function emitFieldHydrationAssertions(
     const phpProp = domainFieldName(f);
     lines.push(`        $this->assertSame(${fixtureVar}['${f.name}'], ${resultVar}->${phpProp});`);
   }
+}
+
+/**
+ * Emit the assertions for a response model that has a catch-all map: the
+ * fixture's sample entry, and no named field, is in the property; `toArray()`
+ * writes the entry at the top level, with no `additionalProperties` key; and
+ * the entries survive a round trip through JSON.
+ */
+function emitCatchAllAssertions(lines: string[], modelName: string, resultVar: string, ctx: EmitterContext): void {
+  const model = ctx.spec.models.find((m) => m.name === modelName);
+  const catchAll = model ? catchAllField(model) : undefined;
+  if (!model || !catchAll) return;
+  // The model emitter drops the catch-all when a named field takes its PHP name.
+  if (model.fields.some((f) => f !== catchAll && domainFieldName(f) === domainFieldName(catchAll))) return;
+
+  const property = `${resultVar}->${domainFieldName(catchAll)}`;
+  const key = phpStringLiteral(catchAllFixtureKey(model)!);
+  const valueType = (catchAll.type as { valueType: TypeRef }).valueType;
+  const cls = `\\${ctx.namespacePascal}\\Resource\\${className(modelName)}`;
+  lines.push(`        $this->assertSame([${key}], array_keys(${property}));`);
+  if (valueType.kind === 'model') {
+    lines.push(
+      `        $this->assertInstanceOf(\\${ctx.namespacePascal}\\Resource\\${className(valueType.name)}::class, ${property}[${key}]);`,
+    );
+  }
+  lines.push(`        $this->assertArrayHasKey(${key}, ${resultVar}->toArray());`);
+  if (!model.fields.some((f) => f !== catchAll && f.name === catchAll.name)) {
+    lines.push(`        $this->assertArrayNotHasKey(${phpStringLiteral(catchAll.name)}, ${resultVar}->toArray());`);
+  }
+  lines.push(
+    `        $this->assertEquals(${property}, ${cls}::fromArray(json_decode(json_encode(${resultVar}), true))->${domainFieldName(catchAll)});`,
+  );
 }
 
 /**

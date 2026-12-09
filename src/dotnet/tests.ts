@@ -11,7 +11,9 @@ import {
   resolveMethodStem,
   serviceTypeName,
 } from './naming.js';
-import { resolveModelName } from './type-map.js';
+import { isValueTypeRef, resolveModelName } from './type-map.js';
+import { catchAllValueType, discriminatedModelNames, dotnetCatchAllField } from './catch-all.js';
+import { catchAllFixtureKey, enrichModelsFromSpec } from '../shared/model-utils.js';
 import {
   resolveResourceClassName,
   sortPathParamsByTemplateOrder,
@@ -255,6 +257,9 @@ function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContex
         if (respModelDef) {
           const assertions = buildFixtureAssertions(respModelDef, spec);
           for (const assertion of assertions) {
+            lines.push(`            ${assertion}`);
+          }
+          for (const assertion of buildCatchAllAssertions(respModelDef, spec)) {
             lines.push(`            ${assertion}`);
           }
         }
@@ -827,6 +832,59 @@ function buildFixtureAssertions(model: import('@workos/oagen').Model, spec: ApiS
   }
 
   return assertions;
+}
+
+/**
+ * Assertions for a response model that has a catch-all map, for the two
+ * serializers the SDK supports. The fixture's sample entry, and no named
+ * property, is in the map. The model writes the entry at the top level of
+ * the object, with no key for the map itself. With Newtonsoft.Json, the
+ * serializer of the client, the whole object survives a round trip.
+ */
+function buildCatchAllAssertions(model: import('@workos/oagen').Model, spec: ApiSpec): string[] {
+  const catchAll = dotnetCatchAllField(model, discriminatedModelNames(enrichModelsFromSpec(spec.models)));
+  if (!catchAll) return [];
+
+  const cls = modelClassName(model.name);
+  const prop = csDomainFieldName(catchAll);
+  const key = csStringLiteral(catchAllFixtureKey(model)!);
+  // A value type has no null: only a reference value is asserted to be there.
+  const valueIsValueType = isValueTypeRef(catchAllValueType(catchAll));
+  // The keys the map would take as a named property: by the naming policy, or pinned.
+  const mapKeys = [...new Set(['additional_properties', catchAll.name])].filter(
+    (name) => !model.fields.some((f) => f !== catchAll && f.name === name),
+  );
+  const jObject = 'Newtonsoft.Json.Linq.JObject';
+
+  const lines: string[] = [];
+  const assertEntry = (target: string): void => {
+    lines.push(`Assert.Single(${target}.${prop});`);
+    lines.push(`Assert.True(${target}.${prop}.ContainsKey(${key}));`);
+    if (!valueIsValueType) lines.push(`Assert.NotNull(${target}.${prop}[${key}]);`);
+  };
+  const assertWire = (wire: string): void => {
+    lines.push(`Assert.NotNull(${wire}[${key}]);`);
+    for (const name of mapKeys) lines.push(`Assert.Null(${wire}[${csStringLiteral(name)}]);`);
+  };
+
+  assertEntry('result');
+  lines.push(`var wire = ${jObject}.Parse(RequestUtilities.ToJsonString(result));`);
+  assertWire('wire');
+  lines.push(`var decoded = RequestUtilities.FromJson<${cls}>(wire.ToString());`);
+  lines.push(
+    `Assert.True(Newtonsoft.Json.Linq.JToken.DeepEquals(wire, ${jObject}.Parse(RequestUtilities.ToJsonString(decoded))));`,
+  );
+  lines.push('var stjOptions = new System.Text.Json.JsonSerializerOptions');
+  lines.push('{');
+  lines.push('    PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower,');
+  lines.push('    DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,');
+  lines.push('    Converters = { new OneOfJsonConverterFactory(), new WorkOSStringEnumConverterFactory() },');
+  lines.push('};');
+  lines.push(`var stjModel = System.Text.Json.JsonSerializer.Deserialize<${cls}>(fixture, stjOptions);`);
+  assertEntry('stjModel');
+  lines.push(`var stjWire = ${jObject}.Parse(System.Text.Json.JsonSerializer.Serialize(stjModel, stjOptions));`);
+  assertWire('stjWire');
+  return lines;
 }
 
 /** Escape a JS string for use as a C# verbatim-friendly string literal. */

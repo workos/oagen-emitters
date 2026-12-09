@@ -1,7 +1,7 @@
 import type { ApiSpec, EmitterContext, Enum, Model, Service } from '@workos/oagen';
 import { collectFieldDependencies, planOperation, walkTypeRef } from '@workos/oagen';
 import { fileName } from './naming.js';
-import { buildListScaffoldingSkip, detectDiscriminators } from '../shared/model-utils.js';
+import { buildListScaffoldingSkip, catchAllHashMark, detectDiscriminators } from '../shared/model-utils.js';
 import { assignModelsByPrimarySurface, declaredParams, collectErrorOnlyModelNames } from '../shared/resolved-ops.js';
 
 /**
@@ -422,9 +422,10 @@ function buildRecursiveHashMap(models: Model[], enums: Enum[]): Map<string, stri
       return `m:${name}`;
     }
 
+    const catchAllMark = catchAllHashMark(model);
     const hash = [...model.fields]
       .sort((a, b) => a.name.localeCompare(b.name))
-      .map((f) => `${f.name}:${deepTypeHash(f.type)}:${f.required}`)
+      .map((f) => `${f.name}:${deepTypeHash(f.type)}:${f.required}${catchAllMark(f)}`)
       .join('|');
 
     visiting.delete(name);

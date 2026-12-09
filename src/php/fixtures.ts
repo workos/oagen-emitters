@@ -4,10 +4,13 @@ import {
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
   unwrapListModel,
+  catchAllFixtureKey,
+  dedupedCatchAllField,
+  isCatchAllField,
 } from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import { conformExample } from '../shared/fixture-examples.js';
-import { fixtureName } from './naming.js';
+import { domainFieldName, fixtureName } from './naming.js';
 
 /**
  * Prefix mapping for generating realistic ID fixture values.
@@ -118,7 +121,21 @@ export function generateModelFixture(
 ): Record<string, any> {
   const fixture: Record<string, any> = {};
 
+  // The catch-all map as the class holds it. The class drops the map when a
+  // declared property takes its PHP name first (models.ts), and the fixture
+  // then has no entry for it.
+  const catchAll = dedupedCatchAllField(model, domainFieldName);
+
   for (const field of model.fields) {
+    // The catch-all map names no wire key: its one sample entry sits at the
+    // top level, under a key no named field claims, as the API writes it.
+    if (isCatchAllField(model, field)) {
+      if (field === catchAll) {
+        const valueType = (field.type as { valueType: TypeRef }).valueType;
+        fixture[catchAllFixtureKey(model)!] = generateFieldValue(valueType, 'value', model.name, modelMap, enumMap);
+      }
+      continue;
+    }
     const wireName = field.name;
     if (field.example !== undefined) {
       fixture[wireName] = conformExample(field.type, field.example, {

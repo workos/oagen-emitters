@@ -10,6 +10,7 @@ import {
   stringModel,
   withBaseline,
 } from '../shared/constructor-baseline-fixture.js';
+import { CATCH_ALL_FIELD_DESCRIPTION } from '../../src/shared/model-utils.js';
 
 const hasPhp = spawnSync('php', ['--version'], { timeout: 5000 }).status === 0;
 
@@ -771,6 +772,31 @@ describe('generateModels constructor order', () => {
 
   it('puts an optional property that the schema inserted after the baseline parameters', () => {
     expect(constructorOf(emit(inserted, shipped('Token', ['id', 'a?', 'b?'])))).toEqual(['id', 'a?', 'b?', 'x?']);
+  });
+
+  it('keeps the shipped position of the catch-all map', () => {
+    // The catch-all map is a promoted constructor parameter too. If a new
+    // property took its position, a positional call would bind the map to it.
+    const model: Model = {
+      ...inserted,
+      fields: [
+        ...inserted.fields,
+        {
+          name: 'additionalProperties',
+          type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+          required: false,
+          description: CATCH_ALL_FIELD_DESCRIPTION,
+        },
+      ],
+    };
+    expect(constructorOf(emit(model))).toEqual(['id', 'a?', 'x?', 'b?', 'additionalProperties?']);
+    expect(constructorOf(emit(model, shipped('Token', ['id', 'a?', 'b?', 'additionalProperties?'])))).toEqual([
+      'id',
+      'a?',
+      'b?',
+      'additionalProperties?',
+      'x?',
+    ]);
   });
 
   it('reads constructorParams when the baseline states the constructor', () => {

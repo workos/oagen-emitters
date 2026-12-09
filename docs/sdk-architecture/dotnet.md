@@ -104,6 +104,42 @@ namespace WorkOS
 }
 ```
 
+### Catch-all map
+
+A component can give its `additionalProperties` keyword a schema. oagen then
+gives the model a catch-all map as its last field. The map names no wire key:
+its entries are the keys of the object that no named property claims.
+
+The property keeps its name and type
+(`Dictionary<string, T>? AdditionalProperties`), with `[JsonIgnore]` for the
+two serializers. The extension data of Newtonsoft.Json and of
+System.Text.Json holds raw tokens, never values of a declared type. So the
+model gets two generated converters in `Client/Utilities/`
+(`src/dotnet/catch-all.ts`):
+
+- `<Model>AdditionalPropertiesConverter` reads the model for Newtonsoft.Json.
+  `Populate` reads the named properties, and each other key is an entry, read
+  to the type of the map values. Newtonsoft.Json writes the model without a
+  converter: a private `[JsonExtensionData(ReadData = false)]` property gives
+  it the entries.
+- `<Model>AdditionalPropertiesStjConverter` reads and writes the model for
+  System.Text.Json. It names each property by its wire key, because a
+  converter on a class replaces the default contract of that class.
+
+Rules for the two serializers:
+
+- An entry never takes the wire key of a named property. That holds when the
+  property has a value and when the serializer leaves it out (null, or a
+  required enum at its default): the list of named keys does not depend on
+  the values.
+- A property claims its own key and no other. A key that differs from a named
+  key by case is an entry. The Newtonsoft.Json converter thus looks a key up
+  by its exact name, not with `GetClosestMatchProperty`.
+- A property that the document itself names `additionalProperties`, with no
+  keyword, is a normal property with that wire key.
+- A model that a discriminator dispatches keeps the map as a named property,
+  because a class takes one converter. The emitter prints a warning.
+
 ## Enum Pattern
 
 ```csharp

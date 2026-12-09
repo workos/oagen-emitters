@@ -4,6 +4,7 @@ import { goStringLiteral, goStructTag } from './strings.js';
 import { isModelInScope, isScopedRun } from '../shared/resolved-ops.js';
 import { readPriorFile, parseFlatGoBlocks } from './flat-merge.js';
 import { skippedModelNames } from './skipped-models.js';
+import { catchAllHashMark } from '../shared/model-utils.js';
 
 /**
  * Go has no sum types, so a discriminated `oneOf` on a model field is emitted
@@ -200,7 +201,13 @@ function scopedAdoption(models: Model[], ctx: EmitterContext): (name: string, ca
   const frozenFields: string[] = [];
   const aliasTarget = new Map<string, string>();
   for (const block of parseFlatGoBlocks(readPriorFile('models.go', ctx) ?? '').blocks) {
-    const code = block.text.split('\n').filter((line) => !line.trim().startsWith('//'));
+    const lines = block.text.split('\n').filter((line) => !line.trim().startsWith('//'));
+    // Only the declaration is read: a struct block also holds the methods the
+    // emitter declares on the struct (the JSON methods of a model with a
+    // catch-all map), after the brace that closes it. Their bodies name the
+    // struct, and are no aliases.
+    const closing = lines.indexOf('}');
+    const code = closing === -1 ? lines : lines.slice(0, closing);
     let isAlias = false;
     for (const line of code) {
       const alias = line.match(/^\s*(?:type\s+)?(\w+)\s*=\s*(\w+)\s*$/);
@@ -389,8 +396,9 @@ function aliasIdenticalUnions(unions: GoUnion[], models: Model[]): void {
   const modelShape = (name: string): string => {
     const model = byName.get(name);
     if (!model) return `missing:${name}`;
+    const catchAllMark = catchAllHashMark(model);
     return model.fields
-      .map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}`)
+      .map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}${catchAllMark(f)}`)
       .sort()
       .join('|');
   };

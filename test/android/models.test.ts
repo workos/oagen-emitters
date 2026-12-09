@@ -8,6 +8,7 @@ import {
   stringModel,
   withBaseline,
 } from '../shared/constructor-baseline-fixture.js';
+import { CATCH_ALL_FIELD_DESCRIPTION } from '../../src/shared/model-utils.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -255,5 +256,227 @@ describe('android/models', () => {
       const model = stringModel('Token', ['id?', 'name', 'a']);
       expect(emit(model, constructorSurface('android', 'Token', ['id', 'name', 'a?']))).toEqual(['id?', 'name', 'a']);
     });
+
+    it('keeps the shipped position of the catch-all map', () => {
+      // The catch-all map is a constructor parameter too. If a new property
+      // took its position, a positional call would not compile, or would bind
+      // the map to another parameter.
+      const model: Model = {
+        ...inserted,
+        fields: [
+          ...inserted.fields,
+          {
+            name: 'additionalProperties',
+            type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+            required: false,
+            description: CATCH_ALL_FIELD_DESCRIPTION,
+          },
+        ],
+      };
+      expect(emit(model)).toEqual(['id', 'a?', 'x?', 'b?', 'additionalProperties?']);
+      const shipped = constructorSurface('android', 'Token', ['id', 'a?', 'b?', 'additionalProperties?']);
+      expect(emit(model, shipped)).toEqual(['id', 'a?', 'b?', 'additionalProperties?', 'x?']);
+    });
+  });
+});
+
+describe('android/models: catch-all map field', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  // oagen pushes the `additionalProperties` map last: alone for a component
+  // that declares no properties, beside them otherwise.
+  const catchAll = (valueType: Model['fields'][number]['type']): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const vaultKey: Model = { name: 'VaultKey', fields: [{ name: 'id', type: str, required: true }] };
+  const keyMap: Model = {
+    name: 'VaultKeyMetadataResponse',
+    description: 'The keys found for the key context, keyed by key ID.',
+    fields: [catchAll({ kind: 'model', name: 'VaultKey' })],
+  };
+  const mixed: Model = {
+    name: 'Mixed',
+    fields: [
+      { name: 'id', type: str, required: true },
+      { name: 'connection_type', type: str, required: false },
+      catchAll({ kind: 'model', name: 'VaultKey' }),
+    ],
+  };
+  const render = (models: Model[], name: string): string => {
+    const files = generateModels(models, { ...ctx, spec: { ...emptySpec, models } });
+    return files.find((f) => f.path.endsWith(`/models/${name}.kt`))!.content;
+  };
+
+  it('gives a map-only model a serializer that reads and writes the map as the object itself', () => {
+    const kt = render([vaultKey, keyMap], 'VaultKeyMetadataResponse');
+    expect(kt).toBe(
+      [
+        'package com.workos.android.models',
+        '',
+        'import kotlinx.serialization.KSerializer',
+        'import kotlinx.serialization.Serializable',
+        'import kotlinx.serialization.descriptors.SerialDescriptor',
+        'import kotlinx.serialization.descriptors.buildClassSerialDescriptor',
+        'import kotlinx.serialization.encoding.Decoder',
+        'import kotlinx.serialization.encoding.Encoder',
+        'import kotlinx.serialization.serializer',
+        '',
+        '/** The keys found for the key context, keyed by key ID. */',
+        '@Serializable(with = VaultKeyMetadataResponse.Serializer::class)',
+        'public data class VaultKeyMetadataResponse(',
+        '    /** Additional properties not captured by named fields */',
+        '    public val additionalProperties: Map<String, VaultKey>? = null,',
+        ') {',
+        '    internal object Serializer : KSerializer<VaultKeyMetadataResponse> {',
+        '        private val entries by lazy {',
+        '            serializer<Map<String, VaultKey>>()',
+        '        }',
+        '',
+        '        override val descriptor: SerialDescriptor =',
+        '            buildClassSerialDescriptor("com.workos.android.models.VaultKeyMetadataResponse")',
+        '',
+        '        override fun deserialize(decoder: Decoder): VaultKeyMetadataResponse {',
+        '            val map = decoder.decodeSerializableValue(entries)',
+        '            return VaultKeyMetadataResponse(additionalProperties = map)',
+        '        }',
+        '',
+        '        override fun serialize(',
+        '            encoder: Encoder,',
+        '            value: VaultKeyMetadataResponse,',
+        '        ) {',
+        '            encoder.encodeSerializableValue(entries, value.additionalProperties.orEmpty())',
+        '        }',
+        '    }',
+        '}',
+      ].join('\n'),
+    );
+    // The catch-all is no wire key.
+    expect(kt).not.toContain('@SerialName');
+  });
+
+  it('keeps the public constructor of a mixed model and splits the object by the named wire keys', () => {
+    const kt = render([vaultKey, mixed], 'Mixed');
+    // The same properties, names, types and defaults as a plain model.
+    expect(kt).toContain(
+      [
+        '@Serializable(with = Mixed.Serializer::class)',
+        'public data class Mixed(',
+        '    public val id: String,',
+        '    public val connectionType: String? = null,',
+        '    /** Additional properties not captured by named fields */',
+        '    public val additionalProperties: Map<String, VaultKey>? = null,',
+        ') {',
+      ].join('\n'),
+    );
+    // The named fields go through the plugin serializer of a private class,
+    // under their wire keys. The serial name is that of the model.
+    expect(kt).toContain(
+      [
+        '    @Serializable',
+        '    @SerialName("com.workos.android.models.Mixed")',
+        '    private class NamedFields(',
+        '        @SerialName("id")',
+        '        val id: String,',
+        '        @SerialName("connection_type")',
+        '        val connectionType: String? = null,',
+        '    )',
+      ].join('\n'),
+    );
+    expect(kt).toContain(
+      [
+        '        private val namedKeys =',
+        '            setOf(',
+        '                "id",',
+        '                "connection_type",',
+        '            )',
+        '        private val entries by lazy {',
+        '            serializer<Map<String, VaultKey>>()',
+        '        }',
+        '',
+        '        override val descriptor: SerialDescriptor = NamedFields.serializer().descriptor',
+      ].join('\n'),
+    );
+    // Read: each key that is not a named key is an entry of the map.
+    expect(kt).toContain(
+      [
+        '            val rest = JsonObject(fields.filterKeys { it !in namedKeys })',
+        '            return Mixed(',
+        '                id = named.id,',
+        '                connectionType = named.connectionType,',
+        '                additionalProperties = input.json.decodeFromJsonElement(entries, rest),',
+        '            )',
+      ].join('\n'),
+    );
+    // Write: the entries at the top level, after the named fields.
+    expect(kt).toContain(
+      '            output.encodeJsonElement(JsonObject(fields + rest.filterKeys { it !in namedKeys }))',
+    );
+    // The catch-all is no wire key, and only stable API is used.
+    expect(kt).not.toContain('"additionalProperties"');
+    expect(kt).not.toContain('KeepGeneratedSerializer');
+    expect(kt).not.toContain('serialName');
+    expect(kt).not.toContain('@Suppress');
+  });
+
+  it('does not write an entry that has the wire key of a named property, set or null', () => {
+    // The serializer writes the named properties and the entries itself. Its
+    // `namedKeys` holds the wire key of each named property, required (`id`)
+    // and optional (`connection_type`), not the Kotlin name. The write drops
+    // each entry with one of those keys. So an entry cannot take the key of a
+    // property that has a value, or of one that is null and thus not written.
+    const kt = render([vaultKey, mixed], 'Mixed');
+    expect(kt).toContain(
+      [
+        '        private val namedKeys =',
+        '            setOf(',
+        '                "id",',
+        '                "connection_type",',
+        '            )',
+      ].join('\n'),
+    );
+    expect(kt).toContain(
+      [
+        '            val fields = output.json.encodeToJsonElement(NamedFields.serializer(), named).jsonObject',
+        '            val rest = output.json.encodeToJsonElement(entries, value.additionalProperties.orEmpty()).jsonObject',
+        '            // A named property owns its key. Do not write an entry that has that key.',
+        '            output.encodeJsonElement(JsonObject(fields + rest.filterKeys { it !in namedKeys }))',
+      ].join('\n'),
+    );
+  });
+
+  it('suppresses the deprecation warning when the serializer reads a deprecated property', () => {
+    // The SDK build fails on a warning (`allWarningsAsErrors`).
+    const model: Model = {
+      name: 'Legacy',
+      fields: [{ name: 'old', type: str, required: false, deprecated: true }, catchAll(str)],
+    };
+    const kt = render([model], 'Legacy');
+    expect(kt).toContain('    @Suppress("DEPRECATION")\n    internal object Serializer : KSerializer<Legacy> {');
+    expect(kt).toContain('    @Deprecated("This field is deprecated.")\n    public val old: String? = null,');
+  });
+
+  it('leaves a model with no catch-all map as it is', () => {
+    const kt = render([vaultKey], 'VaultKey');
+    expect(kt).toContain('@Serializable\npublic data class VaultKey(');
+    expect(kt).not.toContain('KSerializer');
+
+    // A property the spec names `additionalProperties`, but not a map, is a
+    // named field with that wire key.
+    const named: Model = { name: 'Named', fields: [{ name: 'additionalProperties', type: str, required: true }] };
+    const namedKt = render([named], 'Named');
+    expect(namedKt).toContain('    @SerialName("additionalProperties")\n    public val additionalProperties: String,');
+    expect(namedKt).not.toContain('KSerializer');
+  });
+
+  it('gives the property to a named field that takes the name of the map first', () => {
+    const taken: Model = {
+      name: 'Taken',
+      fields: [{ name: 'additional_properties', type: str, required: true }, catchAll(str)],
+    };
+    const kt = render([taken], 'Taken');
+    expect(kt).toContain('    @SerialName("additional_properties")\n    public val additionalProperties: String,');
+    expect(kt).not.toContain('KSerializer');
   });
 });

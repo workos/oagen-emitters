@@ -9,6 +9,7 @@ import {
   stringModel,
   withBaseline,
 } from '../shared/constructor-baseline-fixture.js';
+import { CATCH_ALL_FIELD_DESCRIPTION } from '../../src/shared/model-utils.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -186,6 +187,26 @@ describe('ios/models scoped runs', () => {
     it('keeps the schema order without a baseline', () => {
       expect(emit(inserted)).toEqual(['id', 'a?', 'x?', 'b?']);
       expect(emit(inserted, constructorSurface('ios', 'Other', ['id', 'a?', 'b?']))).toEqual(['id', 'a?', 'x?', 'b?']);
+    });
+
+    it('keeps the shipped position of the catch-all map', () => {
+      // The catch-all map is a parameter too. If a new property took its
+      // position, a call written for the shipped order would break.
+      const model: Model = {
+        ...inserted,
+        fields: [
+          ...inserted.fields,
+          {
+            name: 'additionalProperties',
+            type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+            required: false,
+            description: CATCH_ALL_FIELD_DESCRIPTION,
+          },
+        ],
+      };
+      expect(emit(model)).toEqual(['id', 'a?', 'x?', 'b?', 'additionalProperties?']);
+      const shipped = constructorSurface('ios', 'Token', ['id', 'a?', 'b?', 'additionalProperties?']);
+      expect(emit(model, shipped)).toEqual(['id', 'a?', 'b?', 'additionalProperties?', 'x?']);
     });
 
     it('keeps the schema order when the baseline has sorted fields only', () => {

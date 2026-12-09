@@ -34,7 +34,8 @@ import {
   isScopedRun,
   groupTypeBaseName,
 } from '../shared/resolved-ops.js';
-import { isListWrapperModel, isListMetadataModel } from '../shared/model-utils.js';
+import { isListWrapperModel, isListMetadataModel, catchAllFixtureKey } from '../shared/model-utils.js';
+import { dataClassCatchAll, dataClassNamedWireKeys } from './models.js';
 import {
   type AggregateBlock,
   keysWithInScopeOwner,
@@ -732,8 +733,11 @@ function synthJsonForModelName(name: string, ctx: EmitterContext, visited: Set<s
   const model = ctx.spec.models.find((m) => m.name === name);
   if (!model) return null;
 
+  const catchAll = dataClassCatchAll(model);
   const entries: string[] = [];
   for (const field of model.fields) {
+    // The catch-all map is not a wire key. The code below adds its sample entry.
+    if (field === catchAll) continue;
     if (!field.required) continue;
     const val = synthJsonValue(field.type, ctx, visited);
     if (val === null) {
@@ -742,8 +746,46 @@ function synthJsonForModelName(name: string, ctx: EmitterContext, visited: Set<s
     }
     entries.push(`${JSON.stringify(field.name)}: ${val}`);
   }
+  const sample = catchAllSampleEntry(model, ctx, visited);
+  if (sample) entries.push(`${JSON.stringify(sample.key)}: ${sample.json}`);
   visited.delete(name);
   return `{${entries.join(', ')}}`;
+}
+
+/**
+ * The sample entry that the JSON of a model with a catch-all map holds at the
+ * top level, as the API writes it. The key is one that no named field claims
+ * (`catchAllFixtureKey`). The value has the value type of the map.
+ *
+ * The result is null when the data class has no catch-all property, and when
+ * no value is possible (a model that leads back to itself, for example). The
+ * JSON then has no entry. `visited` holds the models in progress, with the
+ * model itself.
+ */
+function catchAllSampleEntry(
+  model: Model,
+  ctx: EmitterContext,
+  visited: Set<string>,
+): { key: string; json: string } | null {
+  const catchAll = dataClassCatchAll(model);
+  const key = catchAllFixtureKey(model);
+  if (!catchAll || catchAll.type.kind !== 'map' || key === undefined) return null;
+  const json = synthJsonValue(catchAll.type.valueType, ctx, visited);
+  return json === null ? null : { key, json };
+}
+
+/**
+ * The two Kotlin expressions of an assertion on the catch-all map of a parsed
+ * model: the map holds the sample entry of the JSON, and no other key. Thus a
+ * named field that goes into the map fails the assertion too.
+ */
+function catchAllAssertion(model: Model, ctx: EmitterContext): { accessor: string; expectedExpr: string } | null {
+  const catchAll = dataClassCatchAll(model);
+  const sample = catchAllSampleEntry(model, ctx, new Set([model.name]));
+  if (!catchAll || !sample) return null;
+  // The property is nullable unless the field is required.
+  const keys = catchAll.required ? '.keys' : '?.keys';
+  return { accessor: `${domainPropertyName(catchAll)}${keys}`, expectedExpr: `setOf(${ktStringLiteral(sample.key)})` };
 }
 
 /** Produce a JSON literal (string) for a given IR TypeRef, or null. */
@@ -854,6 +896,10 @@ function buildResponseAssertions(
       }
     }
   }
+  // The response body holds the sample entry of a catch-all map at the top
+  // level. Assert that it is in the map of the typed result.
+  const catchAll = catchAllAssertion(model, ctx);
+  if (catchAll) assertions.push(catchAll);
   return assertions;
 }
 
@@ -1134,7 +1180,7 @@ function generateModelRoundTripTest(spec: ApiSpec, ctx: EmitterContext): Generat
   // Uses synthJsonForModelName which handles primitives, enums, nested
   // models, arrays, maps, and literals — much broader than the old
   // primitives-only filter.
-  const targets: { model: Model; json: string }[] = [];
+  const targets: { model: Model; text: string }[] = [];
   const seenModelClassNames = new Set<string>();
   // Scope of every class name this loop considered, whether or not it survived
   // the gates below. A scoped run uses it to DROP the prior block of an in-scope
@@ -1157,13 +1203,23 @@ function generateModelRoundTripTest(spec: ApiSpec, ctx: EmitterContext): Generat
     const cls = className(m.name);
     if (seenModelClassNames.has(cls)) continue;
     seenModelClassNames.add(cls);
+    // A model with a catch-all map gets a different test. The map is not
+    // required, and its values can be models, so the tree comparison below
+    // does not apply. The test reads the sample entry from the top level of
+    // the JSON, and writes it back there.
+    const catchAll = catchAllAssertion(m, ctx);
+    if (catchAll) {
+      const json = synthJsonForModelName(m.name, ctx, new Set());
+      if (json !== null) targets.push({ model: m, text: renderCatchAllRoundTripMethod(cls, json, m, catchAll, ctx) });
+      continue;
+    }
     // Only include models where ALL fields are required AND all types are
     // round-trip safe (primitives, nullable, literals, simple arrays/maps).
     // Nested model/enum references break round-trip because Jackson
     // reserializes with additional default fields not in the original JSON.
     if (!m.fields.every((f) => f.required && isRoundTripSafeType(f.type))) continue;
     const json = synthJsonForModelName(m.name, ctx, new Set());
-    if (json !== null) targets.push({ model: m, json });
+    if (json !== null) targets.push({ model: m, text: renderRoundTripMethod(cls, json) });
   }
   // Render one block per model, tagged with in-scope so a scoped run can
   // reconcile against the prior on-disk file: refresh in-scope models' fixtures,
@@ -1171,9 +1227,9 @@ function generateModelRoundTripTest(spec: ApiSpec, ctx: EmitterContext): Generat
   // on-disk models (fileExistsAfterRun above), matching the reconciler's input
   // contract. A full run reconciles trivially (every block is fresh).
   const scoped = isScopedRun(ctx);
-  const newBlocks: AggregateBlock[] = targets.map(({ model, json }) => ({
+  const newBlocks: AggregateBlock[] = targets.map(({ model, text }) => ({
     key: className(model.name),
-    text: renderRoundTripMethod(className(model.name), json),
+    text,
     inScope: isModelInScope(model.name, ctx),
   }));
 
@@ -1198,11 +1254,16 @@ function generateModelRoundTripTest(spec: ApiSpec, ctx: EmitterContext): Generat
   const methods = reconcileScopedBlocks(newBlocks, priorBlocks, scoped, keysWithInScopeOwner(keyOwners));
   if (methods.length === 0) return null;
 
+  // Only a catch-all test calls these two functions. Read the methods to find
+  // them: a scoped run keeps blocks of the prior file, and ktlint refuses an
+  // import that the file does not use.
+  const extraAssertions = ['assertFalse', 'assertTrue'].filter((fn) => methods.some((m) => m.includes(`${fn}(`)));
   const lines: string[] = [
     'package com.workos.models',
     '',
     'import com.workos.common.json.ObjectMapperFactory',
     'import org.junit.jupiter.api.Assertions.assertEquals',
+    ...extraAssertions.map((fn) => `import org.junit.jupiter.api.Assertions.${fn}`),
     'import org.junit.jupiter.api.Test',
     '',
     'class GeneratedModelRoundTripTest {',
@@ -1227,6 +1288,83 @@ function renderRoundTripMethod(cls: string, json: string): string {
     '  }',
   );
   return lines.join('\n');
+}
+
+/**
+ * Render the round-trip `@Test` method of a model with a catch-all map. `json`
+ * holds the sample entry at the top level, as the API sends it. The test
+ * fails if the entry is not in the map after the read, is not at the top
+ * level after the write, or is not in the map after a second read.
+ *
+ * A model with named properties too gets the lines of `namedKeyClashLines`.
+ *
+ * The method has the name and the block shape of `renderRoundTripMethod`.
+ * Thus `parseRoundTripMethods` can read it back in a scoped run.
+ */
+function renderCatchAllRoundTripMethod(
+  cls: string,
+  json: string,
+  model: Model,
+  catchAll: { accessor: string; expectedExpr: string },
+  ctx: EmitterContext,
+): string {
+  const key = ktStringLiteral(catchAllFixtureKey(model)!);
+  const lines = ['  @Test', `  fun \`${cls} round-trips through Jackson\`() {`];
+  emitJsonVal(lines, '    ', json);
+  lines.push(
+    `    val parsed = mapper.readValue(json, ${cls}::class.java)`,
+    `    assertEquals(${catchAll.expectedExpr}, parsed.${catchAll.accessor})`,
+    '    val written = mapper.readTree(mapper.writeValueAsString(parsed))',
+    `    assertTrue(written.has(${key}))`,
+  );
+  // A property that the spec names `additionalProperties` is a real wire key.
+  // Only the catch-all map must not have that name on the wire.
+  const catchAllProp = dataClassCatchAll(model);
+  if (!model.fields.some((f) => f !== catchAllProp && f.name === 'additionalProperties')) {
+    lines.push('    assertFalse(written.has("additionalProperties"))');
+  }
+  lines.push(
+    `    val reparsed = mapper.treeToValue(written, ${cls}::class.java)`,
+    `    assertEquals(${catchAll.expectedExpr}, reparsed.${catchAll.accessor})`,
+  );
+  lines.push(...namedKeyClashLines(model, ctx), '  }');
+  return lines.join('\n');
+}
+
+/**
+ * The lines of a catch-all round-trip test that apply to a model with named
+ * properties too. An entry of the map must not have the wire key of a named
+ * property, set or null. The lines put the sample entry under each named key
+ * of a copy, and assert that the JSON of the copy is the JSON of the model:
+ * no entry under a named key, and no key two times. They also assert that a
+ * second read gives the same JSON. The result is empty for a model that is
+ * only the map.
+ */
+function namedKeyClashLines(model: Model, ctx: EmitterContext): string[] {
+  const catchAll = dataClassCatchAll(model);
+  const namedKeys = dataClassNamedWireKeys(model, ctx);
+  if (!catchAll || namedKeys.length === 0) return [];
+  const prop = domainPropertyName(catchAll);
+  // The property is nullable unless the field is required.
+  const entries = catchAll.required ? `parsed.${prop}` : `parsed.${prop}.orEmpty()`;
+  const literals = namedKeys.map((key) => ktStringLiteral(key));
+  const oneLine = `    val namedKeys = listOf(${literals.join(', ')})`;
+  const namedKeysLines =
+    oneLine.length <= KTLINT_MAX_LINE_LENGTH
+      ? [oneLine]
+      : [
+          '    val namedKeys =',
+          '      listOf(',
+          ...literals.map((literal, i) => `        ${literal}${i === literals.length - 1 ? '' : ','}`),
+          '      )',
+        ];
+  return [
+    '    assertEquals(mapper.writeValueAsString(parsed), mapper.writeValueAsString(reparsed))',
+    ...namedKeysLines,
+    `    val entry = ${entries}.getValue(${ktStringLiteral(catchAllFixtureKey(model)!)})`,
+    `    val clashing = parsed.copy(${prop} = ${entries} + namedKeys.associateWith { entry })`,
+    '    assertEquals(mapper.writeValueAsString(parsed), mapper.writeValueAsString(clashing))',
+  ];
 }
 
 /**
@@ -1281,6 +1419,9 @@ function generateForwardCompatTest(spec: ApiSpec, ctx: EmitterContext): Generate
     // Same aggregate gate as the round-trip test: the model is referenced as
     // `${cls}::class.java`, so it must exist on disk after the run.
     if (!fileExistsAfterRun(modelFilePath(m.name), isModelInScope(m.name, ctx), ctx)) return false;
+    // A model with a catch-all map ignores no field. It reads an unknown key
+    // as an entry of the map, and refuses a value of a different type.
+    if (dataClassCatchAll(m)) return false;
     return synthJsonForModelName(m.name, ctx, new Set()) !== null;
   });
   if (enumTargets.length === 0 && !modelTarget) return null;

@@ -10,6 +10,7 @@ import {
   stringModel,
   withBaseline,
 } from '../shared/constructor-baseline-fixture.js';
+import { CATCH_ALL_FIELD_DESCRIPTION } from '../../src/shared/model-utils.js';
 
 const emptySpec: ApiSpec = {
   name: 'Test',
@@ -320,6 +321,26 @@ describe('kotlin/models', () => {
       expect(emit(stringModel('Token', ['a?', 'id', 'b?']))).toEqual(['id', 'a?', 'b?']);
     });
 
+    it('keeps the shipped position of the catch-all map', () => {
+      // The catch-all map is a parameter too. If a new property took its
+      // position, a call written for the shipped order would break.
+      const model: Model = {
+        ...inserted,
+        fields: [
+          ...inserted.fields,
+          {
+            name: 'additionalProperties',
+            type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+            required: false,
+            description: CATCH_ALL_FIELD_DESCRIPTION,
+          },
+        ],
+      };
+      expect(emit(model)).toEqual(['id', 'a?', 'x?', 'b?', 'additionalProperties?']);
+      const shipped = constructorSurface('kotlin', 'Token', ['id', 'a?', 'b?', 'additionalProperties?']);
+      expect(emit(model, shipped)).toEqual(['id', 'a?', 'b?', 'additionalProperties?', 'x?']);
+    });
+
     it('keeps the schema order when the baseline does not have the class', () => {
       expect(emit(inserted, constructorSurface('kotlin', 'Other', ['id', 'a?', 'b?']))).toEqual([
         'id',
@@ -413,5 +434,167 @@ describe('kotlin/models', () => {
       )[0].content;
       expect(content.indexOf('val a:')).toBeLessThan(content.indexOf('val `in`:'));
     });
+  });
+});
+
+describe('kotlin/models: catch-all map field', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  // oagen pushes the `additionalProperties` map last: alone for a component
+  // that declares no properties, beside them otherwise.
+  const catchAll = (valueType: Model['fields'][number]['type']): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const vaultKey: Model = { name: 'VaultKey', fields: [{ name: 'id', type: str, required: true }] };
+  const keyMap: Model = {
+    name: 'VaultKeyMetadataResponse',
+    description: 'The keys found for the key context, keyed by key ID.',
+    fields: [catchAll({ kind: 'model', name: 'VaultKey' })],
+  };
+  const mixed: Model = {
+    name: 'Mixed',
+    fields: [{ name: 'id', type: str, required: true }, { name: 'label', type: str, required: false }, catchAll(str)],
+  };
+  const render = (models: Model[], name: string): string => {
+    generateEnums([], ctx);
+    const files = generateModels(models, { ...ctx, spec: { ...emptySpec, models } });
+    return files.find((f) => f.path.endsWith(`/models/${name}.kt`))!.content;
+  };
+
+  it('reads and writes the map of a map-only model at the top level, with the same member name and type', () => {
+    const kt = render([vaultKey, keyMap], 'VaultKeyMetadataResponse');
+    expect(kt).toBe(
+      [
+        'package com.workos.models',
+        '',
+        'import com.fasterxml.jackson.annotation.JsonAnyGetter',
+        'import com.fasterxml.jackson.annotation.JsonAnySetter',
+        'import com.fasterxml.jackson.annotation.JsonIgnoreProperties',
+        '',
+        '/** The keys found for the key context, keyed by key ID. */',
+        '@JsonIgnoreProperties("additionalProperties")',
+        'data class VaultKeyMetadataResponse(',
+        '  /** Additional properties not captured by named fields */',
+        '  @param:JsonAnySetter',
+        '  @get:JsonAnyGetter',
+        '  val additionalProperties: Map<String, VaultKey>? = null',
+        ')',
+        '',
+      ].join('\n'),
+    );
+    // The catch-all is no wire key, and a model that is only the map has no
+    // `@JsonProperty` to import (ktlint refuses an unused import).
+    expect(kt).not.toContain('JsonProperty');
+  });
+
+  it('keeps the named fields of a mixed model as they are, with the map after them', () => {
+    const kt = render([mixed], 'Mixed');
+    expect(kt).toContain('import com.fasterxml.jackson.annotation.JsonProperty\n');
+    expect(kt).toContain(
+      [
+        '@JsonIgnoreProperties("additionalProperties")',
+        'data class Mixed(',
+        '  /** The id. */',
+        '  @JsonProperty("id")',
+        '  val id: String,',
+        '',
+        '  /** The label. */',
+        '  @JsonProperty("label")',
+        '  val label: String? = null,',
+        '',
+        '  /** Additional properties not captured by named fields */',
+        '  @param:JsonAnySetter',
+        '  @get:JsonAnyGetter',
+        '  @get:JsonIgnoreProperties("id", "label")',
+        '  val additionalProperties: Map<String, String>? = null',
+        ')',
+      ].join('\n'),
+    );
+    expect(kt).not.toContain('@JsonProperty("additionalProperties")');
+  });
+
+  it('does not write an entry that has the wire key of a named property, set or null', () => {
+    // `@JsonAnyGetter` gives Jackson the full map. An entry with the JSON
+    // name of a named property gives that key two times, also for a null
+    // property: the mapper of the SDK writes nulls. `@JsonIgnoreProperties`
+    // on the getter makes Jackson ignore the entries with those keys. The
+    // list has the wire key of each named property, required (`id`) and
+    // optional (`label`), not the Kotlin name.
+    const model: Model = {
+      name: 'Renamed',
+      fields: [
+        { name: 'id', type: str, required: true },
+        { name: 'connection_type', type: str, required: false },
+        catchAll(str),
+      ],
+    };
+    const kt = render([model], 'Renamed');
+    expect(kt).toContain(
+      [
+        '  @param:JsonAnySetter',
+        '  @get:JsonAnyGetter',
+        '  @get:JsonIgnoreProperties("id", "connection_type")',
+        '  val additionalProperties: Map<String, String>? = null',
+      ].join('\n'),
+    );
+    // The class annotation is for the read of one key. It stays as it is.
+    expect(kt).toContain('@JsonIgnoreProperties("additionalProperties")\ndata class Renamed(');
+  });
+
+  it('writes one key on each line when the keys do not fit in the ktlint line limit', () => {
+    const names = [
+      'organization_membership_id',
+      'directory_synchronization_state',
+      'authentication_factor_identifier',
+      'verification_challenge_expires',
+      'external_identity_provider_id',
+    ];
+    const model: Model = {
+      name: 'Wide',
+      fields: [...names.map((name) => ({ name, type: str, required: false })), catchAll(str)],
+    };
+    const kt = render([model], 'Wide');
+    expect(kt).toContain(
+      [
+        '  @get:JsonAnyGetter',
+        '  @get:JsonIgnoreProperties(',
+        '    "organization_membership_id",',
+        '    "directory_synchronization_state",',
+        '    "authentication_factor_identifier",',
+        '    "verification_challenge_expires",',
+        '    "external_identity_provider_id"',
+        '  )',
+        '  val additionalProperties: Map<String, String>? = null',
+      ].join('\n'),
+    );
+    for (const line of kt.split('\n')) expect(line.length).toBeLessThanOrEqual(140);
+  });
+
+  it('leaves a model with no catch-all map as it is', () => {
+    const kt = render([vaultKey], 'VaultKey');
+    expect(kt).not.toContain('JsonAny');
+    expect(kt).not.toContain('JsonIgnoreProperties');
+
+    // A property the spec names `additionalProperties`, but not a map, is a
+    // named field with that wire key.
+    const named: Model = { name: 'Named', fields: [{ name: 'additionalProperties', type: str, required: true }] };
+    const namedKt = render([named], 'Named');
+    expect(namedKt).toContain('  @JsonProperty("additionalProperties")\n  val additionalProperties: String');
+    expect(namedKt).not.toContain('JsonAny');
+  });
+
+  it('gives the property to a named field that takes the name of the map first', () => {
+    // `additional_properties` is a named field with the property name of the
+    // map. The class keeps the first field of each name, so it has no map.
+    const taken: Model = {
+      name: 'Taken',
+      fields: [{ name: 'additional_properties', type: str, required: true }, catchAll(str)],
+    };
+    const kt = render([taken], 'Taken');
+    expect(kt).toContain('  @JsonProperty("additional_properties")\n  val additionalProperties: String');
+    expect(kt).not.toContain('JsonAny');
+    expect(kt).not.toContain('JsonIgnoreProperties');
   });
 });

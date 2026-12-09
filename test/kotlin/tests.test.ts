@@ -501,3 +501,145 @@ describe('kotlin/tests date-time query assertions', () => {
     expect(content).toContain('.withQueryParam("range_end", matching("2024-01-01T00:00:00Z"))');
   });
 });
+
+describe('kotlin/tests: catch-all map field', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  const catchAll = (valueType: Model['fields'][number]['type']): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const catchAllModels: Model[] = [
+    { name: 'VaultKey', fields: [{ name: 'id', type: str, required: true }] },
+    // First in the list, so the forward-compat test would take it if it could.
+    { name: 'AMapFirst', fields: [catchAll(str)] },
+    { name: 'VaultKeyMap', fields: [catchAll({ kind: 'model', name: 'VaultKey' })] },
+    { name: 'Mixed', fields: [{ name: 'key', type: str, required: true }, catchAll(str)] },
+    // A required named field and an optional one: the JSON sets `id` only.
+    {
+      name: 'Labeled',
+      fields: [{ name: 'id', type: str, required: true }, { name: 'label', type: str, required: false }, catchAll(str)],
+    },
+    { name: 'Tree', fields: [{ name: 'id', type: str, required: true }, catchAll({ kind: 'model', name: 'Tree' })] },
+  ];
+  const get = (name: string, path: string, model: string): Service['operations'][number] => ({
+    name,
+    httpMethod: 'get',
+    path,
+    pathParams: [],
+    queryParams: [],
+    headerParams: [],
+    response: { kind: 'model', name: model },
+    errors: [],
+    injectIdempotencyKey: false,
+  });
+  const catchAllServices: Service[] = [
+    {
+      name: 'Vault',
+      operations: [get('listKeys', '/vault/keys', 'VaultKeyMap'), get('getMixed', '/vault/mixed', 'Mixed')],
+    },
+  ];
+  const catchAllSpec: ApiSpec = { ...spec, services: catchAllServices, models: catchAllModels };
+  const catchAllCtx: EmitterContext = {
+    ...ctx,
+    spec: catchAllSpec,
+    resolvedOperations: buildResolvedOps(catchAllServices),
+  };
+  const generate = () => {
+    generateEnums([], catchAllCtx);
+    return generateTests(catchAllSpec, catchAllCtx);
+  };
+  const file = (suffix: string) => generate().find((f) => f.path.endsWith(suffix))!.content;
+
+  it('stubs a response with the sample entry at the top level and asserts it is in the map', () => {
+    const content = file('VaultTest.kt');
+    expect(content).toContain('stubResponse("GET", "/vault/keys", 200, "{\\"key\\": {\\"id\\": \\"sample\\"}}")');
+    expect(content).toContain('    assertEquals(setOf("key"), result.additionalProperties?.keys)');
+    // `key` is a named field of Mixed, so its entry takes the next free key.
+    expect(content).toContain(
+      'stubResponse("GET", "/vault/mixed", 200, "{\\"key\\": \\"sample\\", \\"extra_key\\": \\"sample\\"}")',
+    );
+    expect(content).toContain('    assertEquals("sample", result.key)');
+    expect(content).toContain('    assertEquals(setOf("extra_key"), result.additionalProperties?.keys)');
+    expect(content).not.toContain('additionalProperties\\"');
+  });
+
+  it('round-trips a model with a catch-all map through the top level of the JSON', () => {
+    const content = file('GeneratedModelRoundTripTest.kt');
+    expect(content).toContain(
+      [
+        'import org.junit.jupiter.api.Assertions.assertEquals',
+        'import org.junit.jupiter.api.Assertions.assertFalse',
+        'import org.junit.jupiter.api.Assertions.assertTrue',
+        'import org.junit.jupiter.api.Test',
+      ].join('\n'),
+    );
+    expect(content).toContain(
+      [
+        '  @Test',
+        '  fun `VaultKeyMap round-trips through Jackson`() {',
+        '    val json = "{\\"key\\": {\\"id\\": \\"sample\\"}}"',
+        '    val parsed = mapper.readValue(json, VaultKeyMap::class.java)',
+        '    assertEquals(setOf("key"), parsed.additionalProperties?.keys)',
+        '    val written = mapper.readTree(mapper.writeValueAsString(parsed))',
+        '    assertTrue(written.has("key"))',
+        '    assertFalse(written.has("additionalProperties"))',
+        '    val reparsed = mapper.treeToValue(written, VaultKeyMap::class.java)',
+        '    assertEquals(setOf("key"), reparsed.additionalProperties?.keys)',
+        '  }',
+      ].join('\n'),
+    );
+    expect(content).toContain('  fun `Mixed round-trips through Jackson`() {');
+    expect(content).toContain('    assertTrue(written.has("extra_key"))');
+    // The values of `Tree` lead back to `Tree`: the JSON has no entry, so
+    // there is nothing to round-trip.
+    expect(content).not.toContain('`Tree round-trips');
+  });
+
+  it('asserts that an entry does not take the wire key of a named property, set or null', () => {
+    // The test puts the sample entry under each named key of a copy: `id`,
+    // which the JSON sets, and `label`, which is null. The JSON of the copy
+    // must be the JSON of the model: no entry under a named key, and no key
+    // two times.
+    const content = file('GeneratedModelRoundTripTest.kt');
+    expect(content).toContain(
+      [
+        '  fun `Labeled round-trips through Jackson`() {',
+        '    val json = "{\\"id\\": \\"sample\\", \\"key\\": \\"sample\\"}"',
+        '    val parsed = mapper.readValue(json, Labeled::class.java)',
+        '    assertEquals(setOf("key"), parsed.additionalProperties?.keys)',
+        '    val written = mapper.readTree(mapper.writeValueAsString(parsed))',
+        '    assertTrue(written.has("key"))',
+        '    assertFalse(written.has("additionalProperties"))',
+        '    val reparsed = mapper.treeToValue(written, Labeled::class.java)',
+        '    assertEquals(setOf("key"), reparsed.additionalProperties?.keys)',
+        '    assertEquals(mapper.writeValueAsString(parsed), mapper.writeValueAsString(reparsed))',
+        '    val namedKeys = listOf("id", "label")',
+        '    val entry = parsed.additionalProperties.orEmpty().getValue("key")',
+        '    val clashing = parsed.copy(additionalProperties = parsed.additionalProperties.orEmpty() + namedKeys.associateWith { entry })',
+        '    assertEquals(mapper.writeValueAsString(parsed), mapper.writeValueAsString(clashing))',
+        '  }',
+      ].join('\n'),
+    );
+    // A model that is only the map has no named key: its test does not change
+    // (see the VaultKeyMap test above).
+    expect(content.match(/val clashing = /g)).toHaveLength(2);
+    for (const line of content.split('\n')) expect(line.length).toBeLessThanOrEqual(140);
+  });
+
+  it('imports only assertEquals when no model has a catch-all map', () => {
+    generateEnums([], ctx);
+    const content = generateTests(spec, ctx).find((f) => f.path.endsWith('GeneratedModelRoundTripTest.kt'))!.content;
+    expect(content).toContain('import org.junit.jupiter.api.Assertions.assertEquals');
+    expect(content).not.toContain('assertTrue');
+    expect(content).not.toContain('assertFalse');
+  });
+
+  it('does not use a model with a catch-all map to prove that unknown fields are ignored', () => {
+    // Such a model reads an unknown key as an entry of the map.
+    const content = file('GeneratedForwardCompatTest.kt');
+    expect(content).toContain('fun `VaultKey ignores unknown JSON fields`()');
+    expect(content).not.toContain('AMapFirst');
+  });
+});

@@ -71,3 +71,45 @@ describe('android/fixtures: self-referential examples', () => {
     expect(typeof root.children[0].label).toBe('string');
   });
 });
+
+describe('android/fixtures: catch-all map field', () => {
+  const catchAll = (valueType: TypeRef): Model['fields'][number] => ({
+    name: 'additionalProperties',
+    type: { kind: 'map', valueType },
+    required: false,
+    description: 'Additional properties not captured by named fields',
+  });
+  const fixtureOf = (model: Model) =>
+    generateModelFixture(model, new Map([model, account].map((m) => [m.name, m])), new Map<string, Enum>());
+
+  it('writes the sample entry of a map-only model at the top level, never under additionalProperties', () => {
+    const keyMap: Model = { name: 'AccountMap', fields: [catchAll({ kind: 'model', name: 'Account' })] };
+    const fixture = fixtureOf(keyMap);
+    expect(Object.keys(fixture)).toEqual(['key']);
+    expect(fixture.key).toEqual(fixtureOf(account));
+  });
+
+  it('writes the entry beside the named fields, under a key no named field claims', () => {
+    const mixed: Model = { name: 'Mixed', fields: [{ name: 'key', type: str, required: true }, catchAll(str)] };
+    expect(fixtureOf(mixed)).toEqual({ key: 'test_key', extra_key: 'test_value' });
+  });
+
+  it('writes no entry for a map whose values lead back to the model itself', () => {
+    const tree: Model = {
+      name: 'Tree',
+      fields: [{ name: 'id', type: str, required: true }, catchAll({ kind: 'model', name: 'Tree' })],
+    };
+    // The depth limit would end the chain with `{}`, which has no `id`.
+    expect(fixtureOf(tree)).toEqual({ id: '01234' });
+  });
+
+  it('writes the wire key of a named field that takes the property name of the map first', () => {
+    // The data class keeps the first field of each property name, so it has
+    // no catch-all map: the fixture must not have an entry for one.
+    const taken: Model = {
+      name: 'Taken',
+      fields: [{ name: 'additional_properties', type: str, required: true }, catchAll(str)],
+    };
+    expect(fixtureOf(taken)).toEqual({ additional_properties: 'test_additional_properties' });
+  });
+});

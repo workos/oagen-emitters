@@ -1,7 +1,12 @@
 import type { Model, TypeRef, Enum, EmitterContext } from '@workos/oagen';
 import { fixtureFileName, domainFieldName } from './naming.js';
 import { isListMetadataModel, isListWrapperModel } from './models.js';
-import { collectNonPaginatedResponseModelNames, unwrapListModel } from '../shared/model-utils.js';
+import {
+  collectNonPaginatedResponseModelNames,
+  unwrapListModel,
+  catchAllFixtureKey,
+  isCatchAllField,
+} from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import { conformExample } from '../shared/fixture-examples.js';
 
@@ -79,6 +84,8 @@ export function generateFixtures(
     if (hasNullableFields && model.fields.length > 0) {
       const nullFixture: Record<string, any> = {};
       for (const field of model.fields) {
+        // The catch-all map names no wire key: with no entry, it writes nothing.
+        if (isCatchAllField(model, field)) continue;
         if (!field.required || field.type.kind === 'nullable') {
           nullFixture[field.name] = null;
         } else {
@@ -170,6 +177,13 @@ export function generateModelFixture(
   });
 
   for (const field of deduplicatedFields) {
+    // The catch-all map names no wire key: its one sample entry sits at the
+    // top level, under a key no named field claims, as the API writes it.
+    if (isCatchAllField(model, field)) {
+      const valueType = (field.type as { valueType: TypeRef }).valueType;
+      fixture[catchAllFixtureKey(model)!] = generateFieldValue(valueType, 'value', model.name, modelMap, enumMap);
+      continue;
+    }
     const wireName = field.name;
     if (field.example !== undefined) {
       fixture[wireName] = conformExample(field.type, field.example, {

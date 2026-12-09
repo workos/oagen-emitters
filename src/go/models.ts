@@ -1,5 +1,5 @@
-import { goStructTag, optionalJsonTag } from './strings.js';
-import type { Model, EmitterContext, GeneratedFile, TypeRef, Service } from '@workos/oagen';
+import { goStringLiteral, goStructTag, optionalJsonTag } from './strings.js';
+import type { Field, Model, EmitterContext, GeneratedFile, TypeRef, Service } from '@workos/oagen';
 import { mapTypeRef } from './type-map.js';
 import { className, domainFieldName } from './naming.js';
 import { humanize } from './humanize.js';
@@ -13,7 +13,7 @@ import {
 import { reconcileFlatBlocks, readPriorFile, parseFlatGoBlocks, type NamedBlock } from './flat-merge.js';
 
 // Import and re-export shared model detection utilities
-import { isListWrapperModel, isListMetadataModel } from '../shared/model-utils.js';
+import { isListWrapperModel, isListMetadataModel, catchAllField, catchAllHashMark } from '../shared/model-utils.js';
 import { skippedModelNames } from './skipped-models.js';
 export { isListWrapperModel, isListMetadataModel };
 
@@ -164,19 +164,30 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     }
     blockLines.push(`type ${structName} struct {`);
 
+    // The catch-all `additionalProperties` map (oagen pushes it last) is no
+    // wire key: it holds every entry no named field claims. The struct keeps
+    // the field out of the default encoding (`json:"-"`), and the JSON
+    // methods after the struct read and write its entries at the top level.
+    const catchAll = goCatchAllField(model);
+
     // Deduplicate fields by Go field name
     const seenFieldNames = new Set<string>();
+    const namedFields: Field[] = [];
     for (const field of model.fields) {
       // Domain identifier honors a `fieldHints` override (e.g. connection_type
       // → type); the json struct tag below still derives from `field.name`.
       const goFieldName = domainFieldName(field);
       if (seenFieldNames.has(goFieldName)) continue;
       seenFieldNames.add(goFieldName);
+      if (field !== catchAll) namedFields.push(field);
 
       const isOptional = !field.required;
       const goType = isOptional ? makeOptional(mapTypeRef(field.type)) : mapTypeRef(field.type);
 
-      const jsonTag = goStructTag({ json: isOptional ? optionalJsonTag(field.name, goType) : field.name });
+      const jsonTag =
+        field === catchAll
+          ? goStructTag({ json: '-' })
+          : goStructTag({ json: isOptional ? optionalJsonTag(field.name, goType) : field.name });
 
       if (field.description) {
         const fdLines = field.description.split('\n').filter((l) => l.trim());
@@ -194,6 +205,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
     }
 
     blockLines.push('}');
+    if (catchAll) blockLines.push('', ...renderCatchAllMethods(structName, catchAll, namedFields));
     modelBlocks.push({
       names: [structName],
       text: blockLines.join('\n'),
@@ -207,6 +219,13 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   // `PaginationParams` is emitted separately below (not part of modelBlocks),
   // so exclude it from carry-over or the prior copy would be redeclared.
   const reconciled = reconcileFlatBlocks(modelBlocks, 'models.go', ctx, new Set(['PaginationParams']));
+  // The JSON methods of a model with a catch-all map are the one use of
+  // encoding/json in this file. A scoped run can keep such a model from the
+  // prior file, so the test reads the blocks the run writes.
+  if (reconciled.some((text) => CATCH_ALL_METHOD.test(text))) {
+    lines.push('import "encoding/json"');
+    lines.push('');
+  }
   for (const text of reconciled) {
     lines.push(text);
     lines.push('');
@@ -245,6 +264,142 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
 }
 
 /**
+ * The catch-all map field of a model as its struct holds it, or undefined:
+ * for a model with none, and for one whose named field takes the Go name of
+ * the map first (the struct keeps one field per Go name).
+ */
+export function goCatchAllField(model: Pick<Model, 'fields'>): Field | undefined {
+  const catchAll = catchAllField(model);
+  if (!catchAll) return undefined;
+  const goName = domainFieldName(catchAll);
+  return model.fields.some((f) => f !== catchAll && domainFieldName(f) === goName) ? undefined : catchAll;
+}
+
+/** First line of a JSON method that {@link renderCatchAllMethods} writes. */
+const CATCH_ALL_METHOD = /^func \(m \*?\w+\) (?:Unmarshal|Marshal)JSON\(/m;
+
+/**
+ * The `UnmarshalJSON` and `MarshalJSON` methods of a struct with a catch-all
+ * map. `UnmarshalJSON` puts every key that no named field claims into the map,
+ * each value decoded to the type of the map's values. `MarshalJSON` writes the
+ * entries at the top level, beside the named fields. An entry never takes the
+ * key of a named field, in either direction. That holds when the named field
+ * is set and when it is not: the list of named keys does not depend on the
+ * values.
+ *
+ * A named field claims its own key and no other. `encoding/json` matches the
+ * key of a struct field without regard to case, so `UnmarshalJSON` first
+ * moves the keys of the named fields into an object of their own. A key that
+ * differs from a named key by case is thus an entry, as it is on the wire.
+ *
+ * The named fields go through the default encoding of a local type with the
+ * same fields and no methods, so a method never calls itself. A string
+ * literal in the body must keep its braces balanced: `parseFlatGoBlocks`
+ * counts them to find the end of a method.
+ */
+function renderCatchAllMethods(structName: string, catchAll: Field, namedFields: Field[]): string[] {
+  const field = domainFieldName(catchAll);
+  const valueType = mapTypeRef((catchAll.type as { valueType: TypeRef }).valueType);
+  const namedKeys = namedFields.map((f) => goStringLiteral(f.name)).join(', ');
+  const l: string[] = [];
+
+  if (namedFields.length === 0) {
+    l.push(`// UnmarshalJSON reads every key of the object into ${field}.`);
+    l.push(`func (m *${structName}) UnmarshalJSON(data []byte) error {`);
+    l.push('\tif string(data) == "null" {');
+    l.push('\t\treturn nil');
+    l.push('\t}');
+    l.push(`\tvar entries map[string]${valueType}`);
+    l.push('\tif err := json.Unmarshal(data, &entries); err != nil {');
+    l.push('\t\treturn err');
+    l.push('\t}');
+    l.push(`\tm.${field} = entries`);
+    l.push('\treturn nil');
+    l.push('}');
+    l.push('');
+    l.push(`// MarshalJSON writes the entries of ${field} at the top level of the object.`);
+    l.push(`func (m ${structName}) MarshalJSON() ([]byte, error) {`);
+    l.push(`\tif m.${field} == nil {`);
+    l.push('\t\treturn []byte("{}"), nil');
+    l.push('\t}');
+    l.push(`\treturn json.Marshal(m.${field})`);
+    l.push('}');
+    return l;
+  }
+
+  l.push(`// UnmarshalJSON reads the named fields, and every other key of the object`);
+  l.push(`// into ${field}. A named field reads only the key that is its own.`);
+  l.push(`func (m *${structName}) UnmarshalJSON(data []byte) error {`);
+  l.push('\tif string(data) == "null" {');
+  l.push('\t\treturn nil');
+  l.push('\t}');
+  l.push('\tvar entries map[string]json.RawMessage');
+  l.push('\tif err := json.Unmarshal(data, &entries); err != nil {');
+  l.push('\t\treturn err');
+  l.push('\t}');
+  l.push('\t// encoding/json also gives a struct field a key that differs from its own');
+  l.push('\t// by case. Such a key is an entry, so the named fields read an object that');
+  l.push('\t// has only their own keys.');
+  l.push('\town := make(map[string]json.RawMessage)');
+  l.push(`\tfor _, key := range []string{${namedKeys}} {`);
+  l.push('\t\tif raw, ok := entries[key]; ok {');
+  l.push('\t\t\town[key] = raw');
+  l.push('\t\t\tdelete(entries, key)');
+  l.push('\t\t}');
+  l.push('\t}');
+  l.push('\townData, err := json.Marshal(own)');
+  l.push('\tif err != nil {');
+  l.push('\t\treturn err');
+  l.push('\t}');
+  l.push(`\ttype named ${structName}`);
+  l.push('\tfields := named(*m)');
+  l.push('\tif err := json.Unmarshal(ownData, &fields); err != nil {');
+  l.push('\t\treturn err');
+  l.push('\t}');
+  l.push(`\tfields.${field} = make(map[string]${valueType}, len(entries))`);
+  l.push('\tfor key, raw := range entries {');
+  l.push(`\t\tvar value ${valueType}`);
+  l.push('\t\tif err := json.Unmarshal(raw, &value); err != nil {');
+  l.push('\t\t\treturn err');
+  l.push('\t\t}');
+  l.push(`\t\tfields.${field}[key] = value`);
+  l.push('\t}');
+  l.push(`\t*m = ${structName}(fields)`);
+  l.push('\treturn nil');
+  l.push('}');
+  l.push('');
+  l.push(`// MarshalJSON writes the named fields, and the entries of ${field} at the`);
+  l.push('// top level of the object.');
+  l.push(`func (m ${structName}) MarshalJSON() ([]byte, error) {`);
+  l.push(`\ttype named ${structName}`);
+  l.push('\tdata, err := json.Marshal(named(m))');
+  l.push('\tif err != nil {');
+  l.push('\t\treturn nil, err');
+  l.push('\t}');
+  l.push(`\tif len(m.${field}) == 0 {`);
+  l.push('\t\treturn data, nil');
+  l.push('\t}');
+  l.push('\tvar fields map[string]json.RawMessage');
+  l.push('\tif err := json.Unmarshal(data, &fields); err != nil {');
+  l.push('\t\treturn nil, err');
+  l.push('\t}');
+  l.push(`\tfor key, value := range m.${field} {`);
+  l.push('\t\tswitch key {');
+  l.push(`\t\tcase ${namedKeys}:`);
+  l.push('\t\t\tcontinue');
+  l.push('\t\t}');
+  l.push('\t\traw, err := json.Marshal(value)');
+  l.push('\t\tif err != nil {');
+  l.push('\t\t\treturn nil, err');
+  l.push('\t\t}');
+  l.push('\t\tfields[key] = raw');
+  l.push('\t}');
+  l.push('\treturn json.Marshal(fields)');
+  l.push('}');
+  return l;
+}
+
+/**
  * Make a Go type optional (pointer) if it isn't already.
  */
 function makeOptional(goType: string): string {
@@ -255,8 +410,9 @@ function makeOptional(goType: string): string {
 }
 
 function structuralHash(model: Model): string {
+  const catchAllMark = catchAllHashMark(model);
   const fieldHash = model.fields
-    .map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}`)
+    .map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}${catchAllMark(f)}`)
     .sort()
     .join('|');
   // Include entity domain for CRUD-prefixed models to prevent cross-domain
