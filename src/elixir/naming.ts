@@ -120,6 +120,19 @@ export function fieldName(name: string): string {
   return ELIXIR_RESERVED_WORDS.has(snake) ? `${snake}_` : snake;
 }
 
+/**
+ * Key of a request `params` map, as an atom without the leading colon.
+ *
+ * The runtime sends each key of the map as it is (`to_string/1` in
+ * `Client.request/5`), so the key must be the wire name. A reserved word such
+ * as `after` is a valid atom and a valid map key. Do not use `varName` or
+ * `fieldName` for such a key: their reserved-word guard writes `after_`, and
+ * the API ignores a parameter with that name.
+ */
+export function paramKey(wireName: string): string {
+  return /^[a-z_][a-zA-Z0-9_]*$/.test(wireName) ? wireName : `"${escapeString(wireName)}"`;
+}
+
 /** snake_case accessor recorded as the manifest `service` field. */
 export function servicePropertyName(mountOn: string): string {
   return toSnakeCase(mountOn);

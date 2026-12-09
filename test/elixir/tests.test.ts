@@ -131,6 +131,32 @@ describe('elixir/tests', () => {
     expect(test).toContain('assert conn.host == "override.example.com"');
   });
 
+  it('sends a query param with its wire name when the name is a reserved word', () => {
+    // The generated test must pass against the runtime, and the runtime sends
+    // each key of `params` as it is. A key of `after_` never becomes `after`.
+    const withQuery: Service[] = [
+      {
+        name: 'Organizations',
+        operations: [
+          makeOp({
+            name: 'listOrganizations',
+            queryParams: [
+              { name: 'after', type: { kind: 'primitive', type: 'string' }, required: false },
+              { name: 'limit', type: { kind: 'primitive', type: 'integer' }, required: false },
+            ],
+          }),
+        ],
+      },
+    ];
+    const spec = makeSpec({ services: withQuery, models: [organizationModel] });
+    const test = generateTests(spec, makeCtx(spec)).find((f) => f.path === 'test/acme/organizations_test.exs')!.content;
+    expect(test).toContain('test "list_organizations encodes query parameters"');
+    expect(test).toContain('Acme.Organizations.list_organizations(client, %{after: "hello world&x"})');
+    expect(test).toContain('assert params["after"] == "hello world&x"');
+    expect(test).toContain('refute Map.has_key?(params, "limit")');
+    expect(test).not.toContain('after_');
+  });
+
   it('emits model round-trip tests per mount group', () => {
     const files = generate();
     const roundTrip = files.find((f) => f.path === 'test/acme/organizations_round_trip_test.exs');

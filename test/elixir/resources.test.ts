@@ -460,6 +460,44 @@ describe('elixir/resources', () => {
     expect(files[0].content).not.toContain('`:limit` (deprecated)');
   });
 
+  it('documents a query param by its wire name when the name is a reserved word', () => {
+    // The runtime sends each key of `params` as it is. `:after_` goes to the
+    // API as `after_`, and the API ignores it.
+    const services: Service[] = [
+      {
+        name: 'Organizations',
+        operations: [
+          makeOp({
+            name: 'listOrganizations',
+            queryParams: [
+              { name: 'after', type: { kind: 'primitive', type: 'string' }, required: false },
+              { name: 'limit', type: { kind: 'primitive', type: 'integer' }, required: false },
+            ],
+          }),
+        ],
+      },
+    ];
+    const files = generateResources(services, ctxFor(services));
+    expect(files[0].content).toContain('query parameters: `:after`, `:limit`');
+    expect(files[0].content).not.toContain('`:after_`');
+  });
+
+  it('quotes a query param name that is not a plain atom', () => {
+    const services: Service[] = [
+      {
+        name: 'Organizations',
+        operations: [
+          makeOp({
+            name: 'listOrganizations',
+            queryParams: [{ name: 'filter[name]', type: { kind: 'primitive', type: 'string' }, required: false }],
+          }),
+        ],
+      },
+    ];
+    const files = generateResources(services, ctxFor(services));
+    expect(files[0].content).toContain('query parameters: `:"filter[name]"`');
+  });
+
   it('tags deprecated path params in the @doc parameter list', () => {
     const services: Service[] = [
       {
