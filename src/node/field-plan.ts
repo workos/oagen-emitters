@@ -20,6 +20,8 @@ import {
 } from './live-surface.js';
 import { isNodeOwnedService } from './options.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
+import type { DiscriminatedBaseUnion } from '../shared/discriminated-base.js';
+import { holdsVariantDispatcher, variantDispatchOf } from './variant-dispatch.js';
 
 // ---------------------------------------------------------------------------
 // Guard strategy
@@ -124,7 +126,7 @@ export function deserializeExpression(
         if (!helperExists(`deserialize${name}`, ref.items.name, ctx)) return wireExpr;
         return `${wireExpr}.map(deserialize${name})`;
       }
-      return wireExpr;
+      return convertElements(ref, wireExpr, ctx, deserializeExpression);
     case 'nullable': {
       const innerExpr = deserializeExpression(ref.inner, wireExpr, ctx, nullFallback);
       if (innerExpr !== wireExpr) {
@@ -147,7 +149,7 @@ export function deserializeExpression(
       return wireExpr;
     }
     case 'map':
-      return wireExpr;
+      return convertElements(ref, wireExpr, ctx, deserializeExpression);
   }
 }
 
@@ -174,7 +176,7 @@ export function serializeExpression(
         if (!helperExists(`serialize${name}`, ref.items.name, ctx)) return domainExpr;
         return `${domainExpr}.map(serialize${name})`;
       }
-      return domainExpr;
+      return convertElements(ref, domainExpr, ctx, serializeExpression);
     case 'nullable': {
       const innerExpr = serializeExpression(ref.inner, domainExpr, ctx, nullFallback);
       if (innerExpr !== domainExpr) {
@@ -197,8 +199,60 @@ export function serializeExpression(
       return domainExpr;
     }
     case 'map':
-      return domainExpr;
+      return convertElements(ref, domainExpr, ctx, serializeExpression);
   }
+}
+
+/**
+ * The expression for an array whose items are not a model, or for a map.
+ *
+ * Such a value passes through as it is, with two exceptions. If these values
+ * passed through, the SDK would give wire data the type of the domain model.
+ *
+ * - An array whose items hold a model (`Model | null`, `Model[]`). The models
+ *   that a variant dispatcher reaches have such a field
+ *   (`also_matched_lists`), and each item goes through `convert`.
+ * - A map whose values hold a variant dispatcher. Each value becomes the
+ *   variant that its discriminator selects. A map of an ordinary model still
+ *   passes through.
+ */
+function convertElements(
+  ref: Extract<TypeRef, { kind: 'array' | 'map' }>,
+  expr: string,
+  ctx: EmitterContext,
+  convert: (ref: TypeRef, expr: string, ctx: EmitterContext) => string,
+): string {
+  if (!convertsElements(ref, ctx)) return expr;
+  if (ref.kind === 'array') {
+    const item = convert(ref.items, 'item', ctx);
+    return item === 'item' ? expr : `${expr}.map((item) => ${item})`;
+  }
+  const value = convert(ref.valueType, 'value', ctx);
+  if (value === 'value') return expr;
+  return `Object.fromEntries(Object.entries(${expr}).map(([key, value]) => [key, ${value}] as const))`;
+}
+
+/**
+ * Whether the serializer converts the items of the array `ref` or the values
+ * of the map `ref` (see `convertElements`). Without `ctx` the variant
+ * dispatchers are not known, and a map does not convert.
+ */
+function convertsElements(ref: Extract<TypeRef, { kind: 'array' | 'map' }>, ctx: EmitterContext | undefined): boolean {
+  const holdsModel = (inner: TypeRef): boolean => {
+    switch (inner.kind) {
+      case 'model':
+        return true;
+      case 'nullable':
+        return holdsModel(inner.inner);
+      case 'array':
+        return holdsModel(inner.items);
+      case 'map':
+        return ctx !== undefined && holdsVariantDispatcher(inner.valueType, ctx);
+      default:
+        return false;
+    }
+  };
+  return holdsModel(ref.kind === 'array' ? ref.items : ref);
 }
 
 // ---------------------------------------------------------------------------
@@ -269,16 +323,18 @@ function renderAllOfMerge(
 // Type inspection helpers
 // ---------------------------------------------------------------------------
 
-export function needsNullGuard(ref: TypeRef): boolean {
+export function needsNullGuard(ref: TypeRef, ctx?: EmitterContext): boolean {
   switch (ref.kind) {
     case 'model':
       return true;
     case 'primitive':
       return hasFormatConversion(ref);
     case 'array':
-      return ref.items.kind === 'model';
+    case 'map':
+      // Only a conversion needs the guard: `.map` and `Object.entries` read the value.
+      return convertsElements(ref, ctx);
     case 'nullable':
-      return needsNullGuard(ref.inner);
+      return needsNullGuard(ref.inner, ctx);
     case 'union':
       if (ref.discriminator) return true;
       if (ref.compositionKind === 'allOf' && uniqueModelVariants(ref).length > 0) return true;
@@ -530,7 +586,7 @@ export function planDeserializeField(
   const isNewField = baselineDomain && !baselineDomain.fields?.[domain];
   const effectivelyOptional = !field.required || isNewField;
 
-  const guard = planDeserializeGuard(field, expr, wireAccess, effectivelyOptional, isNewField, baselineResponse);
+  const guard = planDeserializeGuard(field, expr, wireAccess, effectivelyOptional, isNewField, baselineResponse, ctx);
   return { line: emitAssignment(domain, expr, wireAccess, guard), skip: false };
 }
 
@@ -541,8 +597,9 @@ function planDeserializeGuard(
   effectivelyOptional: boolean | null | undefined,
   isNewField: boolean | null | undefined,
   baselineResponse: BaselineInterface | undefined,
+  ctx: EmitterContext,
 ): GuardStrategy {
-  if (effectivelyOptional && expr !== wireAccess && needsNullGuard(field.type)) {
+  if (effectivelyOptional && expr !== wireAccess && needsNullGuard(field.type, ctx)) {
     const fallback = field.type.kind === 'nullable' ? 'null' : 'undefined';
     return { kind: 'null-check', fallback };
   }
@@ -614,6 +671,7 @@ export function planSerializeField(
     isNewSerField,
     baselineDomain,
     baselineResponse,
+    ctx,
   );
   return { line: emitAssignment(wire, expr, domainAccess, guard), skip: false };
 }
@@ -645,12 +703,13 @@ function planSerializeGuard(
   isNewSerField: boolean | null | undefined,
   baselineDomain: BaselineInterface | undefined,
   baselineResponse: BaselineInterface | undefined,
+  ctx: EmitterContext,
 ): GuardStrategy {
   const wire = wireFieldName(field.name);
   const domain = fieldName(field.name);
 
   const shouldGuardSer = effectivelyOptionalSer || field.type.kind === 'nullable';
-  if (expr !== domainAccess && needsNullGuard(field.type) && shouldGuardSer) {
+  if (expr !== domainAccess && needsNullGuard(field.type, ctx) && shouldGuardSer) {
     let fallback: string = field.type.kind === 'nullable' ? 'null' : 'undefined';
     // If the wire side is required but the field guard would otherwise emit
     // `undefined`, the assignment becomes `string | undefined → string`.
@@ -762,7 +821,7 @@ export function buildSerializerImports(
   lines.push(`import type { ${symbols} } from '${relativeImport(serializerPath, interfacePath)}';`);
 
   const nestedModelRefs = new Set<string>();
-  for (const type of serializedFieldTypes(model)) {
+  for (const type of serializedFieldTypes(model, sctx.ctx)) {
     for (const ref of collectSerializedModelRefs(type)) {
       if (ref !== model.name) nestedModelRefs.add(ref);
     }
@@ -861,10 +920,37 @@ export function buildSerializerImports(
  * own type, and a map passes through as it is. The catch-all map is the
  * exception: its lines convert every entry (`catchAllDeserializeLine`), so it
  * stands for its value type here and pulls in the helpers its values need.
+ * A map whose values hold a variant dispatcher does the same, because its
+ * line converts each value (`convertElements`).
+ *
+ * A variant dispatcher converts no field of its own. Its serializer calls the
+ * serializer of each variant, so the variants are its types.
  */
-function serializedFieldTypes(model: Model): TypeRef[] {
+function serializedFieldTypes(model: Model, ctx: EmitterContext): TypeRef[] {
+  const dispatch = variantDispatchOf(model);
+  if (dispatch) return dispatch.variants;
   const catchAll = emittedCatchAllField(model);
-  return model.fields.map((field) => (field === catchAll ? catchAllValueType(field) : field.type));
+  return model.fields.map((field) =>
+    field === catchAll ? catchAllValueType(field) : withoutDispatcherMaps(field.type, ctx),
+  );
+}
+
+/** `ref`, with each map whose values hold a variant dispatcher changed into its value type. */
+function withoutDispatcherMaps(ref: TypeRef, ctx: EmitterContext): TypeRef {
+  switch (ref.kind) {
+    case 'map':
+      return holdsVariantDispatcher(ref.valueType, ctx) ? withoutDispatcherMaps(ref.valueType, ctx) : ref;
+    case 'array': {
+      const items = withoutDispatcherMaps(ref.items, ctx);
+      return items === ref.items ? ref : { ...ref, items };
+    }
+    case 'nullable': {
+      const inner = withoutDispatcherMaps(ref.inner, ctx);
+      return inner === ref.inner ? ref : { ...ref, inner };
+    }
+    default:
+      return ref;
+  }
 }
 
 function catchAllValueType(catchAll: Field): TypeRef {
@@ -955,7 +1041,7 @@ export function shouldSkipSerializeForModel(
     serializerHasBaselineIncompatibility(model, baselineResponse, baselineDomain, ctx) ||
     hasUnsafeSerializePassthrough(model, baselineDomain, baselineResponse, ctx);
   if (!shouldSkip) {
-    for (const type of serializedFieldTypes(model)) {
+    for (const type of serializedFieldTypes(model, ctx)) {
       for (const ref of collectSerializedModelRefs(type)) {
         if (skippedSerializeModels.has(ref)) {
           shouldSkip = true;
@@ -990,6 +1076,18 @@ export function emitSerializerBody(
   shouldSkipDeserialize: boolean,
   ctx: EmitterContext,
 ): string[] {
+  const dispatch = variantDispatchOf(model);
+  if (dispatch) {
+    return emitVariantDispatcherBody(
+      dispatch,
+      domainName,
+      responseName,
+      shouldSkipSerialize,
+      shouldSkipDeserialize,
+      ctx,
+    );
+  }
+
   const lines: string[] = [];
   const effectiveShouldSkipSerialize =
     shouldSkipSerialize || hasUnsafeSerializePassthrough(model, baselineDomain, baselineResponse, ctx);
@@ -1043,6 +1141,85 @@ export function emitSerializerBody(
     lines.push('});');
   }
 
+  return lines;
+}
+
+/**
+ * The serializer functions of a variant dispatcher (see `variant-dispatch.ts`).
+ *
+ * Each function reads the discriminator property and calls the function of
+ * the variant that the mapping gives. A value that the mapping does not have
+ * is no error: it stays as it is, as an unknown value of a union field does
+ * (`renderDiscriminatorSwitch`). Thus an SDK that is older than the API still
+ * decodes the response, and `serialize(deserialize(x))` keeps `x`.
+ *
+ * When each variant pins the property to its mapping value, TypeScript
+ * narrows the parameter in each `case` and the functions need no cast. A
+ * mapping that sends two values to one variant, or a variant that does not
+ * declare the property as a literal, has no such narrowing. Then the switch
+ * reads the property through `any` and compares its text.
+ */
+function emitVariantDispatcherBody(
+  dispatch: DiscriminatedBaseUnion,
+  domainName: string,
+  responseName: string,
+  shouldSkipSerialize: boolean,
+  shouldSkipDeserialize: boolean,
+  ctx: EmitterContext,
+): string[] {
+  const property = dispatch.discriminator.property;
+  const modelsByName = new Map(ctx.spec.models.map((model) => [model.name, model]));
+  const cases = Object.entries(dispatch.discriminator.mapping).map(([value, variant]) => {
+    const field = modelsByName.get(variant)?.fields.find((candidate) => candidate.name === property);
+    // The variant pins the property when it declares the mapping value as a literal.
+    const pin = field?.type.kind === 'literal' && String(field.type.value) === value ? field.type.value : undefined;
+    return {
+      value,
+      variant,
+      // The literal as the variant declares it: a boolean or a number has no quotes.
+      label: pin !== undefined && typeof pin !== 'string' ? String(pin) : tsStringLiteral(value),
+      domainKey: field && pin !== undefined ? fieldName(field.domainName ?? field.name) : undefined,
+    };
+  });
+  const wireKey = wireFieldName(property);
+  const domainKeys = new Set(cases.map((entry) => entry.domainKey));
+  const narrows = cases.length > 0 && cases.every((entry) => entry.domainKey !== undefined);
+  const domainKey = narrows && domainKeys.size === 1 ? cases[0].domainKey! : fieldName(property);
+
+  const lines: string[] = [];
+  const emit = (direction: 'deserialize' | 'serialize'): void => {
+    const deserialize = direction === 'deserialize';
+    const param = deserialize ? 'response' : 'model';
+    const [from, to] = deserialize ? [responseName, domainName] : [domainName, responseName];
+    const key = deserialize ? wireKey : domainKey;
+    const typed = narrows && (deserialize || domainKeys.size === 1);
+    const subject = typed ? `${param}${tsPropertyAccess(key)}` : `String((${param} as any)${tsPropertyAccess(key)})`;
+    const argument = typed ? param : `${param} as any`;
+    const convert = deserialize ? deserializeExpression : serializeExpression;
+    const unchanged = `return ${param} as unknown as ${to};`;
+
+    if (lines.length > 0) lines.push('');
+    lines.push(
+      `/** ${deserialize ? 'Deserializes' : 'Serializes'} the variant that \`${key}\` selects. A value with an unknown \`${key}\` stays as it is. */`,
+    );
+    lines.push(`export const ${direction}${domainName} = (`);
+    lines.push(`  ${param}: ${from},`);
+    lines.push(`): ${to} => {`);
+    lines.push(`  switch (${subject}) {`);
+    for (const entry of cases) {
+      const expr = convert({ kind: 'model', name: entry.variant }, argument, ctx);
+      lines.push(`    case ${typed ? entry.label : tsStringLiteral(entry.value)}:`);
+      // No helper for the variant: its wire shape and its domain shape are the same.
+      lines.push(expr === argument ? `      ${unchanged}` : `      return ${expr};`);
+    }
+    lines.push('    default:');
+    lines.push(`      ${unchanged}`);
+    lines.push('  }');
+    lines.push('};');
+  };
+
+  if (!shouldSkipDeserialize) emit('deserialize');
+  if (!shouldSkipSerialize) emit('serialize');
   return lines;
 }
 

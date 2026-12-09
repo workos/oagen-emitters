@@ -37,6 +37,8 @@ import {
   toPascalCase,
 } from './naming.js';
 import { withNodeOperationOverrides } from './node-overrides.js';
+import { lossyBasesOf, markVariantDispatchers } from './variant-dispatch.js';
+import type { LossyDiscriminatedBases } from '../shared/discriminated-base.js';
 import { isNodeOwnedService, nodeOptions } from './options.js';
 import { setInlineEnumUnions, setDomainNameResolver } from './type-map.js';
 import { groupByMount } from '../shared/resolved-ops.js';
@@ -765,7 +767,7 @@ function carryForwardManagedFiles(ctx: EmitterContext, surface: LiveSurface): Ge
  * is parity with the other flat-emit languages so every variant field is
  * at least reachable.
  */
-function enrichModelsForNode(models: Model[]): Model[] {
+function enrichModelsForNode(models: Model[], lossy: LossyDiscriminatedBases): Model[] {
   const enriched = enrichModelsFromSpec(models);
   const originalByName = new Map(models.map((m) => [m.name, m]));
   const restored = enriched.map((m) => {
@@ -781,7 +783,11 @@ function enrichModelsForNode(models: Model[]): Model[] {
   // `FirstVariant | SecondVariant`; collapse them to one flat superset
   // interface so callers see every variant field (organization_id on the user
   // owner) on a single type — parity with the other flat-emit languages.
-  return flattenDiscriminatedUnionFields(restored);
+  //
+  // A lossy discriminated base is not flattened: the fields of its variants
+  // have different types (`details`). It becomes a variant dispatcher after
+  // the enrichment, and a reference to it keeps its name.
+  return markVariantDispatchers(flattenDiscriminatedUnionFields(restored), lossy);
 }
 
 export const nodeEmitter: Emitter = {
@@ -790,16 +796,24 @@ export const nodeEmitter: Emitter = {
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
     const nodeCtx = withNodeOperationOverrides(ctx);
     const surface = getSurface(nodeCtx);
-    const enriched = enrichModelsForNode(models);
+    const lossy = lossyBasesOf(ctx);
+    const enriched = enrichModelsForNode(models, lossy);
     // Detect `allOf [base, oneOf [variant, …]]` schemas and hand them off
     // to the discriminated-models module. Leave the model in the standard
     // pipeline's input so its field-type deps stay reachable, but stash the
     // name set on ctx so models.ts skips emitting an interface/serializer —
     // the discriminated module owns those paths instead.
     const discPlans = planDiscriminatedModels(enriched, nodeCtx);
+    // The standard pipeline writes a variant dispatcher from the variant
+    // models of the IR. The discriminated-models module reads the raw spec and
+    // has variant interfaces of its own, which do not reach the models that
+    // only a variant refers to. Thus it gets no plan for a lossy base.
+    for (const name of lossy.keys()) discPlans.delete(name);
     const discriminatedNames = new Set(discPlans.keys());
     (nodeCtx as { _discriminatedModelNames?: Set<string> })._discriminatedModelNames = discriminatedNames;
-    setDiscriminatedModelNames(discriminatedNames);
+    // A variant dispatcher keeps its IR name too: the structural matcher must
+    // not give it the name of a baseline interface.
+    setDiscriminatedModelNames(new Set([...discriminatedNames, ...lossy.keys()]));
     const standardFiles = generateModelsAndSerializers(enriched, nodeCtx);
     const discFiles = generateDiscriminatedFiles(discPlans, nodeCtx);
     return applyLiveSurface([...standardFiles, ...discFiles], nodeCtx, surface);
@@ -855,8 +869,12 @@ export const nodeEmitter: Emitter = {
   generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
     const nodeCtx = withNodeOperationOverrides(ctx);
     const surface = getSurface(nodeCtx);
+    // The engine gives the IR models. The fixtures and the serializer tests
+    // must reach the variants of a variant dispatcher, as the models do.
+    const testModels = markVariantDispatchers(spec.models, lossyBasesOf(ctx));
+    const testSpec = testModels === spec.models ? spec : { ...spec, models: testModels };
     const testFiles = nodeOptions(nodeCtx).regenerateOwnedTests
-      ? applyLiveSurface(generateTestFiles(spec, nodeCtx), nodeCtx, surface)
+      ? applyLiveSurface(generateTestFiles(testSpec, nodeCtx), nodeCtx, surface)
       : [];
     const result = [...testFiles, ...carryForwardManagedFiles(nodeCtx, surface)];
 

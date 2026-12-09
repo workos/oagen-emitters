@@ -11,7 +11,7 @@ import type {
   GeneratedFile,
 } from '@workos/oagen';
 import { ID_PREFIXES } from './fixtures.js';
-import { tsStringLiteral } from './strings.js';
+import { tsPropertyName, tsStringLiteral } from './strings.js';
 import {
   fieldName,
   wireFieldName,
@@ -46,6 +46,7 @@ import {
 import { groupByMount, buildResolvedLookup, lookupResolved, isMountInScope } from '../shared/resolved-ops.js';
 import { isNodeOwnedService, nodeOptions, planOperationFor } from './options.js';
 import { isDeleteWithoutResponse } from '../shared/delete-response.js';
+import { variantDispatchOf } from './variant-dispatch.js';
 
 type BaselineMethod = {
   params: Array<{ name: string; type: string; optional?: boolean; passingStyle?: string }>;
@@ -1381,7 +1382,27 @@ function fallbackBodyArg(op: Operation, modelMap: Map<string, Model>): string {
  * serialize and deserialize functions, so all benefit from round-trip testing.
  */
 function modelNeedsRoundTripTest(model: Model): boolean {
-  return model.fields.length > 0;
+  // A variant dispatcher can have no field of its own, and it has a serializer.
+  return model.fields.length > 0 || variantDispatchOf(model) !== undefined;
+}
+
+/**
+ * The test that a variant dispatcher keeps a value whose discriminator the
+ * SDK does not know. No line for each other model.
+ */
+function unknownVariantTestLines(model: Model, domainName: string, fixtureName: string, wireName: string): string[] {
+  const dispatch = variantDispatchOf(model);
+  if (!dispatch) return [];
+  const key = wireFieldName(dispatch.discriminator.property);
+  let unknown = 'unknown';
+  while (unknown in dispatch.discriminator.mapping) unknown += '_';
+  return [
+    '',
+    `  it(${tsStringLiteral(`keeps a value with an unknown ${key}`)}, () => {`,
+    `    const fixture = { ...${fixtureName}, ${tsPropertyName(key)}: ${tsStringLiteral(unknown)} } as unknown as ${wireName};`,
+    `    expect(deserialize${domainName}(fixture)).toEqual(fixture);`,
+    '  });',
+  ];
 }
 
 function fixtureIsHandOwned(fixturePath: string, ctx: EmitterContext): boolean {
@@ -1518,6 +1539,7 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
         lines.push('    expect(deserialized).toBeDefined();');
         if (catchAllAssertion) lines.push(`    ${catchAllAssertion}`);
         lines.push('  });');
+        lines.push(...unknownVariantTestLines(model, domainName, fixtureName, wireName));
         lines.push('});');
       } else if (serializeOnlyModels.has(model.name)) {
         // Serialize-only test for request-body-only models without a deserializer.
@@ -1538,6 +1560,7 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
         lines.push(`    const reserialized = serialize${domainName}(deserialized);`);
         lines.push('    expect(reserialized).toEqual(expect.objectContaining(fixture));');
         lines.push('  });');
+        lines.push(...unknownVariantTestLines(model, domainName, fixtureName, wireName));
         lines.push('});');
       }
       lines.push('');

@@ -57,6 +57,7 @@ import {
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { collectWrapperResponseModels } from './wrappers.js';
 import { resolveResourceClassName } from './resources.js';
+import { unionAliasLines, variantDispatchOf, variantNames } from './variant-dispatch.js';
 
 // ---------------------------------------------------------------------------
 // Shared context
@@ -330,7 +331,12 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
     const isDedupCanonical = [...dedup.values()].includes(model.name);
     const domainName = resolveInterfaceName(model.name, ctx, isDedupCanonical ? { skipTypeAlias: true } : undefined);
     const responseName = wireInterfaceName(domainName);
-    const deps = collectFieldDependencies(model);
+    // A variant dispatcher is an alias for the union of its variants. Its file
+    // imports the variants, and not the types of the fields of the base object.
+    const dispatch = variantDispatchOf(model);
+    const deps = dispatch
+      ? { models: new Set(variantNames(dispatch)), enums: new Set<string>() }
+      : collectFieldDependencies(model);
     const lines: string[] = [];
 
     let modelTypeRefOpts = typeRefOpts;
@@ -532,7 +538,10 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
     if (model.description) {
       lines.push(...docComment(model.description));
     }
-    if (model.fields.length === 0) {
+    if (dispatch) {
+      const members = variantNames(dispatch).map((name) => resolveInterfaceName(name, ctx));
+      lines.push(...unionAliasLines(domainName, members));
+    } else if (model.fields.length === 0) {
       lines.push(`export type ${domainName}${typeParams} = object;`);
     } else {
       lines.push(`export interface ${domainName}${typeParams} {`);
@@ -616,7 +625,10 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
       // wire key: on the wire its entries are every key no named field
       // claims, so the wire interface carries them as an index signature.
       const catchAll = emittedCatchAllField(model);
-      if (model.fields.length === 0) {
+      if (dispatch) {
+        const members = variantNames(dispatch).map((name) => wireInterfaceName(resolveInterfaceName(name, ctx)));
+        lines.push(...unionAliasLines(responseName, members));
+      } else if (model.fields.length === 0) {
         lines.push(`export type ${responseName}${typeParams} = object;`);
       } else {
         lines.push(`export interface ${responseName}${typeParams} {`);
