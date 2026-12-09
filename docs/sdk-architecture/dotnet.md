@@ -156,6 +156,13 @@ for Newtonsoft.Json in `Client/Utilities/`.
   `CanWrite` is `false`, so the default serializer writes each property of the
   class of the variant.
 
+Each of the two converters returns `null` for a JSON `null`, before it loads
+the object. Newtonsoft.Json calls a converter for a `null` item of a list, for
+a `null` value of a dictionary and for a `null` response body. For a `null`
+property, it calls the converter only when the serializer does not ignore a
+null value. The settings of the SDK ignore a null value, and the default
+settings of Newtonsoft.Json do not.
+
 **Lossy discriminated bases.** A schema can be
 `allOf [base, { discriminator, oneOf }]` (`RadarDetectionEvidence`). Its IR
 model has the fields of the base only. The emitter finds these bases with

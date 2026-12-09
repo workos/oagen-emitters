@@ -110,6 +110,23 @@ function fixtureFileExistsAfterRun(modelName: string, ctx: EmitterContext): bool
   return fileExistsAfterRun(relPath, isModelInScope(modelName, ctx), ctx);
 }
 
+/**
+ * The first statements of `ReadJson` in a converter that loads a `JObject`.
+ *
+ * Newtonsoft.Json calls the converter for a JSON `null` also: for an item of a
+ * list, a value of a dictionary and a response body, and for a property when
+ * the serializer does not ignore a null value. `JObject.Load` throws for a
+ * null token. Thus the converter returns `null` first, and the value that is
+ * nullable in the spec (`RadarDetection.evidence`) stays `null`.
+ */
+const RETURN_NULL_FOR_NULL_TOKEN = [
+  '            if (reader.TokenType == JsonToken.Null)',
+  '            {',
+  '                return null;',
+  '            }',
+  '',
+];
+
 /** The models the .NET SDK emits, with the discriminator context they need. */
 export interface DotnetModels {
   models: Model[];
@@ -268,6 +285,7 @@ export const dotnetEmitter: Emitter = {
           '        public override object? ReadJson(Newtonsoft.Json.JsonReader reader, Type objectType, object? existingValue, Newtonsoft.Json.JsonSerializer serializer)',
         );
         lines.push('        {');
+        lines.push(...RETURN_NULL_FOR_NULL_TOKEN);
         lines.push('            var jObject = JObject.Load(reader);');
         lines.push(`            var discriminatorValue = jObject[${csLiteral(disc.property)}]?.ToString();`);
         lines.push('            switch (discriminatorValue)');
@@ -342,6 +360,7 @@ export const dotnetEmitter: Emitter = {
         '        public override object? ReadJson(Newtonsoft.Json.JsonReader reader, Type objectType, object? existingValue, Newtonsoft.Json.JsonSerializer serializer)',
       );
       lines.push('        {');
+      lines.push(...RETURN_NULL_FOR_NULL_TOKEN);
       lines.push('            var jObject = JObject.Load(reader);');
       lines.push(`            var discriminatorValue = jObject[${csLiteral(disc.property)}]?.ToString();`);
       lines.push('');
