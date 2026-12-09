@@ -30,6 +30,8 @@ import {
 } from '@workos/oagen/smoke';
 import type { CapturedExchange, SmokeResults, ExchangeProvenance, OperationWave } from '@workos/oagen/smoke';
 import type { Operation } from '@workos/oagen';
+import { planOperation } from '@workos/oagen';
+import { isDeleteWithoutResponse } from '../src/shared/delete-response.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -497,12 +499,14 @@ function generateGoCallBlock(
   lines.push(`\t// Call ${callIndex}: ${op.httpMethod.toUpperCase()} ${op.path}`);
   lines.push(`\tfmt.Fprintf(os.Stderr, "CALL_START:${callIndex}\\n")`);
 
-  // Determine return type: paginated returns Iterator, DELETE and void/redirect return just error
-  const isDelete = op.httpMethod === 'delete';
+  // Determine return type: paginated returns Iterator, void/redirect return
+  // just error. A DELETE returns just error too, unless the operation declares
+  // a response body: the SDK method then returns that model, as a GET does.
+  const deleteWithoutResponse = isDeleteWithoutResponse(planOperation(op));
   const isPaginated = !!op.pagination;
   const isVoidResponse =
     !isPaginated &&
-    !isDelete &&
+    !deleteWithoutResponse &&
     ((op.response.kind === 'primitive' && (op.response as any).type === 'unknown') ||
       (op.successResponses && op.successResponses.some((r: any) => r.statusCode >= 300 && r.statusCode < 400)));
 
@@ -515,7 +519,7 @@ function generateGoCallBlock(
     lines.push('\t} else {');
     lines.push(`\t\tfmt.Fprintf(os.Stderr, "CALL_OK:${callIndex}:\\n")`);
     lines.push('\t}');
-  } else if (isDelete || isVoidResponse) {
+  } else if (deleteWithoutResponse || isVoidResponse) {
     lines.push(`\terr${callIndex} := client.${serviceProp}().${method}(${args.join(', ')})`);
     lines.push(`\tif err${callIndex} != nil {`);
     lines.push(`\t\tfmt.Fprintf(os.Stderr, "CALL_ERROR:${callIndex}:%s\\n", err${callIndex}.Error())`);
@@ -687,7 +691,8 @@ async function main(): Promise<void> {
 
       for (const call of plannedCalls) {
         servicePackages.add(goServicePackageName(call.resolution.service));
-        if (call.op.httpMethod !== 'delete') needsJson = true;
+        // A DELETE that returns a model prints it as JSON, as the other calls do.
+        if (!isDeleteWithoutResponse(planOperation(call.op))) needsJson = true;
         if (call.op.requestBody || call.op.pagination) needsServicePkg = true;
       }
 

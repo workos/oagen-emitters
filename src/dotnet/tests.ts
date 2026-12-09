@@ -32,6 +32,7 @@ import {
   groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import { bearerOverrideScheme } from '../shared/security.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 /**
  * Generate C# test files and JSON fixtures.
@@ -116,7 +117,9 @@ function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContex
     const plan = planOperation(op);
     const method = resolveCsMethodName(op, resolvedName, ctx);
     const isPaginated = plan.isPaginated;
-    const isDelete = plan.isDelete;
+    // A DELETE operation that declares a response body gets the test of a
+    // model response: it serves the fixture and asserts the result.
+    const deleteWithoutResponse = isDeleteWithoutResponse(plan);
     const resolvedOp = lookupResolved(op, resolvedLookupForTests);
     const isUrlBuilder = resolvedOp?.urlBuilder ?? false;
     const isUnionSplit = (resolvedOp?.wrappers?.length ?? 0) > 0;
@@ -206,7 +209,7 @@ function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContex
         lines.push('            Assert.Empty(result.Data);');
         lines.push('        }');
       }
-    } else if (isDelete) {
+    } else if (deleteWithoutResponse) {
       lines.push('');
       lines.push('        [Fact]');
       lines.push(`        public async Task ${testName}()`);
@@ -487,15 +490,9 @@ function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContex
     lines.push(
       `            this.httpMock.MockResponseForAnyRequest(HttpStatusCode.Unauthorized, "{\\"code\\":\\"unauthorized\\",\\"message\\":\\"Unauthorized\\"}");`,
     );
-    if (plan.isPaginated || plan.isDelete || !plan.responseModelName) {
-      lines.push(
-        `            await Assert.ThrowsAsync<AuthenticationException>(() => this.service.${method}(${callArgs}));`,
-      );
-    } else {
-      lines.push(
-        `            await Assert.ThrowsAsync<AuthenticationException>(() => this.service.${method}(${callArgs}));`,
-      );
-    }
+    lines.push(
+      `            await Assert.ThrowsAsync<AuthenticationException>(() => this.service.${method}(${callArgs}));`,
+    );
     lines.push('        }');
 
     // 404
@@ -615,7 +612,9 @@ function buildRequestShapeSeed(op: Operation, plan: any, ctx: EmitterContext, mo
   const bodySeeds: Array<{ wire: string; prop: string; value: string }> = [];
   const querySeeds: Array<{ wire: string; prop: string; value: string }> = [];
 
-  const hasBody = plan.hasBody && op.requestBody;
+  // The .NET client sends the options of a DELETE in the query string and
+  // sends no content, so a DELETE has no request body to assert on.
+  const hasBody = plan.hasBody && op.requestBody && !plan.isDelete;
   if (hasBody && op.requestBody?.kind === 'model') {
     const bodyModel = ctx.spec.models.find((m) => op.requestBody?.kind === 'model' && m.name === op.requestBody.name);
     if (bodyModel) {

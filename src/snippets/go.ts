@@ -29,6 +29,7 @@ import {
   groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 const INDENT = '\t';
 const SDK_IMPORT = 'github.com/workos/workos-go/v10';
@@ -122,7 +123,7 @@ function renderOperationCall(resolved: ResolvedOperation, ctx: EmitterContext, e
 
   let returns: ReturnShape;
   if (plan.isPaginated && op.pagination) returns = 'iterator';
-  else if (plan.isDelete) returns = 'error';
+  else if (isDeleteWithoutResponse(plan)) returns = 'error';
   else if (plan.responseModelName) returns = 'value';
   else returns = 'error';
 

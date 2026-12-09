@@ -16,6 +16,7 @@ import { mapTypeRef } from './type-map.js';
 import { goStringLiteral } from './strings.js';
 import { catchAllFixtureKey } from '../shared/model-utils.js';
 import { scopedMountGroups, buildResolvedLookup, lookupResolved, buildHiddenParams } from '../shared/resolved-ops.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -174,7 +175,9 @@ function generateServiceTest(
     const plan = planOperation(op);
     const method = resolveGoMethodName(op, resolvedName, ctx);
     const isPaginated = plan.isPaginated;
-    const isDelete = plan.isDelete;
+    // A DELETE operation that declares a response body gets the success test
+    // of a model response: it serves the fixture and asserts the result.
+    const deleteWithoutResponse = isDeleteWithoutResponse(plan);
 
     // Skip duplicate method names (same dedup as resources.ts)
     if (emittedTestMethods.has(method)) continue;
@@ -301,7 +304,7 @@ function generateServiceTest(
       lines.push('\trequire.NoError(t, iter.Err())');
       lines.push('}');
       lines.push('');
-    } else if (isDelete) {
+    } else if (deleteWithoutResponse) {
       // Delete test
       const expectedPath = buildExpectedPath(op);
       lines.push(`func ${testName}(t *testing.T) {`);
@@ -485,7 +488,7 @@ function generateServiceTest(
       lines.push(`\titer := client.${accessorName}().${method}(${callArgs})`);
       lines.push('\trequire.False(t, iter.Next())');
       lines.push(`\trequire.IsType(t, &${ctx.namespace}.AuthenticationError{}, iter.Err())`);
-    } else if (plan.isDelete || !plan.responseModelName) {
+    } else if (isDeleteWithoutResponse(plan) || !plan.responseModelName) {
       lines.push(`\terr := client.${accessorName}().${method}(${callArgs})`);
       lines.push(`\trequire.IsType(t, &${ctx.namespace}.AuthenticationError{}, err)`);
     } else {
@@ -510,7 +513,7 @@ function generateServiceTest(
       lines.push(`\titer := client.${accessorName}().${method}(${callArgs})`);
       lines.push('\trequire.False(t, iter.Next())');
       lines.push(`\trequire.IsType(t, &${ctx.namespace}.NotFoundError{}, iter.Err())`);
-    } else if (plan.isDelete || !plan.responseModelName) {
+    } else if (isDeleteWithoutResponse(plan) || !plan.responseModelName) {
       lines.push(`\terr := client.${accessorName}().${method}(${callArgs})`);
       lines.push(`\trequire.IsType(t, &${ctx.namespace}.NotFoundError{}, err)`);
     } else {
@@ -535,7 +538,7 @@ function generateServiceTest(
       lines.push(`\titer := client.${accessorName}().${method}(${callArgs})`);
       lines.push('\trequire.False(t, iter.Next())');
       lines.push(`\trequire.IsType(t, &${ctx.namespace}.UnprocessableEntityError{}, iter.Err())`);
-    } else if (plan.isDelete || !plan.responseModelName) {
+    } else if (isDeleteWithoutResponse(plan) || !plan.responseModelName) {
       lines.push(`\terr := client.${accessorName}().${method}(${callArgs})`);
       lines.push(`\trequire.IsType(t, &${ctx.namespace}.UnprocessableEntityError{}, err)`);
     } else {

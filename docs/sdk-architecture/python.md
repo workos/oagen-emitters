@@ -276,7 +276,7 @@ Key patterns:
 - List methods return `SyncPage[T]` with pagination params
 - Create/update methods: build body dict, POST, return deserialized model
 - Get methods: GET with path interpolation via f-string, return deserialized model
-- Delete methods: return `None`
+- Delete methods: return `None`, or the deserialized model when the operation declares a response body
 - Idempotent POSTs: `idempotency_key` as standalone keyword parameter
 - Every method takes optional `request_options` as the last parameter
 - Google-style docstrings
