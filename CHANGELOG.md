@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.28.0](https://github.com/workos/oagen-emitters/compare/v0.27.1...v0.28.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* return the response body of a DELETE operation that declares one ([#350](https://github.com/workos/oagen-emitters/issues/350))
+* **go:** send an explicit empty list or map in a request body ([#346](https://github.com/workos/oagen-emitters/issues/346))
+
+### Bug Fixes
+
+* **go:** send an explicit empty list or map in a request body ([#346](https://github.com/workos/oagen-emitters/issues/346)) ([3ba239b](https://github.com/workos/oagen-emitters/commit/3ba239b246b3a8866c720537429b7b3f52629267))
+* keep the published constructor order when the spec adds a field ([#347](https://github.com/workos/oagen-emitters/issues/347)) ([5d7f00b](https://github.com/workos/oagen-emitters/commit/5d7f00b17924aff906fa322201c77906f9b795a1))
+* read and write the catch-all map field at the top level in each emitter ([#349](https://github.com/workos/oagen-emitters/issues/349)) ([b1a2735](https://github.com/workos/oagen-emitters/commit/b1a2735750fffa1c4cf7787cf8279c5df83af9d2))
+* return the response body of a DELETE operation that declares one ([#350](https://github.com/workos/oagen-emitters/issues/350)) ([7d0fa54](https://github.com/workos/oagen-emitters/commit/7d0fa546aa104cafa2f3cbb398eae8c6a83b720e))
+
 ## [0.27.1](https://github.com/workos/oagen-emitters/compare/v0.27.0...v0.27.1) (2026-12-08)
 
 
