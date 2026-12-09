@@ -12,7 +12,7 @@ import type {
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { generateModels, primeModelAliases, type DiscriminatorContext } from './models.js';
+import { discriminatedFamily, generateModels, primeModelAliases, type DiscriminatorContext } from './models.js';
 import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
 import { generateEnums, primeEnumAliases } from './enums.js';
 import { generateResources } from './resources.js';
@@ -230,6 +230,25 @@ export function prepareDotnetModels(models: Model[]): DotnetModels {
   return restoreDiscriminatedBases(models, enrichModelsFromSpec(models), findLossyDiscriminatedBases(models));
 }
 
+/**
+ * Publish the model aliases for an entry point that writes no model: the
+ * resources and the tests. `enriched` is `enrichModelsFromSpec(c.spec.models)`.
+ *
+ * The models of the discriminated families stay out of the aliases, as in
+ * `generateModels` (see `discriminatedFamily`). Thus a service and a test name
+ * the class that the models have. The function returns the models as the SDK
+ * emits them.
+ */
+function primeSpecModelAliases(c: EmitterContext, enriched: Model[]): DotnetModels {
+  const prepared = restoreDiscriminatedBases(c.spec.models, enriched, findLossyDiscriminatedBases(c.spec.models));
+  primeModelAliases(
+    enriched,
+    collectErrorOnlyModelNames({ services: c.spec.services, models: enriched }),
+    discriminatedFamily(prepared.discCtx),
+  );
+  return prepared;
+}
+
 export const dotnetEmitter: Emitter = {
   language: 'dotnet',
 
@@ -425,10 +444,7 @@ export const dotnetEmitter: Emitter = {
     const synEnums = getSyntheticEnums();
     primeEnumAliases(synEnums.length > 0 ? [...c.spec.enums, ...synEnums] : c.spec.enums);
     const enrichedForAliases = enrichModelsFromSpec(c.spec.models);
-    primeModelAliases(
-      enrichedForAliases,
-      collectErrorOnlyModelNames({ services: c.spec.services, models: enrichedForAliases }),
-    );
+    primeSpecModelAliases(c, enrichedForAliases);
     const files = generateResources(services, c);
 
     // Also generate wrapper options classes
@@ -482,15 +498,7 @@ export const dotnetEmitter: Emitter = {
     const synEnumsForTests = getSyntheticEnums();
     primeEnumAliases(synEnumsForTests.length > 0 ? [...spec.enums, ...synEnumsForTests] : spec.enums);
     const enrichedForAliases = enrichModelsFromSpec(c.spec.models);
-    primeModelAliases(
-      enrichedForAliases,
-      collectErrorOnlyModelNames({ services: c.spec.services, models: enrichedForAliases }),
-    );
-    const { variantBases } = restoreDiscriminatedBases(
-      c.spec.models,
-      enrichedForAliases,
-      findLossyDiscriminatedBases(c.spec.models),
-    );
+    const { variantBases } = primeSpecModelAliases(c, enrichedForAliases);
     const files = generateTests(spec, c, {
       variantBases,
       variantIsTestable: (name) => variantFileExistsAfterRun(name, c) && fixtureFileExistsAfterRun(name, c),

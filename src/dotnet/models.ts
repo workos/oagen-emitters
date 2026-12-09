@@ -67,6 +67,21 @@ export interface DiscriminatorContext {
 }
 
 /**
+ * The models of the discriminated families: each base that has a converter,
+ * and each of its variants.
+ *
+ * The converter of a base names the class of the base and the class of each
+ * variant (`new <Variant>()`), and each variant class extends the base class.
+ * Thus each of these models must have its own class. A step that writes no
+ * class for a model (the deduplication in `primeModelAliases`, the skip of a
+ * model that is a request body only) must leave these models out. If not, the
+ * converter names a class that the SDK does not have (CS0246).
+ */
+export function discriminatedFamily(discCtx: DiscriminatorContext | undefined): Set<string> {
+  return new Set(discCtx ? [...discCtx.discriminatorBases, ...discCtx.variantToBase.keys()] : []);
+}
+
+/**
  * Generate C# model classes from IR Models.
  * Each model becomes a separate .cs file under Services/{mount}/Entities/.
  * For initial generation, all models go into a flat Entities/ directory.
@@ -94,7 +109,8 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
   // but is the canonical for a field-referenced alias (e.g. `SlimRole`)
   // would be wrongly classified as body-only and skipped from emission,
   // leaving every alias-rewritten field reference dangling.
-  primeModelAliases(models, collectErrorOnlyModelNames({ services: ctx.spec.services, models }));
+  const family = discriminatedFamily(discCtx);
+  primeModelAliases(models, collectErrorOnlyModelNames({ services: ctx.spec.services, models }), family);
 
   // Models that are referenced ONLY as an operation request body (not by any
   // response, field, or other operation type) are dead surface in .NET because
@@ -145,7 +161,9 @@ export function generateModels(models: Model[], ctx: EmitterContext, discCtx?: D
 
   for (const model of models) {
     if (skipAsListWrapper(model) || skipAsListMetadata(model)) continue;
-    if (requestBodyOnlyNames.has(model.name)) continue;
+    // The converter of a discriminated base names the class of each variant,
+    // so a variant that is a request body only still gets its class.
+    if (requestBodyOnlyNames.has(model.name) && !family.has(model.name)) continue;
 
     const csClassName = modelClassName(model.name);
 
@@ -561,9 +579,20 @@ export function singleValueConstInitializer(ref: TypeRef, enumConstByName: Map<s
  * Compute and publish the model alias map. Safe to call multiple times
  * (idempotent for a given set of models). Must be invoked before any emitter
  * phase that calls `mapTypeRef` with model references.
+ *
+ * `family` has the models of the discriminated families (see
+ * `discriminatedFamily`). Such a model is never an alias, and no model is an
+ * alias of it. An alias has no class, but the converter of the family names
+ * the class. And a reference to a model with the same fields must not get the
+ * base class and the converter of the family. Each entry point must give the
+ * same set, so that each one gets the same map.
  */
-export function primeModelAliases(models: Model[], errorOnly: ReadonlySet<string> = new Set()): void {
-  const eligibleModels = models.filter((m) => !isListWrapperModel(m) && !isListMetadataModel(m));
+export function primeModelAliases(
+  models: Model[],
+  errorOnly: ReadonlySet<string> = new Set(),
+  family: ReadonlySet<string> = new Set(),
+): void {
+  const eligibleModels = models.filter((m) => !isListWrapperModel(m) && !isListMetadataModel(m) && !family.has(m.name));
   const aliasOf = new Map<string, string>();
   while (true) {
     const hashGroups = new Map<string, string[]>();

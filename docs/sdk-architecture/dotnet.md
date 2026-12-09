@@ -163,6 +163,17 @@ property, it calls the converter only when the serializer does not ignore a
 null value. The settings of the SDK ignore a null value, and the default
 settings of Newtonsoft.Json do not.
 
+The converter of a discriminated model names the class of the base and the
+class of each variant. Thus the emitter always writes a class for each model
+of such a family:
+
+- The models of a family stay out of the model deduplication
+  (`primeModelAliases`). A model with the same fields as a base or a variant
+  keeps its own class, and a reference to it keeps its type.
+- A variant that is a request body only still gets its class. Each other model
+  that is a request body only has no class, because the options class of the
+  operation has its fields.
+
 **Lossy discriminated bases.** A schema can be
 `allOf [base, { discriminator, oneOf }]` (`RadarDetectionEvidence`). Its IR
 model has the fields of the base only. The emitter finds these bases with
