@@ -1,8 +1,31 @@
 import { describe, it, expect } from 'vitest';
 import type { EmitterContext } from '@workos/oagen';
-import { fileName, moduleName, nsPascal } from '../../src/elixir/naming.js';
+import { fieldName, fileName, moduleName, nsPascal, paramKey, varName } from '../../src/elixir/naming.js';
 
 const ctxFor = (namespacePascal: string) => ({ namespace: 'workos', namespacePascal }) as EmitterContext;
+
+describe('elixir request params keys', () => {
+  it('keeps a reserved word, because the runtime sends the key as it is', () => {
+    expect(paramKey('after')).toBe('after');
+    expect(paramKey('end')).toBe('end');
+    expect(paramKey('organization_id')).toBe('organization_id');
+  });
+
+  it('keeps the casing of the wire name', () => {
+    expect(paramKey('organizationId')).toBe('organizationId');
+  });
+
+  it('quotes a name that is not a plain atom', () => {
+    expect(paramKey('filter[name]')).toBe('"filter[name]"');
+    expect(paramKey('x-request-id')).toBe('"x-request-id"');
+    expect(paramKey('Limit')).toBe('"Limit"');
+  });
+
+  it('leaves the reserved-word guard on variables and struct fields', () => {
+    expect(varName('after')).toBe('after_');
+    expect(fieldName('after')).toBe('after_');
+  });
+});
 
 describe('elixir acronym casing (oagen-emitters#207)', () => {
   it('takes the acronyms from the shared set', () => {
