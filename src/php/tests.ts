@@ -39,6 +39,7 @@ import {
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { buildParamNames, isRedirectEndpoint, deriveVariantFieldName } from './resources.js';
 import { baselineMethodParams, matchBaselineParams } from '../shared/baseline-params.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 // Deterministic date-time seed shared by generated call args and request-body
 // assertions so the two stay in sync. TEST_DATE_TIME_WIRE is the form the
@@ -168,7 +169,7 @@ function generateMountGroupTest(
 
     const expectedPath = buildExpectedPath(op, ctx);
 
-    if (plan.isDelete) {
+    if (isDeleteWithoutResponse(plan)) {
       lines.push("        $client = $this->createMockClient([['status' => 204]]);");
       lines.push(`        $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { hidden, baseline })});`);
       // Request assertions
@@ -233,8 +234,10 @@ function generateMountGroupTest(
       lines.push('        $request = $this->getLastRequest();');
       lines.push(`        $this->assertSame('${op.httpMethod.toUpperCase()}', $request->getMethod());`);
       lines.push(`        $this->assertStringEndsWith('${expectedPath}', $request->getUri()->getPath());`);
-      // Body assertions for POST/PUT/PATCH
-      if (plan.hasBody && ['post', 'put', 'patch'].includes(op.httpMethod.toLowerCase())) {
+      // Body assertions for POST/PUT/PATCH, and for a DELETE that sends a
+      // body and returns a model (the 204 branch above asserts the body of a
+      // DELETE that returns nothing).
+      if (plan.hasBody && (plan.isDelete || ['post', 'put', 'patch'].includes(op.httpMethod.toLowerCase()))) {
         emitBodyAssertions(lines, op, ctx, hidden, baseline);
       }
     } else {

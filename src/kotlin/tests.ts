@@ -440,9 +440,10 @@ function buildOperationTest(
 
   const minimalBody = buildResponseBody(plan2, ctx);
 
-  // Void/delete methods don't need a response class or body — they succeed
-  // when the call completes without throwing. We can emit a happy-path test
-  // as long as we were able to synthesize all required arguments.
+  // A method with no response model (most DELETE operations) needs no
+  // response class or body: it succeeds when the call completes without
+  // throwing. We can emit a happy-path test as long as we were able to
+  // synthesize all required arguments.
   const isVoidMethod = responseClass === null;
   const canEmitHappyPath = isVoidMethod || (responseClass !== null && minimalBody !== null);
 
@@ -863,7 +864,10 @@ function emitHappyPathTest(lines: string[], t: OpTest): void {
   const testLabel = isVoid ? `${t.method} completes without throwing` : `${t.method} returns a typed response`;
   lines.push(`  fun \`${testLabel}\`() {`);
 
-  // Void/delete methods don't return a body — stub with 200 and empty body.
+  // A method with no response model has no body to read: its stub has no
+  // body, and answers 204 to a DELETE. `isVoid` comes first. A DELETE that
+  // declares a response model is not void: its stub answers 200 with that
+  // model, as the stub of each other verb does.
   const statusCode = isVoid ? (t.httpMethod === 'delete' ? 204 : 200) : 200;
   if (isVoid) {
     lines.push(

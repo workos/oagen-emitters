@@ -25,7 +25,12 @@ import {
   toPascalCase,
 } from './naming.js';
 import { generateFixtures } from './fixtures.js';
-import { resolveResourceClassName, resolveResourceDir, ignoredResourceMethodNames } from './resources.js';
+import {
+  assertDeleteResponseIsSupported,
+  resolveResourceClassName,
+  resolveResourceDir,
+  ignoredResourceMethodNames,
+} from './resources.js';
 import {
   assignModelsToServices,
   createServiceDirResolver,
@@ -39,6 +44,7 @@ import {
 } from './utils.js';
 import { groupByMount, buildResolvedLookup, lookupResolved, isMountInScope } from '../shared/resolved-ops.js';
 import { isNodeOwnedService, nodeOptions, planOperationFor } from './options.js';
+import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 type BaselineMethod = {
   params: Array<{ name: string; type: string; optional?: boolean; passingStyle?: string }>;
@@ -358,13 +364,16 @@ function generateServiceTest(
   lines.push('  beforeEach(() => fetch.resetMocks());');
 
   for (const { op, plan, method } of plans) {
+    assertDeleteResponseIsSupported(op, plan);
     const existingMethod = optionsMethodFor(service, method, op, plan, ctx);
     lines.push('');
     lines.push(`  describe('${method}', () => {`);
 
     if (plan.isPaginated) {
       renderPaginatedTest(lines, op, plan, method, serviceProp, modelMap, ctx, entityHelperNames, existingMethod);
-    } else if (plan.isDelete) {
+    } else if (isDeleteWithoutResponse(plan)) {
+      // A DELETE that declares a response model takes the `renderGetTest`
+      // branch below: its test serves the fixture and asserts the returned model.
       renderDeleteTest(lines, op, plan, method, serviceProp, modelMap, ctx, existingMethod);
     } else if (plan.hasBody && plan.responseModelName) {
       renderBodyTest(lines, op, plan, method, serviceProp, modelMap, ctx, entityHelperNames, existingMethod);

@@ -759,9 +759,10 @@ function renderMethod(
     } else if (plan.responseModelName) {
       const responseClass = className(plan.responseModelName);
       lines.push(`    return workos.baseClient.request(config, ${responseClass}::class.java)`);
-    } else if (plan.isDelete || !plan.isModelResponse) {
-      lines.push(`    workos.baseClient.requestVoid(config)`);
     } else {
+      // No response model: the method returns nothing, whatever its HTTP
+      // method is. A DELETE that declares a response model has
+      // `plan.responseModelName` and takes one of the two branches above.
       lines.push(`    workos.baseClient.requestVoid(config)`);
     }
   }
