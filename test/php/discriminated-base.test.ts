@@ -406,9 +406,26 @@ echo json_encode([
     });
 
     it('imports the class of each variant and of the base', () => {
+      // `getEvidence` returns the union itself, so this service has each import
+      // also without the array response. The next test has the array only.
       for (const name of ['BotDetection', 'RepeatSignUp', 'Evidence', 'Detection']) {
         expect(radar).toContain(`use WorkOS\\Resource\\${name};`);
       }
+    });
+
+    it('imports the same classes in a service whose only operation returns an array of the base', () => {
+      // `planOperation` gives an array of a union no response model. The `match`
+      // of each item names the classes all the same, so the service imports them.
+      const listHistory = services[0]!.operations[2]!;
+      const historyOnly: Service[] = [{ name: 'History', operations: [listHistory] }];
+      const ctx = makeCtx(makeSpec({ models, services: historyOnly }));
+      const history = content(phpEmitter.generateResources(historyOnly, ctx), 'lib/Service/History.php');
+      expect(history).toContain(`        return array_map(fn ($item) => ${evidenceMatch('$item')}, $response);`);
+      expect(history.match(/^use WorkOS\\Resource\\\w+;$/gm)).toEqual([
+        'use WorkOS\\Resource\\BotDetection;',
+        'use WorkOS\\Resource\\Evidence;',
+        'use WorkOS\\Resource\\RepeatSignUp;',
+      ]);
     });
 
     it('gives the page of a list the raw items: the runtime decodes a page with one class', () => {
@@ -618,6 +635,22 @@ describe('php: a discriminated union that is not a lossy base', () => {
       type: 'organization',
       id: '01234',
     });
+  });
+
+  it('imports the class of each variant for an array of a union that the IR has', () => {
+    const owners = makeOp({
+      name: 'listOwners',
+      path: '/radar/owners',
+      response: { kind: 'array', items: apiKey.fields[1]!.type },
+    });
+    const ownersOnly: Service[] = [{ name: 'Owners', operations: [owners] }];
+    const ctx = makeCtx(makeSpec({ models, services: ownersOnly }));
+    const service = content(phpEmitter.generateResources(ownersOnly, ctx), 'lib/Service/Owners.php');
+    expect(service).toContain("'organization' => OrganizationOwner::fromArray($item)");
+    expect(service.match(/^use WorkOS\\Resource\\\w+;$/gm)).toEqual([
+      'use WorkOS\\Resource\\OrganizationOwner;',
+      'use WorkOS\\Resource\\UserOwner;',
+    ]);
   });
 
   it('gives the same output as the generators with no rewrite', () => {

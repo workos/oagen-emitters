@@ -956,10 +956,14 @@ function collectImports(
   for (const op of service.operations) {
     const plan = planOperation(op);
     const resolved = resolvedLookup ? lookupResolved(op, resolvedLookup) : undefined;
-    if (plan.responseModelName && !plan.isPaginated && !isRedirectEndpoint(op, resolved)) {
+    // The method decodes its response in these cases only (see `emitResponseReturn`).
+    if (!plan.isPaginated && !isRedirectEndpoint(op, resolved) && !isDeleteWithoutResponse(plan)) {
       // The `match` of a dispatched union names the class of each variant.
+      // Read the union first: `plan.responseModelName` is the first variant of
+      // a union, and it is not set for an array whose items are a union.
       const union = unionResponse(op);
-      for (const name of union?.modelNames ?? [plan.responseModelName]) {
+      const names = union?.modelNames ?? (plan.responseModelName ? [plan.responseModelName] : []);
+      for (const name of names) {
         imports.add(`${ns}\\Resource\\${className(name)}`);
       }
     }
