@@ -668,6 +668,143 @@ describe('php: a discriminated union that is not a lossy base', () => {
   });
 });
 
+describe('php: a response of a dispatched union that can be null', () => {
+  // `HttpClient::request` returns `?array`, and `fromArray` takes an `array`.
+  // Thus the method must not give a `null` to the `match` of the union: the
+  // default arm calls `fromArray(null)`, which is a `TypeError`.
+  const nullable = (inner: TypeRef): TypeRef => ({ kind: 'nullable', inner });
+  const latestServices: Service[] = [
+    {
+      name: 'Latest',
+      operations: [
+        makeOp({ name: 'getLatestEvidence', path: '/radar/latest_evidence', response: nullable(ref('Evidence')) }),
+        makeOp({
+          name: 'listHistory',
+          path: '/radar/history',
+          response: { kind: 'array', items: nullable(ref('Evidence')) },
+        }),
+        makeOp({ name: 'getOwner', path: '/radar/owner', response: nullable(apiKey.fields[1]!.type) }),
+      ],
+    },
+  ];
+  const ctx = makeCtx(makeSpec({ models, services: latestServices }));
+  const latest = content(phpEmitter.generateResources(latestServices, ctx), 'lib/Service/Latest.php');
+  const OWNER_TYPE = '\\WorkOS\\Resource\\OrganizationOwner|\\WorkOS\\Resource\\UserOwner';
+
+  it('adds null to the return type of a response that can be null', () => {
+    expect(latest).toContain(`    ): ${EVIDENCE_DOC_TYPE}|null {`);
+    expect(latest).toContain(`     * @return ${EVIDENCE_DOC_TYPE}|null`);
+    // A union that the IR has gets the same treatment.
+    expect(latest).toContain(`    ): ${OWNER_TYPE}|null {`);
+  });
+
+  it('returns null for a null response, before the match reads the response', () => {
+    expect(latest).toContain(`        return $response !== null ? ${evidenceMatch('$response')} : null;`);
+    expect(latest).toContain("        return $response !== null ? match ($response['type'] ?? null) {");
+  });
+
+  it('keeps a null item of an array response, as the decode of an array field does', () => {
+    expect(latest).toContain(
+      `        return array_map(fn ($item) => $item !== null ? ${evidenceMatch('$item')} : null, $response);`,
+    );
+    // The same guard as for an array field of a model.
+    const nullableHistory: Model = {
+      name: 'Timeline',
+      fields: [{ name: 'history', type: { kind: 'array', items: nullable(ref('Evidence')) }, required: true }],
+    };
+    const withTimeline = [...models, nullableHistory];
+    const timeline = content(
+      phpEmitter.generateModels(withTimeline, makeCtx(makeSpec({ models: withTimeline, services }))),
+      'lib/Resource/Timeline.php',
+    );
+    expect(timeline).toContain(
+      `array_map(fn ($item) => $item !== null ? ${evidenceMatch('$item')} : null, $data['history'])`,
+    );
+  });
+
+  it('gives no guard and no null type to a response that cannot be null', () => {
+    const radar = content(emit().resources, 'lib/Service/Radar.php');
+    expect(radar).toContain(`    ): ${EVIDENCE_DOC_TYPE} {`);
+    expect(radar).toContain(`        return ${evidenceMatch('$response')};`);
+    expect(radar).toContain(`        return array_map(fn ($item) => ${evidenceMatch('$item')}, $response);`);
+    expect(radar).not.toContain('$response !== null');
+    expect(radar).not.toContain('$item !== null');
+  });
+
+  it('gives a wrapper method the same return type and the same guard', () => {
+    const operation = rewrittenOperation(latestServices[0]!.operations[0]!, ctx);
+    const lines = generateWrapperMethods(
+      {
+        operation,
+        service: latestServices[0]!,
+        methodName: 'get_latest_evidence',
+        mountOn: 'Latest',
+        defaults: {},
+        inferFromClient: [],
+        urlBuilder: false,
+        wrappers: [
+          { name: 'get_latest', targetVariant: 'Evidence', exposedParams: [], defaults: {}, inferFromClient: [] },
+        ],
+      } as unknown as ResolvedOperation,
+      ctx,
+    ).join('\n');
+    expect(lines).toContain(`    ): ${EVIDENCE_DOC_TYPE}|null {`);
+    expect(lines).toContain(`     * @return ${EVIDENCE_DOC_TYPE}|null`);
+    expect(lines).toContain(`        return $response !== null ? ${evidenceMatch('$response')} : null;`);
+  });
+
+  it.skipIf(!hasPhp)('returns null, and the class of the variant, in PHP', () => {
+    // A stand-in for the client of the SDK: `request` has the same return
+    // type, and gives the next body of the list.
+    const program = `<?php
+declare(strict_types=1);
+namespace WorkOS;
+class RequestOptions {}
+class HttpClient {
+    public function __construct(private array $bodies) {}
+    public function request(string $method, string $path, ?array $query = null, ?array $body = null, ?RequestOptions $options = null): ?array {
+        return array_shift($this->bodies);
+    }
+}
+${generateRuntime(ctx)
+  .map((f) => f.content)
+  .join('\n')}
+${phpEmitter
+  .generateModels(models, ctx)
+  .map((f) => f.content)
+  .join('\n')}
+${latest}
+namespace WorkOS;
+use WorkOS\\Service\\Latest;
+$bot = ['summary' => 'bot', 'control' => 'bot_detection', 'details' => ['score' => 7]];
+$unknown = ['summary' => 'new', 'control' => 'new_control'];
+$name = fn ($value) => $value === null ? null : $value::class;
+$latest = new Latest(new HttpClient([null, $bot, $unknown, [null, $bot, null], [], null, ['type' => 'user', 'id' => 'u1']]));
+echo json_encode([
+    'nullResponse' => $name($latest->getLatestEvidence()),
+    'botResponse' => $name($latest->getLatestEvidence()),
+    'unknownResponse' => $name($latest->getLatestEvidence()),
+    'items' => array_map($name, $latest->listHistory()),
+    'noItems' => $latest->listHistory(),
+    'nullOwner' => $name($latest->getOwner()),
+    'userOwner' => $name($latest->getOwner()),
+], JSON_THROW_ON_ERROR);
+`;
+    const run = spawnSync('php', ['-n'], { input: program, encoding: 'utf8', timeout: 15000 });
+    expect(run.stderr).toBe('');
+    expect(run.status, run.stdout || run.stderr).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({
+      nullResponse: null,
+      botResponse: 'WorkOS\\Resource\\BotDetection',
+      unknownResponse: 'WorkOS\\Resource\\Evidence',
+      items: [null, 'WorkOS\\Resource\\BotDetection', null],
+      noItems: [],
+      nullOwner: null,
+      userOwner: 'WorkOS\\Resource\\UserOwner',
+    });
+  });
+});
+
 describe('php/type-map: a union that can be null', () => {
   const union: TypeRef = { kind: 'union', compositionKind: 'oneOf', variants: [ref('Foo'), ref('Bar')] };
 

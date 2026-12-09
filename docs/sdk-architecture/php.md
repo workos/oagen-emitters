@@ -115,6 +115,15 @@ owner: match ($data['owner']['type'] ?? null) { 'a' => A::fromArray($data['owner
 ```
 
 - A union that can be null has the type `A|B|null`. PHP does not accept `?A|B`.
+- A value that can be null does not go to the `match`. A property has
+  `isset(...) ? match (...) : null`. An item of an array and a value of a map
+  have `$item !== null ? match (...) : null`.
+- A method whose response is a union that can be null has `null` in its return
+  type. It returns `null` for a null response before the `match` reads the
+  response (`$response !== null ? match (...) : null`). An item that can be
+  null in an array response has the guard of an item of an array property.
+  `HttpClient::request` gives `null` for a response with no body. It throws
+  `ApiException` for a body that is the JSON text `null`.
 - A discriminator value that the mapping does not have throws
   `\UnexpectedValueException`.
 
