@@ -1,7 +1,12 @@
 import type { Model, Enum, EmitterContext, GeneratedFile, TypeRef, Field } from '@workos/oagen';
 import { walkTypeRef } from '@workos/oagen';
 import { className, domainFieldName, fileName, buildMountDirMap } from './naming.js';
-import { buildListScaffoldingSkip, enrichModelsFromSpec, catchAllField } from '../shared/model-utils.js';
+import {
+  buildListScaffoldingSkip,
+  enrichModelsFromSpec,
+  catchAllField,
+  catchAllHashMark,
+} from '../shared/model-utils.js';
 import {
   assignModelsByPrimarySurface,
   isModelInScope,
@@ -496,8 +501,8 @@ function buildRecursiveHashMap(models: Model[], enumNames: Set<string>): Map<str
     return 'unknown';
   };
 
-  const hashField = (f: Field, visiting: Set<string>): string => {
-    return `${f.name}:${f.required ? 'R' : 'O'}:${hashTypeRef(f.type, visiting)}`;
+  const hashField = (f: Field, visiting: Set<string>, catchAllMark: (field: Field) => string): string => {
+    return `${f.name}:${f.required ? 'R' : 'O'}:${hashTypeRef(f.type, visiting)}${catchAllMark(f)}`;
   };
 
   const hashModel = (name: string, visiting: Set<string>): string => {
@@ -506,7 +511,8 @@ function buildRecursiveHashMap(models: Model[], enumNames: Set<string>): Map<str
     if (!m) return `?:${name}`;
     visiting.add(name);
     const fieldsSorted = [...m.fields].sort((a, b) => a.name.localeCompare(b.name));
-    const h = fieldsSorted.map((f) => hashField(f, visiting)).join('|');
+    const catchAllMark = catchAllHashMark(m);
+    const h = fieldsSorted.map((f) => hashField(f, visiting, catchAllMark)).join('|');
     visiting.delete(name);
     memo.set(name, h);
     return h;

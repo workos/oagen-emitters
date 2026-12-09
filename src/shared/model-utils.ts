@@ -168,6 +168,25 @@ export function catchAllField(model: Pick<Model, 'fields'>): Model['fields'][num
 }
 
 /**
+ * Returns the mark that the hash of the shape of `model` takes for one of its
+ * fields: `:catch-all` for the catch-all field (see `catchAllField`), and an
+ * empty text for each other field.
+ *
+ * An emitter that gives one type to models of the same shape compares the
+ * name, the type and the `required` value of each field. A property that a
+ * document names `additionalProperties` and the catch-all field are equal in
+ * these three. Their wire shapes are different: the property has the wire key
+ * `additionalProperties`, and the entries of the catch-all are top-level
+ * keys. With one type for the two models, one of them reads and writes the
+ * wire shape of the other. Each such emitter adds this mark to the hash of
+ * each field.
+ */
+export function catchAllHashMark(model: Pick<Model, 'fields'>): (field: Model['fields'][number]) => string {
+  const catchAll = catchAllField(model);
+  return (field) => (field === catchAll ? ':catch-all' : '');
+}
+
+/**
  * The catch-all field of `model` (see `catchAllField`), or undefined when an
  * earlier field takes the same member name. An emitter that keeps the first
  * field of each member name drops the catch-all then (a spec can declare a

@@ -20,7 +20,7 @@ import { getMountTarget, groupByMount, declaredParams } from '../shared/resolved
 import { assignModelsToServices, collectModelRefs, collectFieldDependencies } from '@workos/oagen';
 import { isNodeOwnedService } from './options.js';
 import { liveSurfaceHasExistingSdk, liveSurfaceHasFile } from './live-surface.js';
-import { dedupedCatchAllField } from '../shared/model-utils.js';
+import { catchAllHashMark, dedupedCatchAllField } from '../shared/model-utils.js';
 
 /**
  * Compute a relative import path between two files within the generated SDK.
@@ -416,7 +416,8 @@ export function emittedCatchAllField(model: Pick<Model, 'fields'>): Field | unde
 }
 
 function modelFingerprint(model: Model): string {
-  const fields = model.fields.map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}`).sort();
+  const catchAllMark = catchAllHashMark(model);
+  const fields = model.fields.map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}${catchAllMark(f)}`).sort();
   return fields.join('|');
 }
 

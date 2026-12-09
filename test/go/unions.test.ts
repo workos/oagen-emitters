@@ -13,6 +13,7 @@ import {
   unionWrapperName,
 } from '../../src/go/unions.js';
 import { mapTypeRef } from '../../src/go/type-map.js';
+import { CATCH_ALL_FIELD_DESCRIPTION } from '../../src/shared/model-utils.js';
 
 /**
  * A `value` field whose type differs per variant (`boolean | string | number`,
@@ -856,6 +857,29 @@ describe('go/unions — a union the spec states more than once', () => {
           }
         : m,
     ) as Model[];
+    const go = emit(models).get('unions.go')!;
+    expect(go).toContain('type KeyOwnerUnion struct {');
+    expect(go).toContain('type KeyCreatedDataOwnerUnion struct {');
+    expect(go).not.toContain('is an alias for');
+  });
+
+  it('keeps two unions apart when one variant has a map property and the other has the catch-all', () => {
+    // The two variants have the same field names, types and `required`
+    // values. The property has the wire key `additionalProperties`, and the
+    // entries of the catch-all are top-level keys.
+    const map = (description: string): Model['fields'][number] => ({
+      name: 'additionalProperties',
+      type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } },
+      required: false,
+      description,
+    });
+    const models = keyModels().map((m) => {
+      if (m.name === 'UserKeyOwner') return { ...m, fields: [...m.fields, map('The labels of the owner.')] };
+      if (m.name === 'UserKeyCreatedDataOwner') {
+        return { ...m, fields: [...m.fields, map(CATCH_ALL_FIELD_DESCRIPTION)] };
+      }
+      return m;
+    });
     const go = emit(models).get('unions.go')!;
     expect(go).toContain('type KeyOwnerUnion struct {');
     expect(go).toContain('type KeyCreatedDataOwnerUnion struct {');

@@ -4,6 +4,7 @@ import { goStringLiteral, goStructTag } from './strings.js';
 import { isModelInScope, isScopedRun } from '../shared/resolved-ops.js';
 import { readPriorFile, parseFlatGoBlocks } from './flat-merge.js';
 import { skippedModelNames } from './skipped-models.js';
+import { catchAllHashMark } from '../shared/model-utils.js';
 
 /**
  * Go has no sum types, so a discriminated `oneOf` on a model field is emitted
@@ -395,8 +396,9 @@ function aliasIdenticalUnions(unions: GoUnion[], models: Model[]): void {
   const modelShape = (name: string): string => {
     const model = byName.get(name);
     if (!model) return `missing:${name}`;
+    const catchAllMark = catchAllHashMark(model);
     return model.fields
-      .map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}`)
+      .map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}${catchAllMark(f)}`)
       .sort()
       .join('|');
   };

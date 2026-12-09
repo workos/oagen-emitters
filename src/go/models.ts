@@ -13,7 +13,7 @@ import {
 import { reconcileFlatBlocks, readPriorFile, parseFlatGoBlocks, type NamedBlock } from './flat-merge.js';
 
 // Import and re-export shared model detection utilities
-import { isListWrapperModel, isListMetadataModel, catchAllField } from '../shared/model-utils.js';
+import { isListWrapperModel, isListMetadataModel, catchAllField, catchAllHashMark } from '../shared/model-utils.js';
 import { skippedModelNames } from './skipped-models.js';
 export { isListWrapperModel, isListMetadataModel };
 
@@ -410,8 +410,9 @@ function makeOptional(goType: string): string {
 }
 
 function structuralHash(model: Model): string {
+  const catchAllMark = catchAllHashMark(model);
   const fieldHash = model.fields
-    .map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}`)
+    .map((f) => `${f.name}:${JSON.stringify(f.type)}:${f.required}${catchAllMark(f)}`)
     .sort()
     .join('|');
   // Include entity domain for CRUD-prefixed models to prevent cross-domain

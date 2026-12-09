@@ -42,6 +42,7 @@ import {
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
   catchAllField,
+  catchAllHashMark,
 } from '../shared/model-utils.js';
 import {
   isModelInScope,
@@ -624,8 +625,9 @@ function normalizeTypeForHash(ref: TypeRef, aliasOf: Map<string, string>): any {
 }
 
 function structuralHash(model: Model, aliasOf: Map<string, string> = new Map()): string {
+  const catchAllMark = catchAllHashMark(model);
   return model.fields
-    .map((f) => `${f.name}:${JSON.stringify(normalizeTypeForHash(f.type, aliasOf))}:${f.required}`)
+    .map((f) => `${f.name}:${JSON.stringify(normalizeTypeForHash(f.type, aliasOf))}:${f.required}${catchAllMark(f)}`)
     .sort()
     .join('|');
 }
