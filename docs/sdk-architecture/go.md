@@ -177,7 +177,8 @@ if user, ok := key.Owner.AsUser(); ok {
 }
 ```
 
-- Named `{FirstVariant}Union`; the discriminator type is `{Wrapper}{Field}`
+- Named `{FirstVariant}Union`; the discriminator type is `{Wrapper}{Field}`. The
+  wrapper of a lossy discriminated base (see below) is named `{Base}Union`
 - `As*` accessors have pointer receivers and return `nil, false` on a nil union, so
   `key.Owner.AsUser()` is safe when the API omits `owner`
 - `UnmarshalJSON` switches on the discriminator. `MarshalJSON` encodes the variant
@@ -197,9 +198,31 @@ if user, ok := key.Owner.AsUser(); ok {
   a model the run does not rewrite never loses the fields of the later variants. A
   wrapper that is on disk stays, with its prior text when no selected service
   reaches it
-- **Model fields only.** Per-operation error unions are discriminated as well, but
-  the parser names every leading variant after the status code (dozens of unrelated
-  unions all want `Error400`), so those keep collapsing to their first variant
+- **Model fields, and each reference to a lossy discriminated base.** Per-operation
+  error unions are discriminated as well, but the parser names every leading variant
+  after the status code (dozens of unrelated unions all want `Error400`), so those
+  keep collapsing to their first variant. A union response that the IR has keeps the
+  type of its first variant
+
+### Lossy discriminated bases
+
+A schema can be `allOf [base, { discriminator, oneOf }]`
+(`RadarDetectionEvidence`). Its IR model has the fields of the base only, so a
+struct of that model drops each field that only a variant has. The emitter
+changes each reference to such a schema into the discriminated union of its
+variants (`src/shared/discriminated-base.ts`), and that union gets a wrapper.
+
+- The wrapper has the name of the base: `RadarDetectionEvidenceUnion`
+- A field, a list item and a map value of a model have the type of the wrapper
+- An operation that returns the base returns the wrapper: `(*{Base}Union, error)`
+  for one value, `([]{Base}Union, error)` for an array, and `*Iterator[{Base}Union]`
+  for a page
+- An operation whose response is a map returns only `error`, as for each other map
+  response. Thus a response that is a map of a base is not decoded
+- `models.go` declares no struct for a base that no type names after this change. A
+  base that a request body, a parameter or an error still names keeps its struct
+- A base keeps its struct as the type of each reference, with a warning, when the
+  emitter cannot give its wrapper a name that is free
 
 ## Enum Pattern
 

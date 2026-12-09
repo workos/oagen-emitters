@@ -155,6 +155,45 @@ Key patterns:
   the key of a named field: the named key hides it, and `JSON.stringify` leaves
   out a key whose value is `undefined`
 
+### Variant dispatchers (lossy discriminated bases)
+
+A schema can be `allOf [base, { discriminator, oneOf }]`
+(`RadarDetectionEvidence`). Its IR model has the fields of the base only. The
+emitter finds these bases with `findLossyDiscriminatedBases`
+(`src/shared/discriminated-base.ts`) and makes each one a variant dispatcher
+(`src/node/variant-dispatch.ts`). It does not change a reference into an
+inline union: each reference keeps the name of the base.
+
+```typescript
+export type Evidence = BotDetection | RepeatSignUp;
+export type EvidenceResponse = BotDetectionResponse | RepeatSignUpResponse;
+
+export const deserializeEvidence = (response: EvidenceResponse): Evidence => {
+  switch (response.control) {
+    case "bot_detection":
+      return deserializeBotDetection(response);
+    case "repeat_sign_up":
+      return deserializeRepeatSignUp(response);
+    default:
+      return response as unknown as Evidence;
+  }
+};
+```
+
+- The interface file of the base has a type alias for the union of the variant
+  interfaces, and the same alias for the wire types
+- The serializer file has `deserialize<Base>`, which reads the discriminator and
+  calls the deserializer of the variant. A value that the mapping does not have
+  stays as the API sent it. `serialize<Base>` does the same when the SDK sends
+  the model
+- Each variant is an ordinary model, with its interface, its serializer, its
+  fixture and its tests. The models that only a variant refers to are written
+  too
+- A field, an array item, a nullable item, a map value, a response, each item
+  of an array response and each item of a page go through the dispatcher
+- An operation whose response is a map returns `Promise<void>`, as for each
+  other map response. Thus a response that is a map of a base is not decoded
+
 ## Resource Pattern
 
 From `src/organizations/organizations.ts`:

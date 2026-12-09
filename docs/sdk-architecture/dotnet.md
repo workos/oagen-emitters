@@ -140,6 +140,44 @@ Rules for the two serializers:
 - A model that a discriminator dispatches keeps the map as a named property,
   because a class takes one converter. The emitter prints a warning.
 
+### Discriminated unions and discriminated models
+
+The emitter has two treatments for a discriminator. The two use a converter
+for Newtonsoft.Json in `Client/Utilities/`.
+
+- **A union on a property** (`ApiKey.owner`). The property has the type
+  `object` and its own
+  `[Newtonsoft.Json.JsonConverter(typeof(<FirstVariant>DiscriminatorConverter))]`.
+  The converter reads the discriminator and gives the class of the variant.
+- **A discriminated model** (`EventSchema`). The base class has
+  `[Newtonsoft.Json.JsonConverter(typeof(<Base>DiscriminatorConverter))]`, and
+  each variant class extends the base class. The converter makes the class of
+  the variant (`new <Variant>()`) and fills it with `serializer.Populate`.
+  `CanWrite` is `false`, so the default serializer writes each property of the
+  class of the variant.
+
+**Lossy discriminated bases.** A schema can be
+`allOf [base, { discriminator, oneOf }]` (`RadarDetectionEvidence`). Its IR
+model has the fields of the base only. The emitter finds these bases with
+`findLossyDiscriminatedBases` (`src/shared/discriminated-base.ts`) and gives
+them the treatment of a discriminated model. It does not change a reference
+into a union:
+
+- A property, a list item, a dictionary value, a response and a page item
+  keep the type of the base class (`Evidence`, `List<Evidence>`,
+  `WorkOSList<Evidence>`). The converter of the class decodes each of them to
+  the class of the variant.
+- A discriminator value that the mapping does not have gives the base class.
+  The keys that only a variant has are then lost.
+- A base stays a plain class, with a warning, when one of its variants extends
+  a different base or is a base itself. C# has single inheritance, and a class
+  takes one converter.
+- `Tests/<Base>VariantsTest.cs` reads the fixture of each variant through the
+  base class, and makes sure that an unknown discriminator value gives the
+  base class.
+- An operation whose response is a map returns no value, as for each other map
+  response. Thus a response that is a map of a base is not decoded.
+
 ## Enum Pattern
 
 ```csharp

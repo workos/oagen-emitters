@@ -72,8 +72,9 @@ Guidelines (C-CASE) ask. Rust has the `title` style in `ACRONYM_STYLE`
 | `nullable<T>`                   | `Option<T>`                                                                           |
 | `model:Foo`                     | `Foo`                                                                                 |
 | `enum:Bar`                      | `Bar`                                                                                 |
-| `union<A,B>` (discriminated)    | Rust enum `Either { A(A), B(B) }` with `#[serde(tag = "...")]`                        |
+| `union<A,B>` (discriminated)    | enum `<Hint>OneOf { A(A), B(B) }` with `#[serde(tag = "...")]` (see Union Pattern)    |
 | `union<A,B>` (no discriminator) | `#[serde(untagged)]` enum                                                             |
+| `model` (lossy base)            | enum `<Base>OneOf` that reads its discriminator (see Union Pattern)                   |
 | `literal:"foo"`                 | `String` (default; literal preserved in serde rename only when used as discriminator) |
 
 Optional fields (`required: false`) are wrapped in `Option<...>` independent of nullability.
@@ -115,6 +116,70 @@ pub enum Status {
 When raw values do not match `snake_case` lowercase variants, per-variant
 `#[serde(rename = "exact_value")]` is emitted. `Copy` is derived only when all variants
 are unit (no payload).
+
+## Union Pattern
+
+A union becomes a Rust enum in `src/models/_unions.rs`, with one arm for each
+variant. Unions that have the same variants and the same discriminator share
+one enum.
+
+- A union with a discriminator is `#[serde(tag = "<property>")]`. serde takes
+  the tag out of the body of the variant, so the tag field of a variant struct
+  is `#[serde(default, skip_serializing)]` and is empty after a read. The read
+  fails on a tag value that the enum does not have.
+- A union with no discriminator is `#[serde(untagged)]`.
+
+### Lossy discriminated bases
+
+A schema can be `allOf [base, { discriminator, oneOf }]`
+(`RadarDetectionEvidence`). Its IR model has the fields of the base only, so a
+struct of that model drops each field that only a variant has. The emitter
+changes each reference to such a schema into the discriminated union of its
+variants (`src/shared/discriminated-base.ts`). The enum of that union has the
+name `<Base>OneOf`. It is not `#[serde(tag)]`: it reads the discriminator in
+its own `Deserialize`.
+
+```rust
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+#[non_exhaustive]
+#[allow(clippy::large_enum_variant)]
+pub enum EvidenceOneOf {
+    BotDetection(BotDetection),
+    RepeatSignUp(RepeatSignUp),
+    /// A value with a `control` that this SDK version does not know.
+    Unknown(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for EvidenceOneOf {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let tag = value.get("control").and_then(serde_json::Value::as_str);
+        let variant = match tag {
+            Some("bot_detection") => serde_json::from_value(value).map(Self::BotDetection),
+            Some("repeat_sign_up") => serde_json::from_value(value).map(Self::RepeatSignUp),
+            _ => return Ok(Self::Unknown(value)),
+        };
+        variant.map_err(serde::de::Error::custom)
+    }
+}
+```
+
+- The struct of the variant gets the full JSON object, so its discriminator
+  field stays a plain field.
+- A value with an unknown or absent discriminator goes into `Unknown`, and a
+  write gives the value back. The fallback arm takes a different name when a
+  variant has the name `Unknown`.
+- A union of the IR that shares a variant model with such a union reads its
+  discriminator in the same way. A variant struct has its discriminator field
+  in one form only.
+- A field, a list item, a map value, a response (also `Vec<...>` and
+  `HashMap<String, ...>`), a page item and the item of the auto-paging stream
+  have the type of the enum.
+- A base gets no struct when no type names it after this change. A base that a
+  request body, a parameter or an error still names keeps its struct.
+- The test file of each mount that reaches the enum has
+  `<enum>_reads_each_variant` and `<enum>_keeps_an_unknown_value`.
 
 ## Resource / Client Pattern
 
