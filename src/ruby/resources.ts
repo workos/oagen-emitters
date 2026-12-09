@@ -4,6 +4,7 @@ import type {
   GeneratedFile,
   Operation,
   TypeRef,
+  UnionType,
   Parameter,
   ParameterGroup,
   Model,
@@ -24,6 +25,8 @@ import {
   resolveServiceTarget,
 } from './naming.js';
 import { mapTypeRefForYard } from './type-map.js';
+import { discriminatorRead, variantDispatch } from './models.js';
+import { variantModels, variantOperation } from './discriminated-base.js';
 import {
   buildResolvedLookup,
   lookupResolved,
@@ -50,14 +53,17 @@ export function generateResources(services: Service[], ctx: EmitterContext): Gen
 
   const groups = scopedMountGroups(ctx);
   const lookup = buildResolvedLookup(ctx);
-  const modelNames = new Set(ctx.spec.models.map((m) => m.name));
+  // The models that have a class. A field that refers to a lossy discriminated
+  // base refers to the union of its variants (see discriminated-base.ts).
+  const models = variantModels(ctx.spec.models as Model[], ctx);
+  const modelNames = new Set(models.map((m) => m.name));
   const enumNames = new Set(ctx.spec.enums.map((e) => e.name));
   const modelByName = new Map<string, Model>();
-  for (const m of ctx.spec.models as Model[]) modelByName.set(m.name, m);
+  for (const m of models) modelByName.set(m.name, m);
 
   // Build a map of model.name -> isListWrapper to detect pagination.
   const listWrapperModels = new Map<string, Model>();
-  for (const m of ctx.spec.models as Model[]) {
+  for (const m of models) {
     if (isListWrapperModel(m)) listWrapperModels.set(m.name, m);
   }
 
@@ -120,7 +126,9 @@ export function generateResources(services: Service[], ctx: EmitterContext): Gen
       const hiddenParams = buildHiddenParams(resolved);
 
       const body = emitMethod({
-        op,
+        // The response refers to the variants of a lossy discriminated base.
+        // The lookups above use the operation that the context has.
+        op: variantOperation(op, ctx),
         method,
         defaults,
         inferFromClient,
@@ -763,6 +771,8 @@ function emitResponseHandling(
       dataField && dataField.type.kind === 'array' && dataField.type.items.kind === 'model'
         ? `WorkOS::${className(dataField.type.items.name)}`
         : null;
+    const itemUnion =
+      dataField && dataField.type.kind === 'array' ? discriminatedUnion(dataField.type.items, modelNames) : undefined;
 
     const cursorLocal = safeParamName('after');
     const reverseCursorLocal = safeParamName('before');
@@ -794,16 +804,7 @@ function emitResponseHandling(
     if (filterEntries) fromArgs.push(`filters: { ${filterEntries} }`);
     if (hasCursorInSignature) fromArgs.push('fetch_next: fetch_next');
 
-    if (fromArgs.length <= 2) {
-      out.push(`WorkOS::Types::ListStruct.from_response(${fromArgs.join(', ')})`);
-    } else {
-      out.push(`WorkOS::Types::ListStruct.from_response(`);
-      for (let i = 0; i < fromArgs.length; i++) {
-        const sep = i === fromArgs.length - 1 ? '' : ',';
-        out.push(`  ${fromArgs[i]}${sep}`);
-      }
-      out.push(`)`);
-    }
+    out.push(...listStructLines(fromArgs, itemUnion, modelNames));
     return out;
   }
 
@@ -816,12 +817,25 @@ function emitResponseHandling(
     ];
   }
 
+  // A discriminated union: the class of the variant that the discriminator
+  // names. An unknown value gives the Hash, which has no `last_response`.
+  const union = discriminatedUnion(ref, modelNames);
+  if (union) {
+    return [
+      `parsed = JSON.parse(response.body, symbolize_names: true)`,
+      `result = ${variantOf('parsed', union, modelNames)}`,
+      `result.last_response = WorkOS::Types::ApiResponse.new(http_status: response.code.to_i, http_headers: response.each_header.to_h, request_id: response["x-request-id"]) if result.is_a?(WorkOS::Types::BaseModel)`,
+      `result`,
+    ];
+  }
+
   // Paginated endpoint whose IR response is typed as array (the IR lost the
   // wrapper envelope). When op.pagination exists, the real HTTP response is
   // { data: [...], list_metadata: {...} } — generate ListStruct handling.
   if (isPaginatedBareArray(op)) {
     const items = op.response.items;
     const itemCls = items.kind === 'model' && modelNames.has(items.name) ? `WorkOS::${className(items.name)}` : null;
+    const itemUnion = discriminatedUnion(items, modelNames);
 
     const cursorLocal = safeParamName('after');
     const reverseCursorLocal = safeParamName('before');
@@ -849,22 +863,21 @@ function emitResponseHandling(
     if (filterEntries) fromArgs.push(`filters: { ${filterEntries} }`);
     if (hasCursorInSignature) fromArgs.push('fetch_next: fetch_next');
 
-    if (fromArgs.length <= 2) {
-      out.push(`WorkOS::Types::ListStruct.from_response(${fromArgs.join(', ')})`);
-    } else {
-      out.push(`WorkOS::Types::ListStruct.from_response(`);
-      for (let i = 0; i < fromArgs.length; i++) {
-        const sep = i === fromArgs.length - 1 ? '' : ',';
-        out.push(`  ${fromArgs[i]}${sep}`);
-      }
-      out.push(`)`);
-    }
+    out.push(...listStructLines(fromArgs, itemUnion, modelNames));
     return out;
   }
 
   if (ref.kind === 'array' && ref.items.kind === 'model' && modelNames.has(ref.items.name)) {
     const itemCls = `WorkOS::${className(ref.items.name)}`;
     return [`parsed = JSON.parse(response.body)`, `(parsed || []).map { |item| ${itemCls}.new(item) }`];
+  }
+
+  const arrayItemUnion = ref.kind === 'array' ? discriminatedUnion(ref.items, modelNames) : undefined;
+  if (arrayItemUnion) {
+    return [
+      `parsed = JSON.parse(response.body, symbolize_names: true)`,
+      `(parsed || []).map { |item| ${variantOf('item', arrayItemUnion, modelNames)} }`,
+    ];
   }
 
   if (ref.kind === 'nullable') {
@@ -884,6 +897,54 @@ function emitResponseHandling(
 
   // Default: return parsed JSON
   return [`JSON.parse(response.body)`];
+}
+
+/** `ref` as a discriminated union, when the SDK has a class for one of its variants. */
+function discriminatedUnion(ref: TypeRef, modelNames: Set<string>): UnionType | undefined {
+  if (ref.kind !== 'union' || !ref.discriminator) return undefined;
+  return Object.values(ref.discriminator.mapping).some((name) => modelNames.has(name)) ? ref : undefined;
+}
+
+/**
+ * The Ruby expression that makes the variant of `union` from the local
+ * `value`. A value that is no Hash stays as it is.
+ *
+ * `normalize` is necessary when the Hash can have String keys (see
+ * `discriminatorRead`).
+ */
+function variantOf(value: string, union: UnionType, modelNames: Set<string>, normalize?: string): string {
+  const dispatch = variantDispatch(value, union, modelNames, discriminatorRead(value, union, normalize));
+  return dispatch ? `${value}.is_a?(Hash) ? ${dispatch} : ${value}` : value;
+}
+
+/**
+ * The last lines of a paginated method: the call of
+ * `ListStruct.from_response` with `fromArgs`.
+ *
+ * `from_response` takes one class for the items. For a page of a
+ * discriminated union (`itemUnion`), it gets no class, and each item of the
+ * page then becomes the class of its variant. The items are the result of
+ * `JSON.parse`, so they have String keys.
+ */
+function listStructLines(fromArgs: string[], itemUnion: UnionType | undefined, modelNames: Set<string>): string[] {
+  const out: string[] = [];
+  const target = itemUnion ? 'list = ' : '';
+  if (fromArgs.length <= 2) {
+    out.push(`${target}WorkOS::Types::ListStruct.from_response(${fromArgs.join(', ')})`);
+  } else {
+    out.push(`${target}WorkOS::Types::ListStruct.from_response(`);
+    for (let i = 0; i < fromArgs.length; i++) {
+      const sep = i === fromArgs.length - 1 ? '' : ',';
+      out.push(`  ${fromArgs[i]}${sep}`);
+    }
+    out.push(`)`);
+  }
+  if (itemUnion) {
+    const variant = variantOf('item', itemUnion, modelNames, 'WorkOS::Types::BaseModel.normalize');
+    out.push(`list.data = list.data.map { |item| ${variant} }`);
+    out.push('list');
+  }
+  return out;
 }
 
 /** Find the primary model name (if any) in a response TypeRef. */
@@ -1079,15 +1140,11 @@ function buildYardDoc(
   } else if (ref.kind === 'model' && listWrapperModels?.has(ref.name)) {
     const wrapper = listWrapperModels.get(ref.name)!;
     const dataField = wrapper.fields.find((f: { name: string; type: TypeRef }) => f.name === 'data');
-    const elementType =
-      dataField && dataField.type.kind === 'array' && dataField.type.items.kind === 'model'
-        ? `WorkOS::${className(dataField.type.items.name)}`
-        : null;
+    const elementType = dataField && dataField.type.kind === 'array' ? listElementYardType(dataField.type.items) : null;
     const suffix = elementType ? `<${elementType}>` : '';
     lines.push(`# @return [WorkOS::Types::ListStruct${suffix}]`);
   } else if (isPaginatedBareArray(op)) {
-    const items = op.response.items;
-    const elementType = items.kind === 'model' ? `WorkOS::${className(items.name)}` : null;
+    const elementType = listElementYardType(op.response.items);
     const suffix = elementType ? `<${elementType}>` : '';
     lines.push(`# @return [WorkOS::Types::ListStruct${suffix}]`);
   } else {
@@ -1098,6 +1155,13 @@ function buildYardDoc(
 }
 
 void methodName;
+
+/** The YARD type of the items of a page: one class, or each class of a discriminated union. */
+function listElementYardType(items: TypeRef): string | null {
+  if (items.kind === 'model') return `WorkOS::${className(items.name)}`;
+  if (items.kind === 'union' && items.discriminator) return mapTypeRefForYard(items);
+  return null;
+}
 
 /** Render a Ruby single-quoted string literal, escaping embedded quotes and backslashes. */
 function rubyStringLit(s: string): string {

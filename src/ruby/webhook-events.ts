@@ -1,6 +1,7 @@
 import type { EmitterContext, GeneratedFile, Model, TypeRef } from '@workos/oagen';
 import { className, fileName } from './naming.js';
 import { buildModelAliasMap, modelDirResolver } from './models.js';
+import { variantModels } from './discriminated-base.js';
 import { buildListScaffoldingSkip } from '../shared/model-utils.js';
 import { fileExistsAfterRun, forcedModelNames, isModelInScope } from '../shared/resolved-ops.js';
 
@@ -48,14 +49,19 @@ function modelOf(type: TypeRef): string | undefined {
  * event out, and the next run that writes the class adds it.
  *
  * An event with `data` that is no model (a map, a string) is not in the
- * list: there is no class to make.
+ * list: there is no class to make. The same is true for `data` that is a
+ * lossy discriminated base (see discriminated-base.ts). The map has one class
+ * for each event, and the base has no class that holds each field. The data
+ * of that event stays a Hash, which has each field.
  */
 export function webhookEventDataModels(models: Model[], ctx: EmitterContext): WebhookEventDataModel[] {
-  const byName = new Map(models.map((model) => [model.name, model]));
-  const skipScaffolding = buildListScaffoldingSkip(models, ctx.spec.services);
-  const aliasOf = buildModelAliasMap(models, ctx);
-  const forced = forcedModelNames(models, aliasOf, ctx);
   const dirFor = modelDirResolver(models, ctx);
+  // The models that have a class, as `generateModels` writes them.
+  const written = variantModels(models, ctx);
+  const byName = new Map(written.map((model) => [model.name, model]));
+  const skipScaffolding = buildListScaffoldingSkip(written, ctx.spec.services);
+  const aliasOf = buildModelAliasMap(written, ctx);
+  const forced = forcedModelNames(written, aliasOf, ctx);
 
   const classExistsAfterRun = (name: string): boolean => {
     const model = byName.get(name);
@@ -65,7 +71,7 @@ export function webhookEventDataModels(models: Model[], ctx: EmitterContext): We
   };
 
   const byEvent = new Map<string, string>();
-  for (const model of models) {
+  for (const model of written) {
     const event = eventOf(model);
     if (event === undefined || byEvent.has(event)) continue;
     const data = modelOf(model.fields.find((field) => field.name === 'data')!.type);

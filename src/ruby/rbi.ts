@@ -30,6 +30,7 @@ import { isListWrapperModel, buildListScaffoldingSkip, isPaginatedBareArray } fr
 import { buildGroupOwnerMap, collectVariantsForMountTarget, emitInlineVariantRbi } from './parameter-groups.js';
 import { getRequestBodyFields } from './resources.js';
 import { buildModelAliasMap, enrichModelsForRuby } from './models.js';
+import { variantModels, variantOperation } from './discriminated-base.js';
 
 /**
  * Map an IR TypeRef to a Sorbet type string for RBI files.
@@ -80,7 +81,11 @@ function mapSorbetType(ref: TypeRef): string {
 export function generateRbiFiles(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
   const files: GeneratedFile[] = [];
 
-  const modelNames = new Set(spec.models.map((m) => m.name));
+  // The models that have a class. A field that refers to a lossy discriminated
+  // base refers to the union of its variants (see discriminated-base.ts), so
+  // a signature names the classes that the method can return.
+  const specModels = variantModels(spec.models as Model[], ctx);
+  const modelNames = new Set(specModels.map((m) => m.name));
   const _enumNames = new Set(spec.enums.map((e) => e.name));
 
   // 1. Generate model RBI files
@@ -90,7 +95,7 @@ export function generateRbiFiles(spec: ApiSpec, ctx: EmitterContext): GeneratedF
   // object, and lib/ has an accessor or a class for each of them. Looping over
   // `spec.models` would leave a minted model without a .rbi, even where a
   // declared model is an alias of it and so has no signatures of its own.
-  const enrichedModels = enrichModelsForRuby(spec.models as Model[], ctx.spec.enums);
+  const enrichedModels = variantModels(enrichModelsForRuby(spec.models as Model[], ctx.spec.enums), ctx);
   const skipScaffolding = buildListScaffoldingSkip(enrichedModels, spec.services);
   const models = enrichedModels.filter((m) => !skipScaffolding(m));
 
@@ -177,9 +182,9 @@ export function generateRbiFiles(spec: ApiSpec, ctx: EmitterContext): GeneratedF
   const groups = groupByMount(ctx);
   const lookup = buildResolvedLookup(ctx);
   const modelByName = new Map<string, Model>();
-  for (const m of spec.models as Model[]) modelByName.set(m.name, m);
+  for (const m of specModels) modelByName.set(m.name, m);
   const listWrapperModels = new Map<string, Model>();
-  for (const m of spec.models as Model[]) {
+  for (const m of specModels) {
     if (isListWrapperModel(m)) listWrapperModels.set(m.name, m);
   }
   const groupOwners = buildGroupOwnerMap(ctx);
@@ -380,9 +385,12 @@ export function generateRbiFiles(spec: ApiSpec, ctx: EmitterContext): GeneratedF
       // Return type
       // Paginated endpoints whose IR response is a bare array still return a
       // ListStruct at runtime (see emitResponseHandling in ruby/resources.ts).
+      // A response that is a lossy discriminated base is the union of its
+      // variants, as the method returns it.
+      const response = variantOperation(op, ctx).response;
       const retType = isPaginatedBareArray(op)
         ? 'WorkOS::Types::ListStruct'
-        : mapSorbetReturnType(op.response, listWrapperModels, modelNames);
+        : mapSorbetReturnType(response, listWrapperModels, modelNames);
 
       lines.push('    sig do');
       lines.push('      params(');

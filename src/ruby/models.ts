@@ -1,6 +1,7 @@
-import type { Model, Enum, EmitterContext, GeneratedFile, TypeRef, Field } from '@workos/oagen';
+import type { Model, Enum, EmitterContext, GeneratedFile, TypeRef, Field, UnionType } from '@workos/oagen';
 import { walkTypeRef } from '@workos/oagen';
 import { className, domainFieldName, fileName, buildMountDirMap } from './naming.js';
+import { holdsVariantUnion, isVariantUnion, variantModels } from './discriminated-base.js';
 import {
   buildListScaffoldingSkip,
   enrichModelsFromSpec,
@@ -91,7 +92,9 @@ export function enrichModelsForRuby(models: Model[], enums: Enum[]): Model[] {
  *
  * `models` are the enriched models (see {@link enrichModelsForRuby}), the
  * ones `generateModels` receives; hashing the unenriched ones can pair
- * different models.
+ * different models. Give it the result of `variantModels`, as `generateModels`
+ * does: two models that refer to two different lossy bases are not the same
+ * model.
  */
 export function buildModelAliasMap(models: Model[], ctx: EmitterContext): Map<string, string> {
   const enumNames = new Set(ctx.spec.enums.map((e) => e.name));
@@ -120,7 +123,9 @@ export function buildModelAliasMap(models: Model[], ctx: EmitterContext): Map<st
 
 /**
  * Returns the function that gives the folder under `lib/workos/` of a model,
- * by the name of the model. `models` are the enriched models.
+ * by the name of the model. `models` are the enriched models, before
+ * `variantModels`: the placement reads the models as the IR has them, so a
+ * model does not move to a different folder.
  */
 export function modelDirResolver(models: Model[], ctx: EmitterContext): (modelName: string) => string {
   const modelToService = assignModelsByPrimarySurface(models, ctx.spec.services, ctx.modelHints);
@@ -146,7 +151,6 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
 
   // Enum name set — used to detect enum-typed fields (treated as plain strings in Ruby).
   const enumNames = new Set(ctx.spec.enums.map((e) => e.name));
-  const modelNames = new Set(models.map((m) => m.name));
 
   // Model → mount target directory. Each model is assigned to the first service
   // whose primary surface references it (transitively); one reached only
@@ -154,6 +158,13 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   // `shared/`. Zeitwerk is
   // told to collapse each subfolder (in client.ts) so the namespace stays flat.
   const dirFor = modelDirResolver(models, ctx);
+
+  // The classes that the run writes. A field that refers to a lossy
+  // discriminated base refers to the union of its variants, and the base has
+  // no class (see discriminated-base.ts). The placement above reads the
+  // models before this step.
+  const written = variantModels(models, ctx);
+  const modelNames = new Set(written.map((m) => m.name));
 
   const files: GeneratedFile[] = [];
 
@@ -164,19 +175,19 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   // `WorkOS::ListMetadata.new(...)` inside the wrapper raised NameError. The
   // shared predicate keeps models, rbi, tests and the client's autoload
   // bookkeeping on one answer.
-  const skipScaffolding = buildListScaffoldingSkip(models, ctx.spec.services);
+  const skipScaffolding = buildListScaffoldingSkip(written, ctx.spec.services);
 
   // Dedup identical models (by recursive structural hash).
-  const aliasOf = buildModelAliasMap(models, ctx);
+  const aliasOf = buildModelAliasMap(written, ctx);
 
   // A canonical an in-scope alias points at must exist after the run even
   // when it is itself out of scope and brand-new (it would be dropped) or on
   // disk as the former alias of that very model (the two files would alias
   // each other) — and so must every model its fields reach, under the names
   // it uses for them: force-emit that closure (see forcedModelNames).
-  const forcedModels = forcedModelNames(models, aliasOf, ctx);
+  const forcedModels = forcedModelNames(written, aliasOf, ctx);
 
-  for (const model of models) {
+  for (const model of written) {
     if (skipScaffolding(model)) continue;
     const modelInScope = isModelInScope(model.name, ctx) || forcedModels.has(model.name);
 
@@ -398,6 +409,12 @@ function deserializeExpression(
   }
 
   if (ref.kind === 'map') {
+    // A map keeps its values as they come. A map of a lossy discriminated
+    // base is the exception: each value becomes the class of its variant.
+    if (holdsVariantUnion(ref.valueType)) {
+      const valueDeser = deserializeExpression('value', ref.valueType, true, enumNames, modelNames);
+      if (valueDeser !== 'value') return `(${accessor} || {}).transform_values { |value| ${valueDeser} }`;
+    }
     return `${accessor} || {}`;
   }
 
@@ -418,18 +435,14 @@ function deserializeExpression(
     // the matching variant. Unknown values fall back to the raw hash so callers
     // can still introspect (rather than crashing on an unmapped discriminator).
     if (ref.discriminator && ref.discriminator.mapping) {
-      const entries = Object.entries(ref.discriminator.mapping).filter(([, name]) => modelNames.has(name));
-      if (entries.length > 0) {
-        const propAccess = rubyHashAccessor(accessor, ref.discriminator.property);
-        const branches = entries
-          .map(([value, modelName]) => {
-            const cls = `WorkOS::${className(modelName)}`;
-            return `when "${rubyDoubleQuotedInner(value)}" then ${cls}.new(${accessor})`;
-          })
-          .join(' ');
-        const dispatcher = `(case ${propAccess} ${branches} else ${accessor} end)`;
-        return `${accessor} ? ${dispatcher} : nil`;
-      }
+      // The class of a lossy base normalized its Hash, so it accepted String
+      // keys and Symbol keys. The union that replaces the class reads the
+      // discriminator through `normalize`, so it accepts the same input. A
+      // union that the IR has (`ApiKey.owner`) keeps its direct read, so its
+      // output stays the same.
+      const normalize = isVariantUnion(ref) ? 'self.class.normalize' : undefined;
+      const dispatcher = variantDispatch(accessor, ref, modelNames, discriminatorRead(accessor, ref, normalize));
+      if (dispatcher) return `${accessor} ? ${dispatcher} : nil`;
     }
     // Non-discriminated union of models: pick the first variant as a best-
     // effort typed wrapper. Preserves the pre-discriminator behavior of
@@ -450,9 +463,53 @@ function deserializeExpression(
   return accessor;
 }
 
+/**
+ * The Ruby expression that reads the discriminator of `union` from the Hash
+ * `accessor`: `hash[:owner][:type]`.
+ *
+ * `normalize` is the name of the method that gives a Hash with Symbol keys
+ * (`self.class.normalize` in a model). Give it when the Hash can have String
+ * keys: an item of a page, or a Hash below one. Without it, the expression
+ * reads the Symbol key only.
+ */
+export function discriminatorRead(accessor: string, union: UnionType, normalize?: string): string {
+  if (!union.discriminator) throw new Error('discriminatorRead: the union has no discriminator');
+  const hash = normalize ? `${normalize}(${accessor})` : accessor;
+  return rubyHashAccessor(hash, union.discriminator.property);
+}
+
+/**
+ * The Ruby `case` that makes the class of a variant of `union` from the Hash
+ * `accessor`. `discriminator` is the expression that reads the value of the
+ * discriminator (see {@link discriminatorRead}).
+ *
+ * The `case` has one branch for each entry of the mapping whose model has a
+ * class. A value that the mapping does not have gives the Hash itself, so an
+ * unknown variant does not raise.
+ *
+ * Returns undefined when `union` has no discriminator, or when no model of
+ * the mapping has a class.
+ */
+export function variantDispatch(
+  accessor: string,
+  union: UnionType,
+  modelNames: ReadonlySet<string>,
+  discriminator: string,
+): string | undefined {
+  const entries = Object.entries(union.discriminator?.mapping ?? {}).filter(([, name]) => modelNames.has(name));
+  if (entries.length === 0) return undefined;
+  const branches = entries
+    .map(([value, modelName]) => {
+      const cls = `WorkOS::${className(modelName)}`;
+      return `when "${rubyDoubleQuotedInner(value)}" then ${cls}.new(${accessor})`;
+    })
+    .join(' ');
+  return `(case ${discriminator} ${branches} else ${accessor} end)`;
+}
+
 /** Escape a string for embedding in a Ruby double-quoted literal, neutralizing
  *  quote breakout (`\`, `"`) and interpolation (`#{`, `#@`, `#$`). */
-function rubyDoubleQuotedInner(value: string): string {
+export function rubyDoubleQuotedInner(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/#/g, '\\#');
 }
 

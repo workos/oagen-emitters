@@ -2,6 +2,8 @@ import type { EmitterContext, Operation, ResolvedOperation, ResolvedWrapper } fr
 import { className, fieldName, requestClientSecretExpression, safeParamName } from './naming.js';
 import { resolveWrapperParams, formatWrapperDescription } from '../shared/wrapper-utils.js';
 import { mapTypeRefForYard } from './type-map.js';
+import { discriminatorRead, variantDispatch } from './models.js';
+import { variantRef } from './discriminated-base.js';
 
 /**
  * Generate Ruby wrapper method lines for union split operations.
@@ -61,7 +63,18 @@ function emitWrapperMethod(
     lines.push(`    # @param ${fieldName(wp.paramName)} [${type}${suffix}]`);
   }
   lines.push(`    # @param request_options [Hash] Per-request overrides.`);
-  if (wrapper.responseModelName) {
+  // The response of a wrapper is one model. For a lossy discriminated base,
+  // that is the union of its variants (see discriminated-base.ts).
+  const responseRef = wrapper.responseModelName
+    ? variantRef({ kind: 'model', name: wrapper.responseModelName }, ctx)
+    : undefined;
+  const responseVariant =
+    responseRef?.kind === 'union'
+      ? variantDispatch('parsed', responseRef, modelNames, discriminatorRead('parsed', responseRef))
+      : undefined;
+  if (responseRef && responseVariant) {
+    lines.push(`    # @return [${mapTypeRefForYard(responseRef)}]`);
+  } else if (wrapper.responseModelName) {
     lines.push(`    # @return [WorkOS::${className(wrapper.responseModelName)}]`);
   } else {
     lines.push(`    # @return [nil]`);
@@ -136,7 +149,10 @@ function emitWrapperMethod(
   lines.push('      )');
 
   // Response handling
-  if (wrapper.responseModelName && modelNames.has(wrapper.responseModelName)) {
+  if (responseVariant) {
+    lines.push('      parsed = JSON.parse(response.body, symbolize_names: true)');
+    lines.push(`      parsed.is_a?(Hash) ? ${responseVariant} : parsed`);
+  } else if (wrapper.responseModelName && modelNames.has(wrapper.responseModelName)) {
     lines.push(`      WorkOS::${className(wrapper.responseModelName)}.new(response.body)`);
   } else {
     lines.push('      JSON.parse(response.body)');
