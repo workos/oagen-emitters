@@ -12,7 +12,7 @@ import type {
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { generateModels, primeModelAliases, type DiscriminatorContext } from './models.js';
+import { discriminatedFamily, generateModels, primeModelAliases, type DiscriminatorContext } from './models.js';
 import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
 import { generateEnums, primeEnumAliases } from './enums.js';
 import { generateResources } from './resources.js';
@@ -27,8 +27,13 @@ import {
   collectErrorOnlyModelNames,
 } from '../shared/resolved-ops.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
+import {
+  findLossyDiscriminatedBases,
+  type DiscriminatedBaseUnion,
+  type LossyDiscriminatedBases,
+} from '../shared/discriminated-base.js';
 import { discriminatedUnions, resolveModelName } from './type-map.js';
-import { modelClassName } from './naming.js';
+import { fixtureFileName, modelClassName } from './naming.js';
 
 /**
  * Fix the namespace for C#. The CLI passes `--namespace workos` and copies it
@@ -95,20 +100,67 @@ function variantFileExistsAfterRun(variantModelName: string, ctx: EmitterContext
   return fileExistsAfterRun(relPath, isModelInScope(canonical, ctx), ctx);
 }
 
+/**
+ * Scoped-run gate for the fixture of a model that a generated test reads: the
+ * test can name only a `testdata/<model>.json` file that is on disk after the
+ * run. A full run writes each fixture.
+ */
+function fixtureFileExistsAfterRun(modelName: string, ctx: EmitterContext): boolean {
+  const relPath = `${TEST_PREFIX}testdata/${fixtureFileName(modelName)}.json`;
+  return fileExistsAfterRun(relPath, isModelInScope(modelName, ctx), ctx);
+}
+
+/**
+ * The first statements of `ReadJson` in a converter that loads a `JObject`.
+ *
+ * Newtonsoft.Json calls the converter for a JSON `null` also: for an item of a
+ * list, a value of a dictionary and a response body, and for a property when
+ * the serializer does not ignore a null value. `JObject.Load` throws for a
+ * null token. Thus the converter returns `null` first, and the value that is
+ * nullable in the spec (`RadarDetection.evidence`) stays `null`.
+ */
+const RETURN_NULL_FOR_NULL_TOKEN = [
+  '            if (reader.TokenType == JsonToken.Null)',
+  '            {',
+  '                return null;',
+  '            }',
+  '',
+];
+
 /** The models the .NET SDK emits, with the discriminator context they need. */
 export interface DotnetModels {
   models: Model[];
   discCtx: DiscriminatorContext;
   /** Discriminated base model name → its discriminator. */
   modelDiscriminators: Map<string, { property: string; mapping: Record<string, string> }>;
+  /**
+   * The lossy discriminated bases that the SDK decodes to the class of a
+   * variant (see `restoreDiscriminatedBases`). Each one is in
+   * `modelDiscriminators` also.
+   */
+  variantBases: LossyDiscriminatedBases;
 }
 
 /**
  * Restore fields on discriminated base models. enrichModelsFromSpec clears
  * fields for dispatcher-capable languages; C# uses inheritance instead:
  * the base class keeps its common fields and variant classes extend it.
+ *
+ * A lossy discriminated base (`shared/discriminated-base.ts`) gets the same
+ * inheritance. The enrichment does not read the variants of such a model, so
+ * its class has the fields of the base only, and a reference to it dropped
+ * each field that only a variant has. With the inheritance, the type of the
+ * reference stays the base class, the converter of the base gives the class of
+ * the variant, and that class has each field. The converter is on the class,
+ * so it decodes a field, an item of a list, a value of a dictionary and the
+ * response of an operation.
  */
-function restoreDiscriminatedBases(models: Model[], enriched: Model[]): DotnetModels {
+function restoreDiscriminatedBases(
+  models: Model[],
+  enriched: Model[],
+  lossy: LossyDiscriminatedBases,
+  onConflict: (baseName: string, reason: string) => void = () => {},
+): DotnetModels {
   const originalByName = new Map(models.map((m) => [m.name, m]));
   const discriminatorBases = new Set<string>();
   const variantToBase = new Map<string, string>();
@@ -130,6 +182,33 @@ function restoreDiscriminatedBases(models: Model[], enriched: Model[]): DotnetMo
     return m;
   });
 
+  // The lossy bases. A C# class has one base class and one converter, so a
+  // base gets the inheritance only when each of its variants is free: the
+  // variant extends no other base, and it is not a base itself.
+  const variantBases = new Map<string, DiscriminatedBaseUnion>();
+  const emitted = new Set(dotnetModels.map((m) => m.name));
+  for (const [baseName, union] of lossy) {
+    if (!emitted.has(baseName) || discriminatorBases.has(baseName)) continue;
+    const variantNames = [...new Set(Object.values(union.discriminator.mapping))];
+    const conflict = variantToBase.has(baseName)
+      ? `it is a variant of ${variantToBase.get(baseName)}`
+      : variantNames
+          .map((name) => {
+            if (variantToBase.has(name)) return `its variant ${name} is a variant of ${variantToBase.get(name)}`;
+            if (discriminatorBases.has(name) || lossy.has(name)) return `its variant ${name} has variants`;
+            return undefined;
+          })
+          .find((reason) => reason !== undefined);
+    if (conflict) {
+      onConflict(baseName, conflict);
+      continue;
+    }
+    discriminatorBases.add(baseName);
+    modelDiscriminators.set(baseName, union.discriminator);
+    for (const name of variantNames) variantToBase.set(name, baseName);
+    variantBases.set(baseName, union);
+  }
+
   // Build a map of base model name → discriminator wire-property name so the
   // model emitter can mark the discriminator field as internal-set.
   const discriminatorProperties = new Map<string, string>();
@@ -138,15 +217,36 @@ function restoreDiscriminatedBases(models: Model[], enriched: Model[]): DotnetMo
   }
 
   const discCtx: DiscriminatorContext = { discriminatorBases, variantToBase, discriminatorProperties };
-  return { models: dotnetModels, discCtx, modelDiscriminators };
+  return { models: dotnetModels, discCtx, modelDiscriminators, variantBases };
 }
 
 /**
  * The models as the .NET SDK emits them: enriched from the spec, with
- * discriminated bases keeping their common fields.
+ * discriminated bases keeping their common fields. `models` is the full list
+ * of the spec (`ctx.spec.models`), so that each entry point of the emitter
+ * gets the same bases.
  */
 export function prepareDotnetModels(models: Model[]): DotnetModels {
-  return restoreDiscriminatedBases(models, enrichModelsFromSpec(models));
+  return restoreDiscriminatedBases(models, enrichModelsFromSpec(models), findLossyDiscriminatedBases(models));
+}
+
+/**
+ * Publish the model aliases for an entry point that writes no model: the
+ * resources and the tests. `enriched` is `enrichModelsFromSpec(c.spec.models)`.
+ *
+ * The models of the discriminated families stay out of the aliases, as in
+ * `generateModels` (see `discriminatedFamily`). Thus a service and a test name
+ * the class that the models have. The function returns the models as the SDK
+ * emits them.
+ */
+function primeSpecModelAliases(c: EmitterContext, enriched: Model[]): DotnetModels {
+  const prepared = restoreDiscriminatedBases(c.spec.models, enriched, findLossyDiscriminatedBases(c.spec.models));
+  primeModelAliases(
+    enriched,
+    collectErrorOnlyModelNames({ services: c.spec.services, models: enriched }),
+    discriminatedFamily(prepared.discCtx),
+  );
+  return prepared;
 }
 
 export const dotnetEmitter: Emitter = {
@@ -164,7 +264,17 @@ export const dotnetEmitter: Emitter = {
       primeEnumAliases([...c.spec.enums, ...synEnumsForModels]);
     }
 
-    const { models: dotnetModels, discCtx, modelDiscriminators } = restoreDiscriminatedBases(models, enriched);
+    // The lossy bases come from `c.spec.models`, as in `generateTests`, so the
+    // models and the tests agree on the bases that decode to a variant.
+    const {
+      models: dotnetModels,
+      discCtx,
+      modelDiscriminators,
+    } = restoreDiscriminatedBases(models, enriched, findLossyDiscriminatedBases(c.spec.models), (baseName, reason) =>
+      console.warn(
+        `[oagen:dotnet] ${baseName} decodes to the base class, without the fields of its variants: ${reason}.`,
+      ),
+    );
     const files = generateModels(dotnetModels, c, discCtx);
 
     // Generate discriminator converters for oneOf unions with discriminator
@@ -194,6 +304,7 @@ export const dotnetEmitter: Emitter = {
           '        public override object? ReadJson(Newtonsoft.Json.JsonReader reader, Type objectType, object? existingValue, Newtonsoft.Json.JsonSerializer serializer)',
         );
         lines.push('        {');
+        lines.push(...RETURN_NULL_FOR_NULL_TOKEN);
         lines.push('            var jObject = JObject.Load(reader);');
         lines.push(`            var discriminatorValue = jObject[${csLiteral(disc.property)}]?.ToString();`);
         lines.push('            switch (discriminatorValue)');
@@ -228,8 +339,9 @@ export const dotnetEmitter: Emitter = {
       }
     }
 
-    // Generate converters for discriminated base models (model-level
-    // discriminators detected by enrichModelsFromSpec, e.g. EventSchema).
+    // Generate converters for discriminated base models: the model-level
+    // discriminators detected by enrichModelsFromSpec (e.g. EventSchema) and
+    // the lossy bases (e.g. RadarDetectionEvidence).
     // ReadJson uses Populate (not Deserialize) to avoid infinite recursion
     // with the [JsonConverter] attribute applied to the base class.
     // CanWrite is false so serialization uses the default path and never
@@ -267,6 +379,7 @@ export const dotnetEmitter: Emitter = {
         '        public override object? ReadJson(Newtonsoft.Json.JsonReader reader, Type objectType, object? existingValue, Newtonsoft.Json.JsonSerializer serializer)',
       );
       lines.push('        {');
+      lines.push(...RETURN_NULL_FOR_NULL_TOKEN);
       lines.push('            var jObject = JObject.Load(reader);');
       lines.push(`            var discriminatorValue = jObject[${csLiteral(disc.property)}]?.ToString();`);
       lines.push('');
@@ -331,10 +444,7 @@ export const dotnetEmitter: Emitter = {
     const synEnums = getSyntheticEnums();
     primeEnumAliases(synEnums.length > 0 ? [...c.spec.enums, ...synEnums] : c.spec.enums);
     const enrichedForAliases = enrichModelsFromSpec(c.spec.models);
-    primeModelAliases(
-      enrichedForAliases,
-      collectErrorOnlyModelNames({ services: c.spec.services, models: enrichedForAliases }),
-    );
+    primeSpecModelAliases(c, enrichedForAliases);
     const files = generateResources(services, c);
 
     // Also generate wrapper options classes
@@ -388,11 +498,12 @@ export const dotnetEmitter: Emitter = {
     const synEnumsForTests = getSyntheticEnums();
     primeEnumAliases(synEnumsForTests.length > 0 ? [...spec.enums, ...synEnumsForTests] : spec.enums);
     const enrichedForAliases = enrichModelsFromSpec(c.spec.models);
-    primeModelAliases(
-      enrichedForAliases,
-      collectErrorOnlyModelNames({ services: c.spec.services, models: enrichedForAliases }),
-    );
-    return prefixTestPaths(ensureTrailingNewlines(generateTests(spec, c)));
+    const { variantBases } = primeSpecModelAliases(c, enrichedForAliases);
+    const files = generateTests(spec, c, {
+      variantBases,
+      variantIsTestable: (name) => variantFileExistsAfterRun(name, c) && fixtureFileExistsAfterRun(name, c),
+    });
+    return prefixTestPaths(ensureTrailingNewlines(files));
   },
 
   buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {

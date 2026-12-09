@@ -16,7 +16,9 @@ import { generateClient } from './client.js';
 import { generateTests } from './tests.js';
 import { buildOperationsMap } from './manifest.js';
 import { UnionRegistry } from './type-map.js';
+import { modelsOfView, specOfView } from './variant-view.js';
 import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
+import { lossyBaseViewOf } from '../shared/discriminated-base.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
 
 /**
@@ -62,8 +64,12 @@ export const rustEmitter: Emitter = {
   language: 'rust',
 
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
-    unionRegistry.reset();
-    return ensureTrailingNewlines(generateModels(enrichModelsForRust(models), ctx, unionRegistry));
+    const view = lossyBaseViewOf(ctx);
+    unionRegistry.reset(view.lossy);
+    // The rewrite comes after the enrichment, so that it also reads the fields
+    // that the enrichment adds.
+    const written = modelsOfView(enrichModelsForRust(models), view);
+    return ensureTrailingNewlines(generateModels(written, view.prunedCtx, unionRegistry));
   },
 
   generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile[] {
@@ -72,7 +78,10 @@ export const rustEmitter: Emitter = {
   },
 
   generateResources(services: Service[], ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateResources(services, ctx, unionRegistry));
+    // The view gives each operation the response type that refers to the
+    // variants. The mounts come from the names of `services`, which the view
+    // does not change.
+    return ensureTrailingNewlines(generateResources(services, lossyBaseViewOf(ctx).prunedCtx, unionRegistry));
   },
 
   generateClient(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
@@ -91,7 +100,8 @@ export const rustEmitter: Emitter = {
   },
 
   generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateTests(spec, ctx));
+    const view = lossyBaseViewOf(ctx);
+    return ensureTrailingNewlines(generateTests(specOfView(spec, view), view.prunedCtx, unionRegistry));
   },
 
   buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {

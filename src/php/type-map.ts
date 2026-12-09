@@ -1,6 +1,7 @@
 import type { TypeRef, PrimitiveType, UnionType } from '@workos/oagen';
 import { mapTypeRef as irMapTypeRef } from '@workos/oagen';
 import { className, enumClassName } from './naming.js';
+import { discriminatedBaseName } from '../shared/discriminated-base.js';
 
 /**
  * Map an IR TypeRef to a PHP type hint string.
@@ -13,8 +14,8 @@ export function mapTypeRef(ref: TypeRef, opts?: { qualified?: boolean }): string
     array: (_ref, _items) => 'array',
     model: (r) => `${prefix}${className(r.name)}`,
     enum: (r) => `${prefix}${enumClassName(r.name)}`,
-    union: (r, variants) => joinUnionVariants(r, variants),
-    nullable: (_ref, inner) => `?${inner}`,
+    union: (r, variants) => joinUnionVariants(r, withBaseClass(r, variants, prefix)),
+    nullable: (_ref, inner) => nullableTypeHint(inner),
     literal: (r) =>
       typeof r.value === 'number'
         ? Number.isInteger(r.value)
@@ -39,7 +40,7 @@ export function mapTypeRefForPHPDoc(ref: TypeRef, opts?: { prefix?: string }): s
     array: (_ref, items) => `array<${items}>`,
     model: (r) => `${prefix}${className(r.name)}`,
     enum: (r) => `${prefix}${enumClassName(r.name)}`,
-    union: (r, variants) => joinDocUnionVariants(r, variants),
+    union: (r, variants) => joinDocUnionVariants(r, withBaseClass(r, variants, prefix)),
     nullable: (_ref, inner) => `${inner}|null`,
     literal: (r) =>
       typeof r.value === 'string'
@@ -51,6 +52,27 @@ export function mapTypeRefForPHPDoc(ref: TypeRef, opts?: { prefix?: string }): s
             : 'string',
     map: (_ref, value) => `array<string, ${value}>`,
   });
+}
+
+/**
+ * Widen a PHP type hint to accept null. `?T` is illegal for a union and for
+ * `mixed`, so those take the `|null` spelling and the bare `mixed`.
+ */
+export function nullableTypeHint(phpType: string): string {
+  if (phpType.startsWith('?') || phpType === 'mixed') return phpType;
+  if (phpType.includes('|')) return phpType.endsWith('|null') ? phpType : `${phpType}|null`;
+  return `?${phpType}`;
+}
+
+/**
+ * The types of a union that replaces a lossy discriminated base (see
+ * `discriminated-base.ts`): the variants, then the class of the base. The
+ * value has the base class when its discriminator value has no entry in the
+ * mapping (see `unionDispatchExpr`). Each other union keeps its variants.
+ */
+function withBaseClass(ref: UnionType, variants: string[], prefix: string): string[] {
+  const base = discriminatedBaseName(ref);
+  return base ? [...variants, `${prefix}${className(base)}`] : variants;
 }
 
 function mapPrimitive(ref: PrimitiveType): string {

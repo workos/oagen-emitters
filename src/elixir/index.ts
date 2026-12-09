@@ -14,6 +14,7 @@ import { generateResources } from './resources.js';
 import { generateTests } from './tests.js';
 import { buildOperationsMap } from './manifest.js';
 import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
+import { lossyBaseViewOf, rewriteLossyBaseFields } from '../shared/discriminated-base.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
 
 /** Ensure every generated file's content ends with a trailing newline. */
@@ -47,11 +48,31 @@ function enrichModelsForElixir(models: Model[], enums: Enum[]): Model[] {
   });
 }
 
+/*
+ * Lossy discriminated bases (see `../shared/discriminated-base.ts`).
+ *
+ * Each entry point reads the view of the run (`lossyBaseViewOf`). In that
+ * view, each reference to a lossy discriminated base is the discriminated
+ * union of its variants. The generators cast such a union with
+ * `Cast.discriminated/3`, as they do for `ApiKey.owner`, so the SDK decodes
+ * the reference to the struct of the variant.
+ *
+ * The generators read `view.prunedCtx`, which has no model for a base that no
+ * type names after the rewrite (`view.unreferenced`). Thus the SDK gets no
+ * module for a struct that no function returns. A base that a type still
+ * names keeps its module.
+ */
+
 export const elixirEmitter: Emitter = {
   language: 'elixir',
 
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateModels(enrichModelsForElixir(models, ctx.spec.enums), ctx));
+    const view = lossyBaseViewOf(ctx);
+    // The rewrite comes after the enrichment, so that it also reads the fields
+    // that the enrichment adds.
+    const enriched = enrichModelsForElixir(models, ctx.spec.enums);
+    const written = rewriteLossyBaseFields(enriched, view.lossy).filter((model) => !view.unreferenced.has(model.name));
+    return ensureTrailingNewlines(generateModels(written, view.prunedCtx));
   },
 
   generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile[] {
@@ -59,7 +80,7 @@ export const elixirEmitter: Emitter = {
   },
 
   generateResources(services: Service[], ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateResources(services, ctx));
+    return ensureTrailingNewlines(generateResources(services, lossyBaseViewOf(ctx).prunedCtx));
   },
 
   generateClient(): GeneratedFile[] {
@@ -79,11 +100,15 @@ export const elixirEmitter: Emitter = {
   },
 
   generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateTests(spec, ctx));
+    void spec;
+    const pruned = lossyBaseViewOf(ctx).prunedCtx;
+    return ensureTrailingNewlines(generateTests(pruned.spec, pruned));
   },
 
   buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {
-    return buildOperationsMap(spec, ctx);
+    // The view gives the same module names as in `generateResources`: a
+    // service takes the `Service` suffix only for a model that the SDK has.
+    return buildOperationsMap(spec, lossyBaseViewOf(ctx).prunedCtx);
   },
 
   fileHeader(): string {

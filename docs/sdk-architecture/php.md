@@ -104,6 +104,49 @@ value crosses the wire the same way in the two directions.
 - A property that the document itself names `additionalProperties`, with no
   keyword, is a normal property with that wire key.
 
+### Discriminated unions
+
+A property whose type is a union with a discriminator (`ApiKey.owner`) has the
+union of the variant classes as its type (`A|B`). `fromArray()` reads the
+discriminator and calls `fromArray()` of the class that the mapping gives:
+
+```php
+owner: match ($data['owner']['type'] ?? null) { 'a' => A::fromArray($data['owner']), 'b' => B::fromArray($data['owner']), default => throw new \UnexpectedValueException(...) },
+```
+
+- A union that can be null has the type `A|B|null`. PHP does not accept `?A|B`.
+- A value that can be null does not go to the `match`. A property has
+  `isset(...) ? match (...) : null`. An item of an array and a value of a map
+  have `$item !== null ? match (...) : null`.
+- A method whose response is a union that can be null has `null` in its return
+  type. It returns `null` for a null response before the `match` reads the
+  response (`$response !== null ? match (...) : null`). An item that can be
+  null in an array response has the guard of an item of an array property.
+  `HttpClient::request` gives `null` for a response with no body. It throws
+  `ApiException` for a body that is the JSON text `null`.
+- A discriminator value that the mapping does not have throws
+  `\UnexpectedValueException`.
+
+**Lossy discriminated bases.** A schema can be
+`allOf [base, { discriminator, oneOf }]` (`RadarDetectionEvidence`). Its IR
+model has the fields of the base only. The emitter changes each reference to
+such a schema into the discriminated union of its variants
+(`src/shared/discriminated-base.ts`):
+
+- The property has the type of each variant class and of the base class
+  (`A|B|Base`).
+- The `default` arm of the `match` does not throw. It decodes to the class of
+  the base (`default => Base::fromArray(...)`), which has the fields that each
+  variant has. The API can add a variant at any time.
+- The class of the base stays in the SDK.
+- A method whose response is the base decodes it with the same `match`. A
+  method whose response is an array of the base decodes each item with
+  `array_map`. The service imports each class that its `match` names.
+- Two references do not decode to the variant. A page of the base has the raw
+  items, because `requestPage` decodes the items of a page with one class name
+  (`modelClass`). A method whose response is a map returns the raw array, as
+  for each other map response.
+
 ## Enum Pattern
 
 PHP 8.1+ backed enums:

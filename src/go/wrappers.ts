@@ -8,6 +8,7 @@ import {
 } from './naming.js';
 import { sortPathParamsByTemplateOrder, paramsStructName } from './resources.js';
 import { CLIENT_SECRET_LOCAL, clientSecretLines } from './client-secret.js';
+import { responseUnion } from './unions.js';
 import { resolveWrapperParams, formatWrapperDescription, type ResolvedWrapperParam } from '../shared/wrapper-utils.js';
 import { lowerFirstForDoc, fieldDocComment } from '../shared/naming-utils.js';
 
@@ -144,8 +145,11 @@ function emitWrapperMethod(
   const method = goMethodName(wrapper.name);
   const paramsStruct = paramsStructName(mountName, method);
 
-  // Return type
-  const responseType = wrapper.responseModelName ? goClassName(wrapper.responseModelName) : null;
+  // Return type. A response that is a lossy discriminated base decodes into
+  // its wrapper, as in the method of an operation that has no split.
+  const responseType = wrapper.responseModelName
+    ? (responseUnion(op.response)?.name ?? goClassName(wrapper.responseModelName))
+    : null;
 
   // GoDoc
   lines.push(`// ${method} ${formatWrapperDescription(wrapper.name)}.`);

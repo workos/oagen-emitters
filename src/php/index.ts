@@ -20,6 +20,12 @@ import { generateTests } from './tests.js';
 import { buildOperationsMap } from './manifest.js';
 import { initializeEnumDedup } from './naming.js';
 import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
+import {
+  lossyBaseViewOf,
+  rewriteLossyBaseFields,
+  rewriteLossyBaseOperation,
+  type LossyBaseView,
+} from '../shared/discriminated-base.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
 
 /** Initialize enum deduplication from spec data. */
@@ -66,12 +72,48 @@ function enrichModelsForPhp(models: Model[], enums: Enum[]): Model[] {
   });
 }
 
+/*
+ * Lossy discriminated bases (see `../shared/discriminated-base.ts`).
+ *
+ * Each entry point reads the view of the run (`lossyBaseViewOf`). In that
+ * view, each reference to a lossy discriminated base is the discriminated
+ * union of its variants. The generators decode such a union with a `match` on
+ * the discriminator, as they do for `ApiKey.owner`. Thus a field, a response
+ * and each item of an array response decode to the class of the variant.
+ *
+ * Two references do not decode to the variant. The runtime decodes the items
+ * of a page with one class name, so a page of a lossy base has the raw items.
+ * A response that is a map of a lossy base stays the raw array.
+ *
+ * The generators read `view.ctx`, which keeps the base models. The class of a
+ * base is the type of a value whose discriminator value the mapping does not
+ * have (see `unionDispatchExpr`), and a parameter or a request body can refer
+ * to it.
+ */
+
+/**
+ * `services` with the response types of the view. The engine gives an entry
+ * point its own list of services (the surface of a scoped run), so the list is
+ * rewritten, and not replaced by the list of the view.
+ */
+function viewServices(services: Service[], view: LossyBaseView): Service[] {
+  if (view.lossy.size === 0) return services;
+  return services.map((service) => ({
+    ...service,
+    operations: service.operations.map((op) => rewriteLossyBaseOperation(op, view.lossy)),
+  }));
+}
+
 export const phpEmitter: Emitter = {
   language: 'php',
 
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
     ensureNamingInitialized(ctx);
-    return ensureTrailingNewlines(generateModels(enrichModelsForPhp(models, ctx.spec.enums), ctx));
+    const view = lossyBaseViewOf(ctx);
+    // The rewrite comes after the enrichment, so that it also reads the fields
+    // that the enrichment adds.
+    const enriched = enrichModelsForPhp(models, ctx.spec.enums);
+    return ensureTrailingNewlines(generateModels(rewriteLossyBaseFields(enriched, view.lossy), view.ctx));
   },
 
   generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile[] {
@@ -82,7 +124,8 @@ export const phpEmitter: Emitter = {
 
   generateResources(services: Service[], ctx: EmitterContext): GeneratedFile[] {
     ensureNamingInitialized(ctx);
-    return ensureTrailingNewlines(generateResources(services, ctx));
+    const view = lossyBaseViewOf(ctx);
+    return ensureTrailingNewlines(generateResources(viewServices(services, view), view.ctx));
   },
 
   generateClient(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
@@ -103,7 +146,18 @@ export const phpEmitter: Emitter = {
 
   generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
     ensureNamingInitialized(ctx);
-    return ensureTrailingNewlines(generateTests(spec, ctx));
+    const view = lossyBaseViewOf(ctx);
+    // The engine gives the reachable models and the surface services of the
+    // run, so `spec` is rewritten, and not replaced by the spec of the view.
+    const written =
+      view.lossy.size === 0
+        ? spec
+        : {
+            ...spec,
+            models: rewriteLossyBaseFields(spec.models, view.lossy),
+            services: viewServices(spec.services, view),
+          };
+    return ensureTrailingNewlines(generateTests(written, view.ctx));
   },
 
   buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {

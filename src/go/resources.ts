@@ -11,6 +11,7 @@ import type {
 import { planOperation, toSnakeCase } from '@workos/oagen';
 import { isListWrapperModel } from './models.js';
 import { mapTypeRef, mapTypeRefValue } from './type-map.js';
+import { fixtureArm, responseUnion } from './unions.js';
 import {
   className,
   domainFieldName,
@@ -155,7 +156,7 @@ function generateServiceFile(mountName: string, operations: Operation[], ctx: Em
   // Go method name when mounted from different IR services.
   const emittedMethods = new Set<string>();
   for (const op of operations) {
-    const plan = planOperation(op);
+    const plan = planGoOperation(op);
     const method = resolveGoMethodName(op, mountName, ctx);
 
     if (emittedMethods.has(method)) continue;
@@ -710,7 +711,7 @@ function generateMethod(
   } else if (deleteWithoutResponse) {
     returnType = 'error';
   } else if (plan.responseModelName) {
-    const respType = className(plan.responseModelName);
+    const respType = responseTypeName(op, plan.responseModelName);
     if (isArrayResponse) {
       returnType = `([]${respType}, error)`;
     } else {
@@ -813,7 +814,7 @@ function generateMethod(
     );
     lines.push('\treturn err');
   } else if (plan.responseModelName) {
-    const respType = className(plan.responseModelName);
+    const respType = responseTypeName(op, plan.responseModelName);
     if (isArrayResponse) {
       lines.push(`\tvar result []${respType}`);
       lines.push(
@@ -960,7 +961,7 @@ function emitGetWithHiddenParams(
     lines.push(`\t_, err := s.client.request(ctx, "GET", ${pathExpr}, query, nil, nil, opts)`);
     lines.push('\treturn err');
   } else if (plan.responseModelName) {
-    const respType = className(plan.responseModelName);
+    const respType = responseTypeName(op, plan.responseModelName);
     if (isArrayResponse) {
       lines.push(`\tvar result []${respType}`);
       lines.push(`\t_, err := s.client.request(ctx, "GET", ${pathExpr}, query, nil, &result, opts)`);
@@ -1242,7 +1243,7 @@ function emitBodyWithHiddenParams(
     );
     lines.push('\treturn err');
   } else if (plan.responseModelName) {
-    const respType = className(plan.responseModelName);
+    const respType = responseTypeName(op, plan.responseModelName);
     if (isArrayResponse) {
       lines.push(`\tvar result []${respType}`);
       lines.push(
@@ -1363,6 +1364,32 @@ export function makeOptional(goType: string): string {
 }
 
 /**
+ * The plan of `op` for this emitter.
+ *
+ * A response that decodes into the wrapper of a lossy discriminated base
+ * (see unions.ts) is a model response. The engine gives a union response the
+ * model of its first variant, and gives an array of a union no model. The
+ * plan names the variant of the arm that a test reads: the method returns
+ * the response, also for an array, and the test has a fixture of that model.
+ * `responseTypeName` gives the Go type of the response.
+ */
+export function planGoOperation(op: Operation): OperationPlan {
+  const plan = planOperation(op);
+  const union = responseUnion(op.response);
+  const arm = union && fixtureArm(union);
+  if (!arm) return plan;
+  return { ...plan, responseModelName: arm.modelName, isModelResponse: true };
+}
+
+/**
+ * The Go type that the response of `op` decodes into: the wrapper of a lossy
+ * discriminated base, or the struct of the response model `modelName`.
+ */
+function responseTypeName(op: Operation, modelName: string): string {
+  return responseUnion(op.response)?.name ?? className(modelName);
+}
+
+/**
  * Resolve the iterator item type for pagination. If the item type is a list
  * wrapper model (which we skip in models.ts), unwrap it to the actual data item.
  */
@@ -1378,6 +1405,9 @@ function resolveIteratorItemType(itemType: import('@workos/oagen').TypeRef, ctx:
     }
     return className(itemType.name);
   }
+  // A page of a lossy discriminated base: each item decodes into the wrapper.
+  const union = responseUnion(itemType);
+  if (union) return union.name;
   return mapTypeRefValue(itemType);
 }
 

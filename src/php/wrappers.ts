@@ -1,10 +1,11 @@
 import { phpStringLiteral } from './strings.js';
 import type { EmitterContext, ResolvedOperation, ResolvedWrapper, TypeRef } from '@workos/oagen';
-import { mapTypeRef, mapTypeRefForPHPDoc } from './type-map.js';
+import { mapTypeRef, mapTypeRefForPHPDoc, nullableTypeHint } from './type-map.js';
 import { className, fieldName, toCamelCase } from './naming.js';
 import { phpDocComment } from './utils.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { buildPhpPathExpression } from './path-expression.js';
+import { unionResponse, unionResponseReturn, unionResponseType } from './union-response.js';
 
 /**
  * Generate PHP wrapper methods for split union operations.
@@ -36,9 +37,15 @@ function emitWrapperMethod(
     const nullSuffix = isOptional && !docType.endsWith('|null') ? '|null' : '';
     docParts.push(`@param ${docType}${nullSuffix} $${fieldName(paramName)}`);
   }
-  const op2 = resolvedOp.operation;
-  const returnDocType = op2.response.kind === 'model' ? `\\${ns}\\Resource\\${className(op2.response.name)}` : 'mixed';
-  docParts.push(`@return ${returnDocType}`);
+  const op = resolvedOp.operation;
+  // A dispatched union decodes to the variant that its discriminator selects.
+  const union = unionResponse(op);
+  const responseType = union
+    ? unionResponseType(union, ns)
+    : op.response.kind === 'model'
+      ? `\\${ns}\\Resource\\${className(op.response.name)}`
+      : 'mixed';
+  docParts.push(`@return ${responseType}`);
   docParts.push(`@throws \\${ns}\\Exception\\WorkOSException`);
   lines.push(...phpDocComment(docParts.join('\n'), 4));
 
@@ -52,8 +59,7 @@ function emitWrapperMethod(
     if (field) {
       const phpType = mapTypeRef(field.type);
       if (isOptional) {
-        const nullableType = phpType.startsWith('?') ? phpType : `?${phpType}`;
-        optionalParamLines.push(`        ${nullableType} $${phpName} = null,`);
+        optionalParamLines.push(`        ${nullableTypeHint(phpType)} $${phpName} = null,`);
       } else {
         requiredParams.push(`        ${phpType} $${phpName},`);
       }
@@ -71,8 +77,6 @@ function emitWrapperMethod(
   }
 
   // Return type
-  const op = resolvedOp.operation;
-  const responseType = op.response.kind === 'model' ? `\\${ns}\\Resource\\${className(op.response.name)}` : 'mixed';
   lines.push(`    ): ${responseType} {`);
 
   // Build body using array_filter for consistency
@@ -119,7 +123,9 @@ function emitWrapperMethod(
   lines.push('            options: $options,');
   lines.push('        );');
 
-  if (op.response.kind === 'model') {
+  if (union) {
+    lines.push(unionResponseReturn(union));
+  } else if (op.response.kind === 'model') {
     lines.push(`        return ${className(op.response.name)}::fromArray($response);`);
   } else {
     lines.push('        return $response;');

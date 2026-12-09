@@ -25,8 +25,11 @@ import {
   toCamelCase,
   toPascalCase,
 } from './naming.js';
-import { isListWrapperModel } from './models.js';
-import { generateFixtures } from './fixtures.js';
+import { isDispatchedUnion, isListWrapperModel, type DispatchedUnion } from './models.js';
+import { generateFixtures, generateModelFixture, unionFixtureVariant } from './fixtures.js';
+import { unionResponse } from './union-response.js';
+import { discriminatedBaseName } from '../shared/discriminated-base.js';
+import { isPlainObject } from '../shared/fixture-examples.js';
 import { catchAllField, catchAllFixtureKey } from '../shared/model-utils.js';
 import {
   getMountTarget,
@@ -169,6 +172,10 @@ function generateMountGroupTest(
     lines.push('    {');
 
     const expectedPath = buildExpectedPath(op, ctx);
+    // The method decodes a dispatched union response to one variant, and the
+    // test gives it the fixture of that variant.
+    const unionSample = unionResponseSample(op, ctx);
+    const responseModelName = unionSample?.modelName ?? plan.responseModelName;
 
     if (isDeleteWithoutResponse(plan)) {
       lines.push("        $client = $this->createMockClient([['status' => 204]]);");
@@ -196,6 +203,22 @@ function generateMountGroupTest(
       lines.push(`        $this->assertStringEndsWith('${expectedPath}', $request->getUri()->getPath());`);
       // Query string serialization assertions
       emitQueryAssertions(lines, op, ctx, hidden);
+    } else if (plan.isPaginated) {
+      // The items of the page are no model (a union, a scalar): the runtime
+      // has no class to decode them with, and the page holds the raw items.
+      lines.push(
+        "        $client = $this->createMockClient([['status' => 200, 'body' => ['data' => [], 'list_metadata' => []]]]);",
+      );
+      lines.push(
+        `        $result = $client->${accessor}()->${method}(${buildTestArgs(op, ctx, { includeOptional: true, hidden, baseline })});`,
+      );
+      lines.push(`        $this->assertInstanceOf(\\${ns}\\PaginatedResponse::class, $result);`);
+      // Request assertions
+      lines.push('        $request = $this->getLastRequest();');
+      lines.push(`        $this->assertSame('${op.httpMethod.toUpperCase()}', $request->getMethod());`);
+      lines.push(`        $this->assertStringEndsWith('${expectedPath}', $request->getUri()->getPath());`);
+      // Query string serialization assertions
+      emitQueryAssertions(lines, op, ctx, hidden);
     } else if (isRedirectEndpoint(op, resolvedOp)) {
       // Redirect endpoint: URL is built locally, no HTTP request made.
       // Pass all params (including optional) to verify they appear in the URL.
@@ -207,10 +230,17 @@ function generateMountGroupTest(
       lines.push(`        $this->assertStringContainsString('${expectedPath}', $result);`);
       // Query param assertions for the generated URL
       emitRedirectQueryAssertions(lines, op, ctx, hidden, resolvedOp);
-    } else if (plan.responseModelName) {
-      const modelName = className(plan.responseModelName);
-      const fixtureStem = `${fixtureName(plan.responseModelName)}`;
+    } else if (responseModelName) {
+      const modelName = className(responseModelName);
+      const fixtureStem = `${fixtureName(responseModelName)}`;
       lines.push(`        $fixture = $this->loadFixture('${fixtureStem}');`);
+      if (unionSample?.pin) {
+        // The fixture of the variant does not have the discriminator value
+        // that selects the variant.
+        lines.push(
+          `        $fixture[${phpStringLiteral(unionSample.property)}] = ${phpStringLiteral(unionSample.value)};`,
+        );
+      }
       if (op.response.kind === 'array') {
         lines.push("        $client = $this->createMockClient([['status' => 200, 'body' => [$fixture]]]);");
       } else {
@@ -222,16 +252,18 @@ function generateMountGroupTest(
       if (op.response.kind === 'array') {
         lines.push('        $this->assertIsArray($result);');
         lines.push(`        $this->assertInstanceOf(\\${ns}\\Resource\\${modelName}::class, $result[0]);`);
-        emitFieldHydrationAssertions(lines, plan.responseModelName, '$result[0]', '$fixture', ctx);
+        emitFieldHydrationAssertions(lines, responseModelName, '$result[0]', '$fixture', ctx);
+        emitVariantAssertions(lines, responseModelName, '$result[0]', ctx);
         // Round-trip: fromArray -> toArray must not throw
         lines.push('        $this->assertIsArray($result[0]->toArray());');
-        emitCatchAllAssertions(lines, plan.responseModelName, '$result[0]', ctx);
+        emitCatchAllAssertions(lines, responseModelName, '$result[0]', ctx);
       } else {
         lines.push(`        $this->assertInstanceOf(\\${ns}\\Resource\\${modelName}::class, $result);`);
-        emitFieldHydrationAssertions(lines, plan.responseModelName, '$result', '$fixture', ctx);
+        emitFieldHydrationAssertions(lines, responseModelName, '$result', '$fixture', ctx);
+        emitVariantAssertions(lines, responseModelName, '$result', ctx);
         // Round-trip: fromArray -> toArray must not throw
         lines.push('        $this->assertIsArray($result->toArray());');
-        emitCatchAllAssertions(lines, plan.responseModelName, '$result', ctx);
+        emitCatchAllAssertions(lines, responseModelName, '$result', ctx);
       }
       // Request assertions
       lines.push('        $request = $this->getLastRequest();');
@@ -266,7 +298,10 @@ function generateMountGroupTest(
       emitted.add(testName);
 
       const op = resolved.operation;
-      const responseModel = op.response.kind === 'model' ? op.response.name : null;
+      const unionSample = unionResponseSample(op, ctx);
+      const responseModel = unionSample?.modelName ?? (op.response.kind === 'model' ? op.response.name : null);
+      // The wrapper decodes an array of a dispatched union item by item.
+      const isUnionArray = unionSample !== undefined && op.response.kind === 'array';
 
       lines.push('');
       lines.push(`    public function ${testName}(): void`);
@@ -279,9 +314,17 @@ function generateMountGroupTest(
         const modelName = className(responseModel);
         const fixtureStem = `${fixtureName(responseModel)}`;
         lines.push(`        $fixture = $this->loadFixture('${fixtureStem}');`);
-        lines.push("        $client = $this->createMockClient([['status' => 200, 'body' => $fixture]]);");
+        if (unionSample?.pin) {
+          lines.push(
+            `        $fixture[${phpStringLiteral(unionSample.property)}] = ${phpStringLiteral(unionSample.value)};`,
+          );
+        }
+        const body = isUnionArray ? '[$fixture]' : '$fixture';
+        lines.push(`        $client = $this->createMockClient([['status' => 200, 'body' => ${body}]]);`);
         lines.push(`        $result = $client->${accessor}()->${method}(${wrapperArgs});`);
-        lines.push(`        $this->assertInstanceOf(\\${ns}\\Resource\\${modelName}::class, $result);`);
+        lines.push(
+          `        $this->assertInstanceOf(\\${ns}\\Resource\\${modelName}::class, ${isUnionArray ? '$result[0]' : '$result'});`,
+        );
       } else {
         lines.push("        $client = $this->createMockClient([['status' => 200, 'body' => []]]);");
         lines.push(`        $client->${accessor}()->${method}(${wrapperArgs});`);
@@ -610,6 +653,104 @@ function emitFieldHydrationAssertions(
     // The fixture key `f.name` is the WIRE key and stays unchanged.
     const phpProp = domainFieldName(f);
     lines.push(`        $this->assertSame(${fixtureVar}['${f.name}'], ${resultVar}->${phpProp});`);
+  }
+}
+
+/**
+ * The variant that the test of a dispatched union response uses: the model
+ * whose fixture the mock returns, and the discriminator value that selects it.
+ * `pin` is true when the fixture of the model does not have that value (the
+ * model has no literal for its discriminator property), so the test must set
+ * it.
+ */
+function unionResponseSample(
+  op: Operation,
+  ctx: EmitterContext,
+): { property: string; value: string; modelName: string; pin: boolean } | undefined {
+  const response = unionResponse(op);
+  if (!response) return undefined;
+  const variant = unionFixtureVariant(response.union);
+  const field = ctx.spec.models
+    .find((m) => m.name === variant.modelName)
+    ?.fields.find((f) => f.name === variant.property);
+  const pin = !(field?.type.kind === 'literal' && field.type.value === variant.value && field.example === undefined);
+  return { ...variant, pin };
+}
+
+/**
+ * Where a field holds a union that replaces a lossy discriminated base (see
+ * `discriminated-base.ts`): the value itself, each item of an array, or each
+ * value of a map. `undefined` for each other field.
+ */
+function variantPosition(ref: TypeRef): { union: DispatchedUnion; kind: 'value' | 'array' | 'map' } | undefined {
+  const bare = (type: TypeRef): TypeRef => (type.kind === 'nullable' ? type.inner : type);
+  const type = bare(ref);
+  const kind = type.kind === 'array' ? 'array' : type.kind === 'map' ? 'map' : 'value';
+  const union = bare(type.kind === 'array' ? type.items : type.kind === 'map' ? type.valueType : type);
+  return isDispatchedUnion(union) && discriminatedBaseName(union) !== undefined ? { union, kind } : undefined;
+}
+
+/**
+ * Emit the assertions for each field of a response model that holds a union
+ * that replaces a lossy discriminated base: the value has the class of the
+ * variant that the fixture shows, and the field is the same after a round trip
+ * through JSON.
+ *
+ * A union that the IR has throws for a discriminator value that the mapping
+ * does not have, so the decode of the fixture already proves its dispatch. A
+ * union with a base class does not throw. Without these assertions a dispatch
+ * that fails gives the base class, the variant fields are lost, and no test
+ * fails.
+ */
+function emitVariantAssertions(lines: string[], modelName: string, resultVar: string, ctx: EmitterContext): void {
+  const model = ctx.spec.models.find((m) => m.name === modelName);
+  if (!model) return;
+  // The catch-all map has its own assertions (`emitCatchAllAssertions`).
+  const catchAll = catchAllField(model);
+  const positions = model.fields.flatMap((field) => {
+    const position = field === catchAll ? undefined : variantPosition(field.type);
+    return position ? [{ field, ...position }] : [];
+  });
+  if (positions.length === 0) return;
+
+  const modelMap = new Map(ctx.spec.models.map((m) => [m.name, m]));
+  const enumMap = new Map(ctx.spec.enums.map((e) => [e.name, e]));
+  const fixture = generateModelFixture(model, modelMap, enumMap);
+  const resource = (name: string) => `\\${ctx.namespacePascal}\\Resource\\${className(name)}`;
+  let hasRoundTrip = false;
+  for (const { field, union, kind } of positions) {
+    // DOMAIN identifier: the deserialized model's PHP property. The fixture
+    // key `field.name` is the WIRE key.
+    const prop = `${resultVar}->${domainFieldName(field)}`;
+    const value: unknown = fixture[field.name];
+    // The sample of the union in the fixture, and the PHP expression for it.
+    let sample: unknown = value;
+    let element = prop;
+    if (kind === 'array') {
+      sample = Array.isArray(value) ? value[0] : undefined;
+      element = `${prop}[0]`;
+    } else if (kind === 'map') {
+      const key = isPlainObject(value) ? Object.keys(value)[0] : undefined;
+      sample = key === undefined ? undefined : (value as Record<string, unknown>)[key];
+      element = `${prop}[${phpStringLiteral(key ?? '')}]`;
+    }
+    if (!isPlainObject(sample)) continue;
+
+    const { property, mapping } = union.discriminator;
+    const variantName: string | undefined = mapping[String(sample[property])];
+    lines.push(
+      `        $this->assertInstanceOf(${resource(variantName ?? discriminatedBaseName(union)!)}::class, ${element});`,
+    );
+    // `toArray()` writes the discriminator value back only for a variant that
+    // has the property as a field.
+    if (variantName && !modelMap.get(variantName)?.fields.some((f) => f.name === property)) continue;
+    if (!hasRoundTrip) {
+      hasRoundTrip = true;
+      lines.push(
+        `        $roundTrip = ${resource(modelName)}::fromArray(json_decode(json_encode(${resultVar}), true));`,
+      );
+    }
+    lines.push(`        $this->assertEquals(${prop}, $roundTrip->${domainFieldName(field)});`);
   }
 }
 

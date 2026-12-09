@@ -3,6 +3,7 @@ import { walkTypeRef } from '@workos/oagen';
 import { moduleName } from './naming.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import { catchAllField, catchAllFixtureKey, typeRefersToModel } from '../shared/model-utils.js';
+import { discriminatedBaseName } from '../shared/discriminated-base.js';
 
 /**
  * Generate JSON test fixture files under `tests/fixtures/`. The Rust tests
@@ -187,9 +188,31 @@ export function exampleFor(
       if (result === null) {
         result = exampleFor(type.variants[0]!, modelMap, enumMap, visiting, fieldName);
       }
-      return result;
+      return pinBaseDiscriminator(type, result, visiting);
     }
   }
+}
+
+/**
+ * The example of the first variant of `union`, with the discriminator set to
+ * the value that selects that variant. It changes only the union of a lossy
+ * discriminated base (`discriminatedBaseName`). The fixture of the base model
+ * had the same pin (`discriminatedVariantFixture`), so a reference to the
+ * base keeps its fixture.
+ *
+ * It sets no discriminator when the variant model is in progress: the
+ * recursion guard gave `{}` for it, and a discriminator would tell the SDK to
+ * read `{}` as that variant.
+ */
+function pinBaseDiscriminator(union: TypeRef & { kind: 'union' }, example: unknown, visiting: Set<string>): unknown {
+  const first = union.variants[0]!;
+  if (discriminatedBaseName(union) === undefined || !union.discriminator || first.kind !== 'model') return example;
+  if (visiting.has(first.name)) return example;
+  if (typeof example !== 'object' || example === null || Array.isArray(example)) return example;
+  const value = Object.entries(union.discriminator.mapping).find(([, name]) => name === first.name)?.[0];
+  if (value === undefined) return example;
+  (example as Record<string, unknown>)[union.discriminator.property] = value;
+  return example;
 }
 
 /**

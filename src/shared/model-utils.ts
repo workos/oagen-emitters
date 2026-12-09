@@ -820,6 +820,38 @@ export function detectDiscriminators(models: Model[]): Model[] {
 }
 
 /**
+ * Whether `enrichModelsFromSpec` reads the `oneOf` variants of a raw schema.
+ * The schema must have a `oneOf`, as its own keyword or in a member of its
+ * `allOf`.
+ */
+function readsOneOfVariants(rawSchema: Record<string, any>): boolean {
+  const hasOneOf = rawSchema.oneOf || rawSchema.allOf?.some((s: any) => s.oneOf);
+  if (!hasOneOf) return false;
+
+  // Skip schemas with explicit discriminator -- those are intentional unions
+  const hasDiscriminator =
+    rawSchema.discriminator ||
+    rawSchema.oneOf?.some((v: any) => v.discriminator) ||
+    rawSchema.allOf?.some((s: any) => s.discriminator || s.oneOf?.some((v: any) => v.discriminator));
+  return !hasDiscriminator;
+}
+
+/**
+ * Whether `enrichModelsFromSpec` reads the `oneOf` variants of the model
+ * `name`. When it does, it gives the fields of the variants to the model, or
+ * it makes the model a dispatcher (an implicit discriminator).
+ *
+ * The result is `false` for a schema that has an explicit discriminator, for
+ * a schema that has no `oneOf`, for a name that the raw spec does not have,
+ * and when no raw spec is available. `enrichModelsFromSpec` keeps the fields
+ * of such a model as the IR has them.
+ */
+export function enrichmentReadsVariants(name: string): boolean {
+  const rawSchema = lookupRawSchema(name);
+  return !!rawSchema && readsOneOfVariants(rawSchema);
+}
+
+/**
  * Enrich IR models by flattening oneOf/allOf+oneOf variant fields from the raw spec.
  *
  * For models with 0 fields whose raw spec schema is a pure oneOf:
@@ -866,15 +898,7 @@ export function enrichModelsFromSpec(models: Model[], enums: Enum[] = []): Model
     const rawSchema = lookupRawSchema(model.name);
     if (!rawSchema) return model;
 
-    const hasOneOf = rawSchema.oneOf || rawSchema.allOf?.some((s: any) => s.oneOf);
-    if (!hasOneOf) return model;
-
-    // Skip schemas with explicit discriminator -- those are intentional unions
-    const hasDiscriminator =
-      rawSchema.discriminator ||
-      rawSchema.oneOf?.some((v: any) => v.discriminator) ||
-      rawSchema.allOf?.some((s: any) => s.discriminator || s.oneOf?.some((v: any) => v.discriminator));
-    if (hasDiscriminator) return model;
+    if (!readsOneOfVariants(rawSchema)) return model;
 
     // Detect implicit discriminators: allOf+oneOf where all variants share a
     // property with const values (e.g., EventSchema with event: const: "user.created").

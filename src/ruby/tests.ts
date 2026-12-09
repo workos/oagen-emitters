@@ -39,6 +39,7 @@ import {
   catchAllFixtureKey,
 } from '../shared/model-utils.js';
 import { classifyUnassignedModel } from './models.js';
+import { isVariantUnion, variantModels, variantOperation } from './discriminated-base.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { buildGroupOwnerMap, pickVariantParamType } from './parameter-groups.js';
 
@@ -55,7 +56,9 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
   const files: GeneratedFile[] = [];
 
   const groups = scopedMountGroups(ctx);
-  const models = spec.models as Model[];
+  // The models that have a class. A field that refers to a lossy discriminated
+  // base refers to the union of its variants (see discriminated-base.ts).
+  const models = variantModels(spec.models as Model[], ctx);
   const modelByName = new Map<string, Model>();
   for (const m of models) modelByName.set(m.name, m);
 
@@ -103,12 +106,22 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
       // Build the exact stub URL with path params substituted.
       const stubUrl = buildStubUrl(op);
 
+      // The response type as the method decodes it: the union of the variants
+      // for a lossy discriminated base.
+      const response = variantOperation(op, ctx).response;
       const isList =
-        (op.response.kind === 'model' &&
-          modelByName.get(op.response.name) &&
-          (isListWrapperModel(modelByName.get(op.response.name)!) || false)) ||
+        (response.kind === 'model' &&
+          modelByName.get(response.name) &&
+          (isListWrapperModel(modelByName.get(response.name)!) || false)) ||
         // Also detect paginated endpoints whose IR response is typed as array
         isPaginatedBareArray(op);
+      // A response that is a discriminated union, or a page or an array of
+      // one, gets a body with the discriminator of a variant. The test then
+      // shows that the method gives the class of that variant.
+      const itemType = isList ? pageItemType(response, modelByName) : response.kind === 'array' ? response.items : null;
+      const sample = variantSample(itemType === null ? response : itemType, modelByName);
+      const resultLines = (args: string): string[] =>
+        resultCheckLines(`@client.${prop}.${method}(${args})`, isList, response, sample);
 
       const _isDelete = op.httpMethod.toLowerCase() === 'delete';
       const httpMethodSym = `:${op.httpMethod.toLowerCase()}`;
@@ -125,19 +138,7 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
       lines.push(`  def test_${method}_returns_expected_result`);
       lines.push(`    stub_request(${httpMethodSym}, ${stubRegex})`);
       if (bodyMatcher) lines.push(`      .with(body: ${bodyMatcher})`);
-      if (isList) {
-        lines.push(`      .to_return(body: '{"data": [], "list_metadata": {}}', status: 200)`);
-        lines.push(`    result = @client.${prop}.${method}(${callArgs})`);
-        lines.push('    assert_kind_of WorkOS::Types::ListStruct, result');
-      } else if (op.response.kind === 'primitive') {
-        lines.push(`      .to_return(body: "{}", status: 200)`);
-        lines.push(`    result = @client.${prop}.${method}(${callArgs})`);
-        lines.push('    assert_nil result');
-      } else {
-        lines.push(`      .to_return(body: "{}", status: 200)`);
-        lines.push(`    result = @client.${prop}.${method}(${callArgs})`);
-        lines.push('    refute_nil result');
-      }
+      lines.push(...resultLines(callArgs));
       lines.push('  end');
 
       // Per-variant tests: for every parameter group with more than one
@@ -163,19 +164,7 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
           lines.push(`  def test_${method}_${suffix}_returns_expected_result`);
           lines.push(`    stub_request(${httpMethodSym}, ${stubRegex})`);
           if (variantBodyMatcher) lines.push(`      .with(body: ${variantBodyMatcher})`);
-          if (isList) {
-            lines.push(`      .to_return(body: '{"data": [], "list_metadata": {}}', status: 200)`);
-            lines.push(`    result = @client.${prop}.${method}(${variantCallArgs})`);
-            lines.push('    assert_kind_of WorkOS::Types::ListStruct, result');
-          } else if (op.response.kind === 'primitive') {
-            lines.push(`      .to_return(body: "{}", status: 200)`);
-            lines.push(`    result = @client.${prop}.${method}(${variantCallArgs})`);
-            lines.push('    assert_nil result');
-          } else {
-            lines.push(`      .to_return(body: "{}", status: 200)`);
-            lines.push(`    result = @client.${prop}.${method}(${variantCallArgs})`);
-            lines.push('    refute_nil result');
-          }
+          lines.push(...resultLines(variantCallArgs));
           lines.push('  end');
         }
       }
@@ -241,6 +230,79 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
   return files;
 }
 
+/** One variant of a discriminated union: the value of the discriminator, and the model that it names. */
+interface VariantSample {
+  property: string;
+  value: string;
+  model: string;
+}
+
+/**
+ * The first variant of the discriminated union `ref` whose model is in
+ * `modelByName`, or undefined for each other type. `ref` can be the union or
+ * a nullable union.
+ */
+function variantSample(ref: TypeRef | undefined, modelByName: ReadonlyMap<string, Model>): VariantSample | undefined {
+  const union = ref?.kind === 'nullable' ? ref.inner : ref;
+  if (union?.kind !== 'union' || !union.discriminator) return undefined;
+  for (const [value, model] of Object.entries(union.discriminator.mapping)) {
+    if (modelByName.has(model)) return { property: union.discriminator.property, value, model };
+  }
+  return undefined;
+}
+
+/** The type of the items of a page: the items of `data` of a list wrapper, or the items of an array. */
+function pageItemType(response: TypeRef, modelByName: ReadonlyMap<string, Model>): TypeRef | undefined {
+  if (response.kind === 'array') return response.items;
+  if (response.kind !== 'model') return undefined;
+  const data = modelByName.get(response.name)?.fields.find((field) => field.name === 'data');
+  return data?.type.kind === 'array' ? data.type.items : undefined;
+}
+
+/** The JSON object `{ property: value }` of a variant, as a Ruby string in single quotes. */
+function variantBody(sample: VariantSample): string {
+  return JSON.stringify({ [sample.property]: sample.value })
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'");
+}
+
+/**
+ * The lines of a test that give the stub its response, call the method
+ * (`call`) and check the result.
+ */
+function resultCheckLines(
+  call: string,
+  isList: boolean,
+  response: TypeRef,
+  sample: VariantSample | undefined,
+): string[] {
+  const lines: string[] = [];
+  if (isList) {
+    const items = sample ? variantBody(sample) : '';
+    lines.push(`      .to_return(body: '{"data": [${items}], "list_metadata": {}}', status: 200)`);
+    lines.push(`    result = ${call}`);
+    lines.push('    assert_kind_of WorkOS::Types::ListStruct, result');
+    if (sample) lines.push(`    assert_kind_of WorkOS::${className(sample.model)}, result.data.first`);
+  } else if (response.kind === 'primitive') {
+    lines.push(`      .to_return(body: "{}", status: 200)`);
+    lines.push(`    result = ${call}`);
+    lines.push('    assert_nil result');
+  } else if (sample && response.kind === 'array') {
+    lines.push(`      .to_return(body: '[${variantBody(sample)}]', status: 200)`);
+    lines.push(`    result = ${call}`);
+    lines.push(`    assert_kind_of WorkOS::${className(sample.model)}, result.first`);
+  } else if (sample) {
+    lines.push(`      .to_return(body: '${variantBody(sample)}', status: 200)`);
+    lines.push(`    result = ${call}`);
+    lines.push(`    assert_kind_of WorkOS::${className(sample.model)}, result`);
+  } else {
+    lines.push(`      .to_return(body: "{}", status: 200)`);
+    lines.push(`    result = ${call}`);
+    lines.push('    refute_nil result');
+  }
+  return lines;
+}
+
 const LEGACY_ROUNDTRIP_PATH = 'test/workos/test_model_round_trip.rb';
 
 /**
@@ -270,9 +332,13 @@ const LEGACY_ROUNDTRIP_PATH = 'test/workos/test_model_round_trip.rb';
  */
 function generateModelRoundTripTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
   const skipScaffolding = buildListScaffoldingSkip(spec.models as Model[], spec.services);
-  const models = (spec.models as Model[]).filter((m) => !skipScaffolding(m));
+  const placedModels = (spec.models as Model[]).filter((m) => !skipScaffolding(m));
+  // The models that have a class, as `generateModels` writes them (see
+  // discriminated-base.ts). The placement reads the models before that step,
+  // as `generateModels` does.
+  const models = variantModels(placedModels, ctx);
   const enumNames = new Set(spec.enums.map((e) => e.name));
-  const modelToService = assignModelsByPrimarySurface(models, ctx.spec.services, ctx.modelHints);
+  const modelToService = assignModelsByPrimarySurface(placedModels, ctx.spec.services, ctx.modelHints);
   const mountDirMap = buildMountDirMap(ctx);
   const dirFor = (modelName: string): string => {
     const service = modelToService.get(modelName);
@@ -333,6 +399,7 @@ function buildDirRoundTripFile(
   const path = `test/workos/test_${dirName.replace(/\//g, '_')}_model_round_trip.rb`;
   const scoped = isScopedRun(ctx);
   const modelNames = new Set(ctx.spec.models.map((m) => m.name));
+  const specModelByName = new Map(ctx.spec.models.map((m) => [m.name, m]));
 
   const newBlocks: AggregateBlock[] = [];
   const emitted = new Set<string>();
@@ -357,6 +424,7 @@ function buildDirRoundTripFile(
     // Build a fixture hash with string keys and stub values for every field.
     const fixtureEntries: string[] = [];
     const assertions: string[] = [];
+    const variantAssertions: string[] = [];
     const catchAllAssertions: string[] = [];
     const catchAll = catchAllField(model);
     const dedupFields = new Set<string>();
@@ -387,6 +455,30 @@ function buildDirRoundTripFile(
           );
         }
         catchAllAssertions.push(`    assert_equal json, WorkOS::${className(model.name)}.new(json).to_h`);
+        continue;
+      }
+      // A field that is the union of a lossy discriminated base gets the
+      // discriminator of a variant. The model then makes the class of that
+      // variant: from JSON, and from a Hash that has String keys. A union
+      // that the IR has keeps the stub of its first variant.
+      const bare = f.type.kind === 'nullable' ? f.type.inner : f.type;
+      const sample = isVariantUnion(bare) ? variantSample(bare, specModelByName) : undefined;
+      if (sample) {
+        const variantClass = `WorkOS::${className(sample.model)}`;
+        const fixtureKey = stringKeyLiteral(wireName);
+        fixtureEntries.push(
+          `    ${fixtureKey} => { ${stringKeyLiteral(sample.property)} => ${stringKeyLiteral(sample.value)} },`,
+        );
+        variantAssertions.push(`    assert_kind_of ${variantClass}, model.${rubyFieldName}`);
+        variantAssertions.push(
+          `    assert_kind_of ${variantClass}, WorkOS::${className(model.name)}.new(fixture).${rubyFieldName}`,
+        );
+        // `to_h` writes the discriminator when the variant has it as a field.
+        if (specModelByName.get(sample.model)?.fields.some((field) => field.name === sample.property)) {
+          variantAssertions.push(
+            `    assert_equal fixture[${fixtureKey}], json[${hashKeyLiteral(wireName)}].slice(${hashKeyLiteral(sample.property)}).transform_keys(&:to_s)`,
+          );
+        }
         continue;
       }
       const stub = roundTripStub(f.type, enumNames);
@@ -424,6 +516,7 @@ function buildDirRoundTripFile(
       block.push('    json = model.to_h');
       block.push('    assert_kind_of Hash, json');
       for (const a of assertions) block.push(a);
+      for (const a of variantAssertions) block.push(a);
       // T23: Assert every fixture key round-trips into to_h (handles both symbol and string keys).
       block.push(
         '    fixture.each_key { |k| assert json.key?(k.to_sym) || json.key?(k), "Expected to_h to include key #{k}" }',
@@ -523,6 +616,11 @@ function retireLegacyRoundTripMonolith(ctx: EmitterContext): GeneratedFile | nul
 /** Produce a Ruby string literal for a raw (possibly non-identifier) key. */
 function stringKeyLiteral(name: string): string {
   return `"${name.replace(/"/g, '\\"')}"`;
+}
+
+/** The key of `to_h` for a wire name: a Symbol for an identifier, a String for each other name (see HASH_ATTRS). */
+function hashKeyLiteral(name: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? `:${name}` : stringKeyLiteral(name);
 }
 
 function isPrimitiveLike(ref: TypeRef): boolean {

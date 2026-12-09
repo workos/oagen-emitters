@@ -147,6 +147,42 @@ Key points:
   `@named_keys` from the entries, because `Cast.drop_nils/1` removes a named
   field that is `nil` and an entry under its key would read back as that field.
 
+## Discriminated Union Pattern
+
+A field whose type is a union with a discriminator reads the discriminator and
+makes the struct of the variant. `ApiKey.owner` is such a field. This example
+is a field `evidence` with the discriminator `control`:
+
+```elixir
+evidence:
+  Cast.discriminated(map["evidence"], "control", %{
+    "bot_detection" => &WorkOS.BotDetection.from_map/1,
+    "repeat_sign_up" => &WorkOS.RepeatSignUp.from_map/1
+  })
+```
+
+- The typespec is the union of the variant types:
+  `WorkOS.BotDetection.t() | WorkOS.RepeatSignUp.t()`.
+- A value whose discriminator the mapping does not have stays the raw map, so
+  no key is lost.
+- `to_map/1` dumps the struct of the variant with `Cast.dump_struct/2`, which
+  passes `nil` and the raw map of an unknown value through.
+- A list item and a map value use the same cast inside `Cast.list/2` and
+  `Cast.map_values/2`.
+
+**Lossy discriminated bases.** A schema can be
+`allOf [base, { discriminator, oneOf }]` (`RadarDetectionEvidence`). Its IR
+model has the fields of the base only, so a struct of that model drops each
+field that only a variant has. The emitter changes each reference to such a
+schema into the discriminated union of its variants
+(`src/shared/discriminated-base.ts`). Thus a field, a list item, a map value,
+a response (also a list and a map) and a page item decode to the struct of the
+variant.
+
+A base gets no module when no type names it after this change, so the SDK has
+no module for a struct that no function returns. A base that a request body, a
+parameter or an error still names keeps its module.
+
 ## Enum Pattern
 
 ```elixir

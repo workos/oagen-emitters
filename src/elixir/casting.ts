@@ -121,10 +121,35 @@ export function dumpExpr(ref: TypeRef, accessor: string, ctx: EmitterContext, na
       return fun ? `${ns}.Cast.map_values(${accessor}, ${fun})` : accessor;
     }
     case 'union':
-      // Unions are dumped as-is; discriminated variants are already wire-shaped
-      // when they were never cast, and struct inputs are a caller error.
-      return accessor;
+      return unionDump(ref, accessor, ctx, names);
   }
+}
+
+/**
+ * Expression that dumps the value of a union. `unionCast` casts the value of
+ * a discriminated union to the struct of its variant, so the dump calls the
+ * `to_map/1` of the module of that struct. `Cast.dump_struct/2` passes each
+ * other value through: `nil`, and the raw map of an unknown discriminator
+ * value.
+ *
+ * The value of each other union stays as it is, because `unionCast` does not
+ * cast it to a struct.
+ */
+function unionDump(ref: UnionType, accessor: string, ctx: EmitterContext, names: CastNames): string {
+  const ns = nsPascal(ctx);
+  const disc = ref.discriminator;
+  if (ref.compositionKind === 'allOf' || !disc) return accessor;
+  const modules = [
+    ...new Set(
+      Object.values(disc.mapping)
+        .filter((modelName) => knownModel(modelName, names))
+        .map((modelName) => fullModuleName(ctx, modelName)),
+    ),
+  ];
+  if (modules.length === 0) return accessor;
+  if (modules.length === 1) return `${ns}.Cast.dump_struct(${accessor}, &${modules[0]}.to_map/1)`;
+  const clauses = modules.map((module) => `%${module}{} = variant -> ${module}.to_map(variant)`);
+  return `${ns}.Cast.dump_struct(${accessor}, fn\n${clauses.join('\n')}\nend)`;
 }
 
 function dumperFun(ref: TypeRef, ctx: EmitterContext, names: CastNames): string | null {
@@ -145,6 +170,10 @@ function dumperFun(ref: TypeRef, ctx: EmitterContext, names: CastNames): string 
     case 'map': {
       const inner = dumperFun(ref.valueType, ctx, names);
       return inner ? `fn map -> ${ns}.Cast.map_values(map, ${inner}) end` : null;
+    }
+    case 'union': {
+      const dump = unionDump(ref, 'item', ctx, names);
+      return dump === 'item' ? null : `fn item -> ${dump} end`;
     }
     default:
       return null;

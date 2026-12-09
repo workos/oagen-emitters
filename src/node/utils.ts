@@ -21,6 +21,7 @@ import { assignModelsToServices, collectModelRefs, collectFieldDependencies } fr
 import { isNodeOwnedService } from './options.js';
 import { liveSurfaceHasExistingSdk, liveSurfaceHasFile } from './live-surface.js';
 import { catchAllHashMark, dedupedCatchAllField } from '../shared/model-utils.js';
+import { dispatchedVariants, variantDispatchOf } from './variant-dispatch.js';
 
 /**
  * Compute a relative import path between two files within the generated SDK.
@@ -435,6 +436,9 @@ export function buildDeduplicationMap(
   const fingerprints = new Map<string, string>();
   for (const model of models) {
     if (model.fields.length === 0) continue;
+    // A variant dispatcher is not the sum of its fields: its type is the union
+    // of its variants. It is no alias of a model that has the same fields.
+    if (variantDispatchOf(model)) continue;
     const fp = modelFingerprint(model);
     const existing = fingerprints.get(fp);
     if (existing) {
@@ -455,6 +459,7 @@ export function buildDeduplicationMap(
     const byDomainName = new Map<string, Model[]>();
     for (const model of models) {
       if (model.fields.length === 0) continue;
+      if (variantDispatchOf(model)) continue;
       if (dedup.has(model.name)) continue;
       const domainName = resolveInterfaceName(model.name, ctx);
       const group = byDomainName.get(domainName);
@@ -619,15 +624,15 @@ export function computeNonEventReachable(services: Service[], models: Model[]): 
     reachable.add(name);
     const m = modelMap.get(name);
     if (!m) continue;
-    for (const field of m.fields) {
-      const walk = (t: TypeRef): void => {
-        if (t.kind === 'model' && !reachable.has(t.name)) queue.push(t.name);
-        if (t.kind === 'array') walk(t.items);
-        if (t.kind === 'nullable') walk(t.inner);
-        if (t.kind === 'union') t.variants.forEach(walk);
-      };
-      walk(field.type);
-    }
+    const walk = (t: TypeRef): void => {
+      if (t.kind === 'model' && !reachable.has(t.name)) queue.push(t.name);
+      if (t.kind === 'array') walk(t.items);
+      if (t.kind === 'nullable') walk(t.inner);
+      if (t.kind === 'union') t.variants.forEach(walk);
+    };
+    for (const field of m.fields) walk(field.type);
+    // A variant dispatcher reaches each of its variants.
+    for (const variant of dispatchedVariants(m)) walk(variant);
   }
   return reachable;
 }

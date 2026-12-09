@@ -13,6 +13,7 @@ import {
   emittedCatchAllField,
 } from './utils.js';
 import { catchAllFixtureKey } from '../shared/model-utils.js';
+import { dispatchedVariants } from './variant-dispatch.js';
 
 export const ID_PREFIXES: Record<string, string> = {
   Connection: 'conn_',
@@ -75,15 +76,16 @@ export function generateFixtures(
     fixtureReachable.add(name);
     const m = fixtureModelMap.get(name);
     if (!m) continue;
-    for (const field of m.fields) {
-      const walk = (t: TypeRef): void => {
-        if (t.kind === 'model' && !fixtureReachable.has(t.name)) fixtureQueue.push(t.name);
-        if (t.kind === 'array') walk(t.items);
-        if (t.kind === 'nullable') walk(t.inner);
-        if (t.kind === 'union') t.variants.forEach(walk);
-      };
-      walk(field.type);
-    }
+    const walk = (t: TypeRef): void => {
+      if (t.kind === 'model' && !fixtureReachable.has(t.name)) fixtureQueue.push(t.name);
+      if (t.kind === 'array') walk(t.items);
+      if (t.kind === 'nullable') walk(t.inner);
+      if (t.kind === 'union') t.variants.forEach(walk);
+    };
+    for (const field of m.fields) walk(field.type);
+    // A variant dispatcher reaches each of its variants, so each variant has a
+    // fixture for its serializer test.
+    for (const variant of dispatchedVariants(m)) walk(variant);
   }
 
   const nonPaginatedRefs = collectNonPaginatedResponseModelNames(spec.services);

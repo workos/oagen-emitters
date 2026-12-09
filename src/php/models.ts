@@ -1,6 +1,6 @@
 import { phpStringLiteral } from './strings.js';
-import type { Model, TypeRef, EmitterContext, GeneratedFile } from '@workos/oagen';
-import { mapTypeRef, mapTypeRefForPHPDoc } from './type-map.js';
+import type { Model, TypeRef, UnionType, EmitterContext, GeneratedFile } from '@workos/oagen';
+import { mapTypeRef, mapTypeRefForPHPDoc, nullableTypeHint } from './type-map.js';
 import { className, enumClassName, domainFieldName } from './naming.js';
 import { phpDocComment } from './utils.js';
 import { dateTimeWireExpr } from './runtime.js';
@@ -15,6 +15,7 @@ import {
 } from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import { baselineConstructorParams, preserveConstructorOrder } from '../shared/baseline-constructor.js';
+import { discriminatedBaseName } from '../shared/discriminated-base.js';
 export { isListMetadataModel, isListWrapperModel };
 
 /**
@@ -135,7 +136,8 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
       }
 
       if (isOptional) {
-        const nullableType = phpType.startsWith('?') ? phpType : `?${phpType}`;
+        // `?T` is illegal for a union: an optional union takes `|null`.
+        const nullableType = nullableTypeHint(phpType);
         const defaultValue = constructor.withoutDefault.has(field) ? '' : ' = null';
         lines.push(`        public ${nullableType} $${phpName}${defaultValue}${comma}`);
       } else {
@@ -263,6 +265,77 @@ function mapEntries(source: string, valueExpr: string | null, indent: string): s
   );
 }
 
+/** A union that has a discriminator with a mapping that is not empty. */
+export type DispatchedUnion = UnionType & { discriminator: { property: string; mapping: Record<string, string> } };
+
+/**
+ * True for a union that `fromArray` decodes by its discriminator: the mapping
+ * gives the model of each discriminator value.
+ */
+export function isDispatchedUnion(ref: TypeRef): ref is DispatchedUnion {
+  return ref.kind === 'union' && !!ref.discriminator?.mapping && Object.keys(ref.discriminator.mapping).length > 0;
+}
+
+/**
+ * The PHP expression that decodes the wire value `accessor` of a dispatched
+ * union: a `match` on the discriminator property that calls `fromArray` of the
+ * model that the mapping gives.
+ *
+ * The `default` arm is for a discriminator value that the mapping does not
+ * have:
+ *
+ * - A union that the IR has (`ApiKey.owner`) throws. A raw array in a typed
+ *   property would give a `TypeError` later, with no hint of the cause, so the
+ *   arm throws at once with the value.
+ * - A union that replaces a lossy discriminated base (see
+ *   `discriminated-base.ts`) decodes to the class of the base. The API can add
+ *   a variant (a new Radar control) at any time, and a page of results must
+ *   not fail because of one new value. The base class keeps the fields that
+ *   each variant has, which is what the SDK decoded for each value before.
+ */
+export function unionDispatchExpr(ref: DispatchedUnion, accessor: string): string {
+  const discProp = ref.discriminator.property;
+  const arms = Object.entries(ref.discriminator.mapping)
+    .map(([value, modelName]) => `${phpStringLiteral(value)} => ${className(modelName)}::fromArray(${accessor})`)
+    .join(', ');
+  const base = discriminatedBaseName(ref);
+  const defaultArm = base
+    ? `default => ${className(base)}::fromArray(${accessor})`
+    : `default => throw new \\UnexpectedValueException(sprintf(${phpStringLiteral(`Unknown ${discProp}: %s`)}, json_encode(${accessor}[${phpStringLiteral(discProp)}] ?? null)))`;
+  return `match (${accessor}[${phpStringLiteral(discProp)}] ?? null) { ${arms}, ${defaultArm} }`;
+}
+
+/**
+ * The dispatched union that each element of an array or each value of a map
+ * holds, if the element type is one. `nullable` tells if an element can be
+ * `null`.
+ */
+function dispatchedElement(ref: TypeRef): { union: DispatchedUnion; nullable: boolean } | undefined {
+  const inner = ref.kind === 'nullable' ? ref.inner : ref;
+  return isDispatchedUnion(inner) ? { union: inner, nullable: ref.kind === 'nullable' } : undefined;
+}
+
+/**
+ * `array_map` over `accessor` that decodes each element of a dispatched union.
+ * `array_map` over one array keeps its keys, so it also serves a map.
+ */
+function decodeElements(element: { union: DispatchedUnion; nullable: boolean }, accessor: string): string {
+  const read = unionDispatchExpr(element.union, '$item');
+  return `array_map(fn ($item) => ${element.nullable ? `$item !== null ? ${read} : null` : read}, ${accessor})`;
+}
+
+/** `array_map` over `accessor` that serializes each element of a dispatched union. */
+function encodeElements(
+  element: { union: DispatchedUnion; nullable: boolean },
+  accessor: string,
+  nullable: boolean,
+  namespace: string,
+): string {
+  const write = generateToArrayValue(element.union, '$item', element.nullable, namespace);
+  const mapped = `array_map(fn ($item) => ${write}, ${accessor})`;
+  return nullable ? `${accessor} !== null ? ${mapped} : null` : mapped;
+}
+
 /**
  * Resolve a degenerate union to a single TypeRef when possible.
  * - allOf: PHP collapses to the first variant (mirrors `mapTypeRef`).
@@ -317,7 +390,7 @@ function generateFromArrayAccessor(ref: TypeRef, wireName: string, required: boo
 /**
  * Generate the fromArray value expression for a type.
  */
-function generateFromArrayValue(ref: TypeRef, accessor: string): string {
+export function generateFromArrayValue(ref: TypeRef, accessor: string): string {
   switch (ref.kind) {
     case 'primitive':
       if (ref.format === 'date-time') {
@@ -346,34 +419,25 @@ function generateFromArrayValue(ref: TypeRef, accessor: string): string {
       if (ref.items.kind === 'primitive' && ref.items.format === 'date-time') {
         return `array_map(fn ($item) => new \\DateTimeImmutable($item), ${accessor})`;
       }
+      {
+        const element = dispatchedElement(ref.items);
+        if (element) return decodeElements(element, accessor);
+      }
       return accessor;
     case 'nullable':
       return generateFromArrayValue(ref.inner, accessor);
     case 'union': {
       // Discriminated union: dispatch via match() on the discriminator
-      // property to call the matching variant's fromArray. An unknown
-      // discriminator value would otherwise assign a raw array to a typed
-      // property and crash later with a confusing TypeError, so throw
-      // immediately with the offending value.
-      if (ref.discriminator && ref.discriminator.mapping) {
-        const entries = Object.entries(ref.discriminator.mapping);
-        if (entries.length > 0) {
-          const arms = entries
-            .map(
-              ([value, modelName]) => `${phpStringLiteral(value)} => ${className(modelName)}::fromArray(${accessor})`,
-            )
-            .join(', ');
-          const discProp = ref.discriminator.property;
-          const throwArm = `default => throw new \\UnexpectedValueException(sprintf(${phpStringLiteral(`Unknown ${discProp}: %s`)}, json_encode(${accessor}[${phpStringLiteral(discProp)}] ?? null)))`;
-          return `match (${accessor}[${phpStringLiteral(discProp)}] ?? null) { ${arms}, ${throwArm} }`;
-        }
-      }
+      // property to call the matching variant's fromArray.
+      if (isDispatchedUnion(ref)) return unionDispatchExpr(ref, accessor);
       const resolved = resolveDegenerateUnion(ref);
       if (resolved) return generateFromArrayValue(resolved, accessor);
       return accessor;
     }
-    case 'map':
-      return accessor;
+    case 'map': {
+      const element = dispatchedElement(ref.valueType);
+      return element ? decodeElements(element, accessor) : accessor;
+    }
     case 'literal':
       return accessor;
   }
@@ -402,9 +466,14 @@ function isComplexType(ref: TypeRef): boolean {
     case 'nullable':
       return isComplexType(ref.inner);
     case 'union': {
+      // A dispatched union is read through `match`, so an absent value needs
+      // the `isset()` guard.
+      if (isDispatchedUnion(ref)) return true;
       const resolved = resolveDegenerateUnion(ref);
       return resolved ? isComplexType(resolved) : false;
     }
+    case 'map':
+      return dispatchedElement(ref.valueType) !== undefined;
     default:
       return false;
   }
@@ -475,11 +544,19 @@ function generateToArrayValue(ref: TypeRef, accessor: string, nullable = false, 
           ? `${accessor} !== null ? array_map(fn ($item) => ${item}, ${accessor}) : null`
           : `array_map(fn ($item) => ${item}, ${accessor})`;
       }
+      {
+        const element = dispatchedElement(ref.items);
+        if (element) return encodeElements(element, accessor, nullable, namespace);
+      }
       return accessor;
     case 'nullable':
       return generateToArrayValue(ref.inner, accessor, true, namespace);
-    case 'map':
-      return accessor;
+    case 'map': {
+      // The reader decodes the values of this map only, so the writer encodes
+      // them only: each other map crosses as it is in the two directions.
+      const element = dispatchedElement(ref.valueType);
+      return element ? encodeElements(element, accessor, nullable, namespace) : accessor;
+    }
     case 'union': {
       const resolved = resolveDegenerateUnion(ref);
       if (resolved) return generateToArrayValue(resolved, accessor, nullable, namespace);

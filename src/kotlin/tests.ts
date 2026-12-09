@@ -35,7 +35,14 @@ import {
   groupTypeBaseName,
 } from '../shared/resolved-ops.js';
 import { isListWrapperModel, isListMetadataModel, catchAllFixtureKey } from '../shared/model-utils.js';
-import { dataClassCatchAll, dataClassNamedWireKeys } from './models.js';
+import {
+  dataClassCatchAll,
+  dataClassNamedWireKeys,
+  sealedBases,
+  sealedUnknownKeepsPayload,
+  SEALED_UNKNOWN_CLASS,
+  type SealedBase,
+} from './models.js';
 import {
   type AggregateBlock,
   keysWithInScopeOwner,
@@ -726,8 +733,17 @@ function renderTypeForSynthesis(type: TypeRef, ctx: EmitterContext, imports: Set
  * Build a minimal JSON string whose required fields satisfy the model's
  * contract. Nested model references are resolved recursively. Returns null
  * if a required field has a type we can't synthesize (e.g. open union).
+ *
+ * The JSON of a sealed base is the JSON of one of its variants, as the API
+ * sends it (`sealedBaseSample`). When no variant has a sample, the JSON holds
+ * the fields of the base only, and the SDK reads it as the `Unknown` variant.
  */
 function synthJsonForModelName(name: string, ctx: EmitterContext, visited: Set<string>): string | null {
+  const sealedBase = sealedBases(ctx.spec.models, ctx).get(name);
+  if (sealedBase) {
+    const sample = sealedBaseSample(sealedBase, ctx, visited);
+    if (sample) return sample.json;
+  }
   if (visited.has(name)) return null;
   visited.add(name);
   const model = ctx.spec.models.find((m) => m.name === name);
@@ -750,6 +766,63 @@ function synthJsonForModelName(name: string, ctx: EmitterContext, visited: Set<s
   if (sample) entries.push(`${JSON.stringify(sample.key)}: ${sample.json}`);
   visited.delete(name);
   return `{${entries.join(', ')}}`;
+}
+
+/**
+ * The JSON of one variant of a sealed base: the JSON of the model of the
+ * variant. The result is null when the model has no sample, and when the
+ * sample does not select the variant. It selects the variant when the model
+ * has the discriminator as a required constant with the value of the mapping.
+ */
+function sealedVariantSample(
+  base: SealedBase,
+  entry: SealedBase['mapping'][number],
+  ctx: EmitterContext,
+  visited: Set<string>,
+): string | null {
+  const discriminator = entry.variant.fields.find((f) => f.name === base.property);
+  if (!discriminator?.required || discriminator.type.kind !== 'literal') return null;
+  if (String(discriminator.type.value) !== entry.wireValue) return null;
+  return synthJsonForModelName(entry.variant.name, ctx, visited);
+}
+
+/** The first variant of a sealed base that has a sample (`sealedVariantSample`), with that sample. */
+function sealedBaseSample(
+  base: SealedBase,
+  ctx: EmitterContext,
+  visited: Set<string>,
+): { variant: Model; json: string } | null {
+  for (const entry of base.mapping) {
+    const json = sealedVariantSample(base, entry, ctx, visited);
+    if (json !== null) return { variant: entry.variant, json };
+  }
+  return null;
+}
+
+/**
+ * A payload of a sealed base with a discriminator that the mapping does not
+ * have: a variant that a later version of the API adds. It holds the required
+ * properties of the interface and one more key. The result is null when a
+ * required property has no sample.
+ */
+function sealedUnknownSample(
+  base: SealedBase,
+  ctx: EmitterContext,
+): { json: string; discriminator: string; extraKey: string } | null {
+  let discriminator = 'unknown_variant';
+  while (base.mapping.some((entry) => entry.wireValue === discriminator)) discriminator = `${discriminator}_`;
+  const entries = new Map<string, string>([[base.property, JSON.stringify(discriminator)]]);
+  for (const member of base.members) {
+    if (!member.required || entries.has(member.name)) continue;
+    const value = synthJsonValue(member.type, ctx, new Set());
+    if (value === null) return null;
+    entries.set(member.name, value);
+  }
+  let extraKey = 'extra';
+  while (entries.has(extraKey) || base.members.some((member) => member.name === extraKey)) extraKey = `${extraKey}_`;
+  entries.set(extraKey, 'true');
+  const json = `{${[...entries].map(([key, value]) => `${JSON.stringify(key)}: ${value}`).join(', ')}}`;
+  return { json, discriminator, extraKey };
 }
 
 /**
@@ -861,8 +934,20 @@ function buildResponseAssertions(
   const model = ctx.spec.models.find((m) => m.name === responseModelName);
   if (!model) return [];
 
+  // The result of a sealed base has the type of the interface, and the
+  // response body is the sample of one variant (`synthJsonForModelName`).
+  // Thus the assertions read the properties that the interface declares, with
+  // the values of that variant.
+  const sealedBase = sealedBases(ctx.spec.models, ctx).get(responseModelName);
+  let fields = model.fields;
+  if (sealedBase) {
+    const memberNames = new Set(sealedBase.members.map((member) => member.name));
+    const sampleModel = sealedBaseSample(sealedBase, ctx, new Set())?.variant ?? model;
+    fields = sampleModel.fields.filter((field) => memberNames.has(field.name));
+  }
+
   const assertions: { accessor: string; expectedExpr: string }[] = [];
-  for (const field of model.fields) {
+  for (const field of fields) {
     if (!field.required) continue;
     if (assertions.length >= MAX_RESPONSE_ASSERTIONS) break;
     // DOMAIN identifier: the property accessor on the deserialized model.
@@ -897,8 +982,9 @@ function buildResponseAssertions(
     }
   }
   // The response body holds the sample entry of a catch-all map at the top
-  // level. Assert that it is in the map of the typed result.
-  const catchAll = catchAllAssertion(model, ctx);
+  // level. Assert that it is in the map of the typed result. An interface
+  // declares no map.
+  const catchAll = sealedBase ? null : catchAllAssertion(model, ctx);
   if (catchAll) assertions.push(catchAll);
   return assertions;
 }
@@ -996,17 +1082,18 @@ function emitErrorTest(lines: string[], status: string, exceptionName: string, t
 
 /**
  * Emit `val json = "..."` on a single line when it fits within KTLINT_MAX_LINE_LENGTH,
- * otherwise split the string literal across lines joined with `+`.
+ * otherwise split the string literal across lines joined with `+`. `name` is
+ * the name of the value, for a test that has more than one.
  */
-function emitJsonVal(lines: string[], indent: string, rawJson: string): void {
+function emitJsonVal(lines: string[], indent: string, rawJson: string, name = 'json'): void {
   const encoded = ktStringLiteral(rawJson);
-  const singleLine = `${indent}val json = ${encoded}`;
+  const singleLine = `${indent}val ${name} = ${encoded}`;
   if (singleLine.length <= KTLINT_MAX_LINE_LENGTH) {
     lines.push(singleLine);
     return;
   }
   // ktlint: "A multiline expression should start on a new line"
-  lines.push(`${indent}val json =`);
+  lines.push(`${indent}val ${name} =`);
   // ktlint indent rules (with indent_size=2, continuation_indent=2):
   //   first continuation after `=`:  indent + 2  (e.g. 6 spaces)
   //   subsequent `+` continuations:  indent + 4  (e.g. 8 spaces)
@@ -1191,10 +1278,13 @@ function generateModelRoundTripTest(spec: ApiSpec, ctx: EmitterContext): Generat
   // so colliding models share ONE file and any in-scope owner regenerates it —
   // keysWithInScopeOwner claims the key on that basis.
   const keyOwners: { key: string; inScope: boolean }[] = [];
+  const sealed = sealedBases(ctx.spec.models, ctx);
   for (const m of spec.models) {
     keyOwners.push({ key: className(m.name), inScope: isModelInScope(m.name, ctx) });
     if (isListWrapperModel(m) || isListMetadataModel(m)) continue;
-    if (m.fields.length === 0) continue;
+    const sealedBase = sealed.get(m.name);
+    // A sealed base with no field of its own is an interface, and has a test.
+    if (m.fields.length === 0 && !sealedBase) continue;
     // AGGREGATE gate: this whole-suite test references `${cls}::class.java`. In a
     // scoped run only in-scope model files are emitted, so skip a brand-new
     // OUT-OF-SCOPE model whose `.kt` won't exist on disk. In-scope ∪ prior
@@ -1203,6 +1293,13 @@ function generateModelRoundTripTest(spec: ApiSpec, ctx: EmitterContext): Generat
     const cls = className(m.name);
     if (seenModelClassNames.has(cls)) continue;
     seenModelClassNames.add(cls);
+    // A sealed base is an interface. Its test reads each variant through the
+    // interface.
+    if (sealedBase) {
+      const text = renderSealedBaseRoundTripMethod(sealedBase, ctx);
+      if (text !== null) targets.push({ model: m, text });
+      continue;
+    }
     // A model with a catch-all map gets a different test. The map is not
     // required, and its values can be models, so the tree comparison below
     // does not apply. The test reads the sample entry from the top level of
@@ -1288,6 +1385,70 @@ function renderRoundTripMethod(cls: string, json: string): string {
     '  }',
   );
   return lines.join('\n');
+}
+
+/**
+ * Render the round-trip `@Test` method of a sealed base. For each variant
+ * that has a sample, the test reads the sample through the interface and
+ * fails if the result is not the data class of the variant, if the JSON of
+ * the result does not have the discriminator, or if a second read gives a
+ * different JSON. It then reads a payload with a discriminator that the SDK
+ * does not know (`sealedUnknownSample`), and fails if the result is not the
+ * `Unknown` class or if its JSON loses the discriminator or the other key.
+ *
+ * The comparison of two JSON trees applies to each property type. The data
+ * classes are not compared: a `ByteArray` property is equal to itself only.
+ *
+ * The method has the name and the block shape of `renderRoundTripMethod`.
+ * Thus `parseRoundTripMethods` can read it back in a scoped run. The result is
+ * null when no variant and no unknown payload has a sample.
+ */
+function renderSealedBaseRoundTripMethod(base: SealedBase, ctx: EmitterContext): string | null {
+  const cls = className(base.model.name);
+  const property = ktStringLiteral(base.property);
+  const rewritten = (tree: string): string =>
+    `mapper.readTree(mapper.writeValueAsString(mapper.treeToValue(${tree}, cls)))`;
+  const body: string[] = [];
+
+  let index = 0;
+  for (const entry of base.mapping) {
+    const json = sealedVariantSample(base, entry, ctx, new Set());
+    if (json === null) continue;
+    index += 1;
+    emitJsonVal(body, '    ', json, `json${index}`);
+    body.push(
+      `    val parsed${index} = mapper.readValue(json${index}, cls)`,
+      `    assertTrue(parsed${index} is ${className(entry.variant.name)})`,
+      `    val written${index} = mapper.readTree(mapper.writeValueAsString(parsed${index}))`,
+      `    assertEquals(${ktStringLiteral(entry.wireValue)}, written${index}.get(${property}).asText())`,
+      `    assertEquals(written${index}, ${rewritten(`written${index}`)})`,
+    );
+  }
+
+  const unknown = sealedUnknownSample(base, ctx);
+  if (unknown) {
+    emitJsonVal(body, '    ', unknown.json, 'unknownJson');
+    body.push(
+      '    val unknown = mapper.readValue(unknownJson, cls)',
+      `    assertTrue(unknown is ${cls}.${SEALED_UNKNOWN_CLASS})`,
+      '    val unknownWritten = mapper.readTree(mapper.writeValueAsString(unknown))',
+      `    assertEquals(${ktStringLiteral(unknown.discriminator)}, unknownWritten.get(${property}).asText())`,
+    );
+    // With no catch-all map, the class keeps the declared properties only.
+    if (sealedUnknownKeepsPayload(base)) {
+      body.push(`    assertTrue(unknownWritten.get(${ktStringLiteral(unknown.extraKey)}).asBoolean())`);
+    }
+    body.push(`    assertEquals(unknownWritten, ${rewritten('unknownWritten')})`);
+  }
+
+  if (body.length === 0) return null;
+  return [
+    '  @Test',
+    `  fun \`${cls} round-trips through Jackson\`() {`,
+    `    val cls = ${cls}::class.java`,
+    ...body,
+    '  }',
+  ].join('\n');
 }
 
 /**
@@ -1413,9 +1574,12 @@ function generateForwardCompatTest(spec: ApiSpec, ctx: EmitterContext): Generate
     .filter((e) => e.values.length > 0)
     .filter((e) => fileExistsAfterRun(enumFilePath(e.name), isEnumInScope(e.name, ctx), ctx))
     .slice(0, MAX_ENUM_FORWARD_COMPAT);
+  const sealed = sealedBases(ctx.spec.models, ctx);
   const modelTarget = spec.models.find((m) => {
     if (isListWrapperModel(m) || isListMetadataModel(m)) return false;
     if (m.fields.length === 0) return false;
+    // The `Unknown` variant of a sealed base keeps each unknown field.
+    if (sealed.has(m.name)) return false;
     // Same aggregate gate as the round-trip test: the model is referenced as
     // `${cls}::class.java`, so it must exist on disk after the run.
     if (!fileExistsAfterRun(modelFilePath(m.name), isModelInScope(m.name, ctx), ctx)) return false;

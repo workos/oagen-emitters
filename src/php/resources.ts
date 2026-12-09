@@ -14,7 +14,7 @@ import type {
   ParameterGroupVariant,
 } from '@workos/oagen';
 import { planOperation } from '@workos/oagen';
-import { mapTypeRef, mapTypeRefForPHPDoc } from './type-map.js';
+import { mapTypeRef, mapTypeRefForPHPDoc, nullableTypeHint } from './type-map.js';
 import {
   className,
   fieldName,
@@ -42,6 +42,7 @@ import { dateTimeWireExpr } from './runtime.js';
 import { buildPhpPathExpression } from './path-expression.js';
 import { operationDoc } from '../shared/operation-doc.js';
 import { isDeleteWithoutResponse } from '../shared/delete-response.js';
+import { unionResponse, unionResponseReturn, unionResponseType } from './union-response.js';
 
 /**
  * Resolve the resource class name for a service (used by client.ts).
@@ -177,17 +178,6 @@ export function deriveVariantFieldName(paramName: string, groupName: string): st
   const prefix = groupName + '_';
   const stripped = paramName.startsWith(prefix) ? paramName.slice(prefix.length) : paramName;
   return fieldName(stripped);
-}
-
-/**
- * Widen a PHP parameter type hint to accept null, matching the form the model
- * emitter uses for optional promoted properties. `?T` is illegal for unions and
- * for `mixed`, so those fall back to the `|null` / bare-`mixed` spellings.
- */
-function nullableTypeHint(phpType: string): string {
-  if (phpType.startsWith('?') || phpType === 'mixed') return phpType;
-  if (phpType.includes('|')) return phpType.endsWith('|null') ? phpType : `${phpType}|null`;
-  return `?${phpType}`;
 }
 
 /**
@@ -639,16 +629,7 @@ function generateMethod(
     lines.push('            options: $options,');
     lines.push('        );');
 
-    if (plan.responseModelName) {
-      const responseClass = className(plan.responseModelName);
-      if (op.response.kind === 'array') {
-        lines.push(`        return array_map(fn ($item) => ${responseClass}::fromArray($item), $response);`);
-      } else {
-        lines.push(`        return ${responseClass}::fromArray($response);`);
-      }
-    } else {
-      lines.push('        return $response;');
-    }
+    emitResponseReturn(lines, op, plan);
   } else {
     const query = buildQueryArray(op, hiddenParams, { namespace: ctx.namespacePascal });
     const hasDefaults = Object.keys(getOpDefaults(resolvedOp)).length > 0;
@@ -682,16 +663,7 @@ function generateMethod(
     lines.push('            options: $options,');
     lines.push('        );');
 
-    if (plan.responseModelName) {
-      const responseClass = className(plan.responseModelName);
-      if (op.response.kind === 'array') {
-        lines.push(`        return array_map(fn ($item) => ${responseClass}::fromArray($item), $response);`);
-      } else {
-        lines.push(`        return ${responseClass}::fromArray($response);`);
-      }
-    } else {
-      lines.push('        return $response;');
-    }
+    emitResponseReturn(lines, op, plan);
   }
 
   lines.push('    }');
@@ -795,9 +767,32 @@ function buildMethodParams(
   return [...required, ...optional];
 }
 
+/**
+ * Write the statement that returns the decoded `$response`: the variant that
+ * the discriminator selects for a dispatched union, the model for a model
+ * response, and the raw body for each other response.
+ */
+function emitResponseReturn(lines: string[], op: Operation, plan: ReturnType<typeof planOperation>): void {
+  const union = unionResponse(op);
+  if (union) {
+    lines.push(unionResponseReturn(union));
+  } else if (plan.responseModelName) {
+    const responseClass = className(plan.responseModelName);
+    if (op.response.kind === 'array') {
+      lines.push(`        return array_map(fn ($item) => ${responseClass}::fromArray($item), $response);`);
+    } else {
+      lines.push(`        return ${responseClass}::fromArray($response);`);
+    }
+  } else {
+    lines.push('        return $response;');
+  }
+}
+
 function getReturnType(plan: ReturnType<typeof planOperation>, ctx: EmitterContext): string {
   if (isDeleteWithoutResponse(plan)) return 'void';
   if (plan.isPaginated) return `\\${ctx.namespacePascal}\\PaginatedResponse`;
+  const union = unionResponse(plan.operation);
+  if (union) return unionResponseType(union, ctx.namespacePascal);
   if (plan.responseModelName) {
     if (plan.operation.response.kind === 'array') {
       return 'array';
@@ -961,8 +956,16 @@ function collectImports(
   for (const op of service.operations) {
     const plan = planOperation(op);
     const resolved = resolvedLookup ? lookupResolved(op, resolvedLookup) : undefined;
-    if (plan.responseModelName && !plan.isPaginated && !isRedirectEndpoint(op, resolved)) {
-      imports.add(`${ns}\\Resource\\${className(plan.responseModelName)}`);
+    // The method decodes its response in these cases only (see `emitResponseReturn`).
+    if (!plan.isPaginated && !isRedirectEndpoint(op, resolved) && !isDeleteWithoutResponse(plan)) {
+      // The `match` of a dispatched union names the class of each variant.
+      // Read the union first: `plan.responseModelName` is the first variant of
+      // a union, and it is not set for an array whose items are a union.
+      const union = unionResponse(op);
+      const names = union?.modelNames ?? (plan.responseModelName ? [plan.responseModelName] : []);
+      for (const name of names) {
+        imports.add(`${ns}\\Resource\\${className(name)}`);
+      }
     }
     if (op.pagination?.itemType.kind === 'model') {
       // Unwrap list wrapper models to import the inner item type
