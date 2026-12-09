@@ -5,6 +5,9 @@ import * as path from 'node:path';
 import type { ApiSpec, EmitterContext, GeneratedFile, Model, Operation, TypeRef } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 import { nodeEmitter } from '../../src/node/index.js';
+import { generateModelsAndSerializers } from '../../src/node/models.js';
+import { generateResources } from '../../src/node/resources.js';
+import { generateTests as generateTestFiles } from '../../src/node/tests.js';
 import { initTempRepo } from '../shared/git.js';
 
 // The shapes of the Radar detection schemas, made by hand.
@@ -591,9 +594,54 @@ describe('node: the fixtures and the tests of a variant dispatcher', () => {
 });
 
 describe('node: a spec that has no lossy discriminated base', () => {
-  it('gives the same files as before for a discriminated base that loses nothing', () => {
-    const plain = [event, userCreated];
-    const services = [{ name: 'Radar', operations: [op('getEvent', '/radar/event', ref('Event'))] }];
+  const plain = [event, userCreated];
+  const services = [{ name: 'Radar', operations: [op('getEvent', '/radar/event', ref('Event'))] }];
+  const strip = (files: GeneratedFile[]) => files.map((f) => ({ path: f.path, content: f.content.trimEnd() }));
+
+  /** Runs `check` with a context that has an SDK directory, so that the emitter also writes the tests of `Radar`. */
+  function withSdkDirectory(
+    specServices: ApiSpec['services'],
+    specModels: Model[],
+    check: (ctx: EmitterContext) => void,
+  ): void {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-variant-dispatch-plain-'));
+    try {
+      fs.mkdirSync(path.join(root, 'src', 'radar', 'fixtures'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'src', 'workos.ts'), '// @oagen-ignore-file\nexport class WorkOS {}\n');
+      initTempRepo(root);
+      check({
+        ...makeCtx(specServices, specModels),
+        outputDir: root,
+        emitterOptions: { ownedServices: ['Radar'], regenerateOwnedTests: true },
+      } as EmitterContext);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it('gives the same output as the generators with no dispatcher step', () => {
+    withSdkDirectory(services, plain, (ctx) => {
+      const viaEmitter = {
+        models: nodeEmitter.generateModels(plain, ctx),
+        resources: nodeEmitter.generateResources(services, ctx),
+        tests: nodeEmitter.generateTests(ctx.spec, ctx),
+      };
+      expect(strip(viaEmitter.models)).toEqual(strip(generateModelsAndSerializers(plain, ctx)));
+      expect(strip(viaEmitter.resources)).toEqual(strip(generateResources(services, ctx)));
+      expect(strip(viaEmitter.tests)).toEqual(strip(generateTestFiles(ctx.spec, ctx)));
+      // Each comparison reads files: an empty list on the two sides proves nothing.
+      for (const files of Object.values(viaEmitter)) expect(files.length).toBeGreaterThan(0);
+    });
+  });
+
+  it('gives a different output for a spec that has a lossy base, so the comparison can fail', () => {
+    withSdkDirectory(readOnlyServices, models, (ctx) => {
+      const viaEmitter = strip(nodeEmitter.generateModels(models, ctx));
+      expect(viaEmitter).not.toEqual(strip(generateModelsAndSerializers(models, ctx)));
+    });
+  });
+
+  it('writes a discriminated base that loses nothing as an interface, with no file for its variant', () => {
     const files = nodeEmitter.generateModels(plain, makeCtx(services, plain));
     expect(files.map((f) => f.path).sort()).toEqual([
       'src/radar/interfaces/event.interface.ts',
