@@ -1,5 +1,5 @@
 import type { Model, TypeRef, Enum, EmitterContext } from '@workos/oagen';
-import { isListMetadataModel, isListWrapperModel } from './models.js';
+import { isDispatchedUnion, isListMetadataModel, isListWrapperModel, type DispatchedUnion } from './models.js';
 import {
   collectNonPaginatedResponseModelNames,
   collectReferencedListMetadataModels,
@@ -150,6 +150,24 @@ export function generateModelFixture(
   return fixture;
 }
 
+/**
+ * The variant that the sample of a dispatched union shows: `modelName` is the
+ * model that `fromArray` decodes the sample to, and `value` is the value of the
+ * discriminator `property` that selects it. The fixtures and the generated
+ * tests use it, so they agree.
+ *
+ * The variant is the first variant of the union when the mapping names it,
+ * which is the variant that a sample showed before. If not, it is the first
+ * entry of the mapping.
+ */
+export function unionFixtureVariant(ref: DispatchedUnion): { property: string; value: string; modelName: string } {
+  const { property, mapping } = ref.discriminator;
+  const entries = Object.entries(mapping);
+  const first = ref.variants[0]?.kind === 'nullable' ? ref.variants[0].inner : ref.variants[0];
+  const [value, modelName] = entries.find(([, name]) => first?.kind === 'model' && name === first.name) ?? entries[0]!;
+  return { property, value, modelName };
+}
+
 function generateFieldValue(
   ref: TypeRef,
   fieldName: string,
@@ -183,11 +201,19 @@ function generateFieldValue(
     }
     case 'nullable':
       return generateFieldValue(ref.inner, fieldName, modelName, modelMap, enumMap);
-    case 'union':
+    case 'union': {
+      // A dispatched union: the sample of one variant, with the discriminator
+      // value that selects it.
+      const variant = isDispatchedUnion(ref) ? unionFixtureVariant(ref) : undefined;
+      const variantModel = variant && modelMap.get(variant.modelName);
+      if (variant && variantModel) {
+        return { ...generateModelFixture(variantModel, modelMap, enumMap), [variant.property]: variant.value };
+      }
       if (ref.variants.length > 0) {
         return generateFieldValue(ref.variants[0], fieldName, modelName, modelMap, enumMap);
       }
       return null;
+    }
     case 'map':
       return {
         key: generateFieldValue(ref.valueType, 'value', modelName, modelMap, enumMap),

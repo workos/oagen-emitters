@@ -20,6 +20,13 @@ import { generateTests } from './tests.js';
 import { buildOperationsMap } from './manifest.js';
 import { initializeEnumDedup } from './naming.js';
 import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
+import {
+  findLossyDiscriminatedBases,
+  rewriteLossyBaseFields,
+  rewriteLossyBaseOperation,
+  rewriteLossyBasesInContext,
+  type LossyDiscriminatedBases,
+} from '../shared/discriminated-base.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
 
 /** Initialize enum deduplication from spec data. */
@@ -66,12 +73,60 @@ function enrichModelsForPhp(models: Model[], enums: Enum[]): Model[] {
   });
 }
 
+/** The lossy discriminated bases of a run, and the context that the generators read. */
+interface VariantView {
+  lossy: LossyDiscriminatedBases;
+  ctx: EmitterContext;
+}
+
+const variantViews = new WeakMap<EmitterContext, VariantView>();
+
+/**
+ * The view of `ctx` in which each reference to a lossy discriminated base is
+ * the discriminated union of its variants (see `discriminated-base.ts`). The
+ * generators decode such a union with a `match` on the discriminator, as they
+ * do for `ApiKey.owner`, so the SDK decodes the reference to the class of the
+ * variant.
+ *
+ * The view keeps the base models. The class of a base is the type of a value
+ * whose discriminator value the mapping does not have (see
+ * `unionDispatchExpr`), and a parameter or a request body can refer to it.
+ *
+ * Each entry point of the emitter gets the same view for one `ctx`.
+ */
+function variantView(ctx: EmitterContext): VariantView {
+  let view = variantViews.get(ctx);
+  if (!view) {
+    const lossy = findLossyDiscriminatedBases(ctx.spec.models);
+    view = { lossy, ctx: rewriteLossyBasesInContext(ctx, lossy) };
+    variantViews.set(ctx, view);
+  }
+  return view;
+}
+
+/**
+ * `services` with the response types of the view. The engine gives an entry
+ * point its own list of services (the surface of a scoped run), so the list is
+ * rewritten, and not replaced by the list of the view.
+ */
+function viewServices(services: Service[], view: VariantView): Service[] {
+  if (view.lossy.size === 0) return services;
+  return services.map((service) => ({
+    ...service,
+    operations: service.operations.map((op) => rewriteLossyBaseOperation(op, view.lossy)),
+  }));
+}
+
 export const phpEmitter: Emitter = {
   language: 'php',
 
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
     ensureNamingInitialized(ctx);
-    return ensureTrailingNewlines(generateModels(enrichModelsForPhp(models, ctx.spec.enums), ctx));
+    const view = variantView(ctx);
+    // The rewrite comes after the enrichment, so that it also reads the fields
+    // that the enrichment adds.
+    const enriched = enrichModelsForPhp(models, ctx.spec.enums);
+    return ensureTrailingNewlines(generateModels(rewriteLossyBaseFields(enriched, view.lossy), view.ctx));
   },
 
   generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile[] {
@@ -82,7 +137,8 @@ export const phpEmitter: Emitter = {
 
   generateResources(services: Service[], ctx: EmitterContext): GeneratedFile[] {
     ensureNamingInitialized(ctx);
-    return ensureTrailingNewlines(generateResources(services, ctx));
+    const view = variantView(ctx);
+    return ensureTrailingNewlines(generateResources(viewServices(services, view), view.ctx));
   },
 
   generateClient(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
@@ -103,7 +159,18 @@ export const phpEmitter: Emitter = {
 
   generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
     ensureNamingInitialized(ctx);
-    return ensureTrailingNewlines(generateTests(spec, ctx));
+    const view = variantView(ctx);
+    // The engine gives the reachable models and the surface services of the
+    // run, so `spec` is rewritten, and not replaced by the spec of the view.
+    const written =
+      view.lossy.size === 0
+        ? spec
+        : {
+            ...spec,
+            models: rewriteLossyBaseFields(spec.models, view.lossy),
+            services: viewServices(spec.services, view),
+          };
+    return ensureTrailingNewlines(generateTests(written, view.ctx));
   },
 
   buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {
