@@ -9,6 +9,7 @@ import {
   isCatchAllField,
 } from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
+import { fixtureArm, responseUnion } from './unions.js';
 import { conformExample } from '../shared/fixture-examples.js';
 
 /**
@@ -91,7 +92,8 @@ export function generateFixtures(
   for (const service of spec.services) {
     for (const op of service.operations) {
       if (op.pagination) {
-        let itemModel = op.pagination.itemType.kind === 'model' ? modelMap.get(op.pagination.itemType.name) : null;
+        const itemName = pageItemFixtureModel(op.pagination.itemType);
+        let itemModel = itemName ? modelMap.get(itemName) : null;
         if (itemModel) {
           const unwrapped = unwrapListModel(itemModel, modelMap);
           if (unwrapped) itemModel = unwrapped;
@@ -144,6 +146,18 @@ export function generateFixtures(
   const deduped = files.filter((f) => !pathRewrites.has(f.path));
 
   return { files: deduped, pathRewrites };
+}
+
+/**
+ * The name of the model whose fixture is one item of a page of `itemType`, or
+ * null when the page has no such model. A page of a lossy discriminated base
+ * has the items of a wrapper (see unions.ts): its item fixture is the variant
+ * of the arm that a test reads.
+ */
+export function pageItemFixtureModel(itemType: TypeRef): string | null {
+  if (itemType.kind === 'model') return itemType.name;
+  const union = responseUnion(itemType);
+  return (union && fixtureArm(union)?.modelName) ?? null;
 }
 
 export function generateModelFixture(

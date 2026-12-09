@@ -1,5 +1,5 @@
 import type { ApiSpec, Service, Operation, EmitterContext, GeneratedFile, Model, TypeRef } from '@workos/oagen';
-import { planOperation, toSnakeCase } from '@workos/oagen';
+import { toSnakeCase } from '@workos/oagen';
 import {
   className,
   domainFieldName,
@@ -8,11 +8,17 @@ import {
   resolveMethodName,
   methodName as goMethodName,
 } from './naming.js';
-import { resolveResourceClassName, paramsStructName, sortPathParamsByTemplateOrder } from './resources.js';
+import {
+  resolveResourceClassName,
+  paramsStructName,
+  planGoOperation,
+  sortPathParamsByTemplateOrder,
+} from './resources.js';
 import { buildServiceAccessPaths } from './client.js';
-import { generateFixtures } from './fixtures.js';
+import { generateFixtures, pageItemFixtureModel } from './fixtures.js';
 import { goCatchAllField, isListWrapperModel } from './models.js';
 import { mapTypeRef } from './type-map.js';
+import { fixtureArm, responseUnion } from './unions.js';
 import { goStringLiteral } from './strings.js';
 import { catchAllFixtureKey } from '../shared/model-utils.js';
 import { scopedMountGroups, buildResolvedLookup, lookupResolved, buildHiddenParams } from '../shared/resolved-ops.js';
@@ -172,7 +178,7 @@ function generateServiceTest(
   const emittedTestMethods = new Set<string>();
   const resolvedLookupMain = buildResolvedLookup(ctx);
   for (const op of service.operations) {
-    const plan = planOperation(op);
+    const plan = planGoOperation(op);
     const method = resolveGoMethodName(op, resolvedName, ctx);
     const isPaginated = plan.isPaginated;
     // A DELETE operation that declares a response body gets the success test
@@ -220,9 +226,9 @@ function generateServiceTest(
       // Pagination test
       // Find the right fixture -- apply the same unwrap logic as fixtures.ts
       let fixturePath: string | null = null;
-      const paginationItemType = op.pagination.itemType;
-      if (paginationItemType.kind === 'model') {
-        const itemModel = spec.models.find((m) => m.name === paginationItemType.name);
+      const paginationItemName = pageItemFixtureModel(op.pagination.itemType);
+      if (paginationItemName) {
+        const itemModel = spec.models.find((m) => m.name === paginationItemName);
         if (itemModel) {
           let resolved = itemModel;
           if (isListWrapperModel(itemModel)) {
@@ -323,8 +329,12 @@ function generateServiceTest(
       lines.push('}');
       lines.push('');
     } else if (plan.responseModelName) {
-      // Success test
+      // Success test. For a response that decodes into the wrapper of a lossy
+      // discriminated base, the plan names the variant of one arm: the test
+      // serves the fixture of that variant, and reads the variant of the result.
       const respModel = plan.responseModelName;
+      const respUnion = responseUnion(op.response);
+      const respArm = respUnion ? fixtureArm(respUnion) : null;
       const isArrayResponse = !isPaginated && op.response?.kind === 'array';
       let fixturePath = `testdata/${fileName(respModel)}.json`;
       if (fixtureRewrites.has(fixturePath)) {
@@ -389,7 +399,20 @@ function generateServiceTest(
         lines.push('\trequire.NotNil(t, result)');
         // Add specific field value assertions from fixture data
         const respModelDef = spec.models.find((m) => m.name === respModel);
-        if (respModelDef) {
+        if (respUnion) {
+          // The result is a wrapper: read the variant that the fixture holds.
+          if (respArm) {
+            lines.push(`\tvariant, ok := result.As${respArm.field}()`);
+            lines.push('\trequire.True(t, ok)');
+            lines.push('\trequire.NotNil(t, variant)');
+            const variantAssertions = respModelDef
+              ? buildFixtureAssertions(respModelDef, ctx.namespace, 'variant')
+              : [];
+            for (const assertion of variantAssertions) {
+              lines.push(`\t${assertion}`);
+            }
+          }
+        } else if (respModelDef) {
           const fixtureAssertions = buildFixtureAssertions(respModelDef, ctx.namespace);
           for (const assertion of fixtureAssertions) {
             lines.push(`\t${assertion}`);
@@ -434,7 +457,10 @@ function generateServiceTest(
       emittedTestMethods.add(wrapperMethod);
 
       const wrapperParamsStruct = paramsStructName(resolvedName, wrapperMethod);
-      const responseType = wrapper.responseModelName;
+      // The fixture of a response that decodes into the wrapper of a lossy
+      // discriminated base is the variant of one arm.
+      const wrapperUnion = wrapper.responseModelName ? responseUnion(op.response) : null;
+      const responseType = (wrapperUnion && fixtureArm(wrapperUnion)?.modelName) ?? wrapper.responseModelName;
       const testName = `Test${accessorName}_${wrapperMethod}`;
       let fixturePath = responseType ? `testdata/${fileName(responseType)}.json` : null;
       if (fixturePath && fixtureRewrites.has(fixturePath)) {
@@ -470,7 +496,7 @@ function generateServiceTest(
     return (r?.wrappers?.length ?? 0) === 0 && !(r?.urlBuilder ?? false);
   });
   if (sampleOp) {
-    const plan = planOperation(sampleOp);
+    const plan = planGoOperation(sampleOp);
     const method = resolveGoMethodName(sampleOp, resolvedName, ctx);
     const callArgs = buildMethodCallArgs(sampleOp, plan, ctx, resolvedName);
 
@@ -741,8 +767,13 @@ function generateWrapperTestLines(
  * Build field value assertions from fixture data for a response model.
  * Returns Go assertion lines (without leading \t).
  * Checks id field and 1-2 other required string fields.
+ * `receiver` is the variable that holds the decoded model.
  */
-function buildFixtureAssertions(model: import('@workos/oagen').Model, _namespace: string): string[] {
+function buildFixtureAssertions(
+  model: import('@workos/oagen').Model,
+  _namespace: string,
+  receiver = 'result',
+): string[] {
   const assertions: string[] = [];
   const fixtureValues = generateModelFixtureValues(model);
 
@@ -752,9 +783,9 @@ function buildFixtureAssertions(model: import('@workos/oagen').Model, _namespace
     const goField = goFieldName(idField.name);
     const val = fixtureValues[idField.name];
     if (typeof val === 'string' && isGoStringSafe(val)) {
-      assertions.push(`require.Equal(t, "${escapeGoString(val)}", result.${goField})`);
+      assertions.push(`require.Equal(t, "${escapeGoString(val)}", ${receiver}.${goField})`);
     } else {
-      assertions.push(`require.NotEmpty(t, result.${goField})`);
+      assertions.push(`require.NotEmpty(t, ${receiver}.${goField})`);
     }
   }
 
@@ -769,9 +800,9 @@ function buildFixtureAssertions(model: import('@workos/oagen').Model, _namespace
     if (val == null) continue;
     const goField = goFieldName(field.name);
     if (typeof val === 'string' && isGoStringSafe(val)) {
-      assertions.push(`require.Equal(t, "${escapeGoString(val)}", result.${goField})`);
+      assertions.push(`require.Equal(t, "${escapeGoString(val)}", ${receiver}.${goField})`);
     } else {
-      assertions.push(`require.NotEmpty(t, result.${goField})`);
+      assertions.push(`require.NotEmpty(t, ${receiver}.${goField})`);
     }
     extraCount++;
   }
@@ -782,7 +813,7 @@ function buildFixtureAssertions(model: import('@workos/oagen').Model, _namespace
       model.fields.find((f) => f.required && f.name === 'id') ||
       model.fields.find((f) => f.required && f.type.kind === 'primitive' && f.type.type === 'string');
     if (targetField) {
-      assertions.push(`require.NotEmpty(t, result.${goFieldName(targetField.name)})`);
+      assertions.push(`require.NotEmpty(t, ${receiver}.${goFieldName(targetField.name)})`);
     }
   }
 

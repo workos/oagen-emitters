@@ -5,6 +5,7 @@ import { isModelInScope, isScopedRun } from '../shared/resolved-ops.js';
 import { readPriorFile, parseFlatGoBlocks } from './flat-merge.js';
 import { skippedModelNames } from './skipped-models.js';
 import { catchAllHashMark } from '../shared/model-utils.js';
+import { discriminatedBaseName } from '../shared/discriminated-base.js';
 
 /**
  * Go has no sum types, so a discriminated `oneOf` on a model field is emitted
@@ -25,6 +26,13 @@ import { catchAllHashMark } from '../shared/model-utils.js';
  * unions would claim a single wrapper name. Naming those needs operation
  * context the IR doesn't attach to a `TypeRef`; they keep collapsing to their
  * first variant exactly as before.
+ *
+ * The one exception is the union of a *lossy discriminated base* (see
+ * `../shared/discriminated-base.ts`): a schema that is `allOf [base, { oneOf }]`
+ * with a discriminator. The emitter changes each reference to such a schema
+ * into the union of its variants. That union has the name of the schema, so
+ * it gets a wrapper also when only an operation returns it
+ * ({@link responseUnion}).
  *
  * {@link prepareGoUnions} resolves the wrapper set once per run and every other
  * entry point reads that registry, so the type map, the flatten opt-out, and
@@ -84,6 +92,15 @@ let registry = new Map<string, GoUnion>();
 let registryOwner: EmitterContext | undefined;
 
 /**
+ * Whether {@link registry} holds the wrappers of the run of `ctx`. The
+ * registry is one for the process, so another run can fill it between two
+ * entry points of one run.
+ */
+export function ownsUnionRegistry(ctx: EmitterContext): boolean {
+  return registryOwner === ctx;
+}
+
+/**
  * Whether a union has the shape a wrapper can represent. Necessary but not
  * sufficient — {@link prepareGoUnions} also has to be able to name it
  * unambiguously. Use {@link hasUnionWrapper} to ask whether one was actually
@@ -118,8 +135,14 @@ function firstVariantName(ref: UnionType): string | null {
  * Name a wrapper would take. Single-variant unions get one too: emitting the
  * wrapper up front makes adding a second variant later a purely additive change
  * to the generated SDK rather than a type replacement.
+ *
+ * The union of a lossy discriminated base takes the name of the base. The
+ * spec gives that name to the schema, and the first variant is only one of
+ * the values of the discriminator.
  */
 function baseWrapperName(ref: UnionType): string | null {
+  const base = discriminatedBaseName(ref);
+  if (base) return `${className(base)}Union`;
   const first = firstVariantName(ref);
   return first ? `${className(first)}Union` : null;
 }
@@ -135,12 +158,43 @@ export function hasUnionWrapper(ref: UnionType): boolean {
   return unionWrapperName(ref) !== null;
 }
 
-/** Stable identity of a union: two refs with the same signature share a wrapper. */
+/**
+ * The wrapper that the response of an operation decodes into, or null.
+ *
+ * `ref` is the type of the response, or the type of one item of a page. The
+ * function looks through a nullable and through the items of an array. Only
+ * the union of a lossy discriminated base gives a wrapper here. Each other
+ * union response keeps the type of its first variant, as before (see the note
+ * at the top of this file).
+ */
+export function responseUnion(ref: TypeRef | undefined): GoUnion | null {
+  let bare = ref;
+  if (bare?.kind === 'nullable') bare = bare.inner;
+  if (bare?.kind === 'array') bare = bare.items.kind === 'nullable' ? bare.items.inner : bare.items;
+  if (bare?.kind !== 'union' || !discriminatedBaseName(bare) || !isWrappableDiscriminatedUnion(bare)) return null;
+  return registry.get(unionSignature(bare)) ?? null;
+}
+
+/**
+ * The arm of `union` that a test reads: the first one. The fixture of its
+ * variant model is a payload of the union, because the model has the value of
+ * the discriminator as a literal. Null for a union that has no arm.
+ */
+export function fixtureArm(union: GoUnion): UnionArm | null {
+  return union.arms[0] ?? null;
+}
+
+/**
+ * Stable identity of a union: two refs with the same signature share a wrapper.
+ * The union of a lossy discriminated base has the base in its signature, so
+ * that two bases with the same variants each get the wrapper of their name.
+ */
 function unionSignature(ref: UnionType): string {
   return JSON.stringify({
     property: ref.discriminator?.property ?? null,
     mapping: ref.discriminator?.mapping ?? null,
     variants: ref.variants.map((v) => (v.kind === 'model' ? v.name : v.kind)),
+    base: discriminatedBaseName(ref),
   });
 }
 
@@ -189,6 +243,13 @@ interface Candidate {
  *
  * A wrapper that is already on disk is always kept: a frozen model that names
  * it would otherwise refer to a type the run no longer writes.
+ *
+ * The union of a lossy discriminated base has no merged first variant: before
+ * its wrapper existed, a field of that type was written as the base struct.
+ * Its wrapper thus changes the shape of no struct, and the run adopts it when
+ * the selected services reach the base. A frozen struct that still names the
+ * base struct keeps it: `models.go` carries over each prior struct that the
+ * run does not write (see `reconcileFlatBlocks`).
  */
 function scopedAdoption(models: Model[], ctx: EmitterContext): (name: string, candidate: Candidate) => boolean {
   const priorUnions = new Set(
@@ -233,7 +294,9 @@ function scopedAdoption(models: Model[], ctx: EmitterContext): (name: string, ca
 
   return (name, candidate) => {
     if (priorUnions.has(name)) return true;
-    if (!candidate.containers.some((c) => isModelInScope(c, ctx))) return false;
+    if (!reachedBySelection(candidate, ctx)) return false;
+    // No struct has the merged variants of a lossy discriminated base.
+    if (discriminatedBaseName(candidate.union)) return true;
 
     const first = firstVariantName(candidate.union);
     if (!first) return false;
@@ -254,12 +317,17 @@ function scopedAdoption(models: Model[], ctx: EmitterContext): (name: string, ca
  * when no frozen model still depends on the merged first variant (see
  * {@link scopedAdoption}), and {@link generateUnionTests} knows that the
  * registry belongs to its run.
+ *
+ * `responseTypes` are the types that the operations return. Of the unions in
+ * them, only the union of a lossy discriminated base becomes a candidate (see
+ * the note at the top of this file).
  */
 export function prepareGoUnions(
   models: Model[],
   enums: Enum[],
   emittableModel: (modelName: string) => boolean,
   ctx?: EmitterContext,
+  responseTypes: readonly TypeRef[] = [],
 ): GoUnion[] {
   registry = new Map();
   registryOwner = ctx;
@@ -276,6 +344,15 @@ export function prepareGoUnions(
         else if (!candidate.containers.includes(model.name)) candidate.containers.push(model.name);
       });
     }
+  }
+  // A lossy discriminated base that only an operation returns is on no model
+  // field, so it has no container.
+  for (const type of responseTypes) {
+    forEachUnion(type, (union) => {
+      if (!discriminatedBaseName(union) || !isWrappableDiscriminatedUnion(union)) return;
+      const signature = unionSignature(union);
+      if (!candidates.has(signature)) candidates.set(signature, { union, containers: [] });
+    });
   }
   if (candidates.size === 0) return [];
 
@@ -314,8 +391,11 @@ export function prepareGoUnions(
     }
     if (adopt && !adopt(base, candidate)) continue;
 
-    const inScope = !scopedCtx || candidate.containers.some((c) => isModelInScope(c, scopedCtx));
+    const inScope = !scopedCtx || reachedBySelection(candidate, scopedCtx);
     const built = buildUnion(base, union, emittableModel, inScope);
+    // A wrapper that has no arm decodes no variant. A lossy discriminated
+    // base then stays the base struct, which has the base fields.
+    if (discriminatedBaseName(union) && built.arms.length === 0) continue;
     // Every package-level name the wrapper declares must be free: the wrapper,
     // its discriminator type, and one constant per arm.
     const clash = [built.name, built.discriminatorType, ...built.arms.map((arm) => arm.constName)].find((n) =>
@@ -331,6 +411,17 @@ export function prepareGoUnions(
   aliasIdenticalUnions([...registry.values()], models);
 
   return [...registry.values()];
+}
+
+/**
+ * Whether the services that a scoped run selects reach a union: through a
+ * model that has a field of that type, or, for the union of a lossy
+ * discriminated base, through the base (a field or an operation refers to it).
+ */
+function reachedBySelection(candidate: Candidate, ctx: EmitterContext): boolean {
+  const base = discriminatedBaseName(candidate.union);
+  if (base) return isModelInScope(base, ctx);
+  return candidate.containers.some((c) => isModelInScope(c, ctx));
 }
 
 function buildUnion(
@@ -789,7 +880,7 @@ function renderUnionTest(u: GoUnion, pkg: string): string {
  * first never gets tests for another spec's wrappers.
  */
 export function generateUnionTests(ctx: EmitterContext, modulePath: string): GeneratedFile[] {
-  if (registryOwner !== ctx) return [];
+  if (!ownsUnionRegistry(ctx)) return [];
 
   const unions = [...registry.values()];
   // A wrapper that this run writes as an alias has no constants of its own
