@@ -194,6 +194,85 @@ describe('elixir/models', () => {
     );
   });
 
+  it('dumps the struct of each variant of a discriminated union', () => {
+    const variants: Model['fields'][number]['type'] = {
+      kind: 'union',
+      variants: [
+        { kind: 'model', name: 'Organization' },
+        { kind: 'model', name: 'OrganizationDomain' },
+      ],
+      discriminator: {
+        property: 'object',
+        // Two values name one model: the dump has one clause for that model.
+        mapping: { organization: 'Organization', org: 'Organization', organization_domain: 'OrganizationDomain' },
+      },
+    };
+    const eventModel: Model = {
+      name: 'Event',
+      fields: [
+        { name: 'data', type: variants, required: true },
+        { name: 'history', type: { kind: 'array', items: variants }, required: false },
+      ],
+    };
+    const files = generate([eventModel, organization, organizationDomain]);
+    const event = files.find((f) => f.path.endsWith('event.ex'))!;
+    const dumpFun = [
+      'fn',
+      '%Acme.Organization{} = variant -> Acme.Organization.to_map(variant)',
+      '%Acme.OrganizationDomain{} = variant -> Acme.OrganizationDomain.to_map(variant)',
+      'end',
+    ].join('\n');
+    expect(event.content).toContain(`"data" => Acme.Cast.dump_struct(struct.data, ${dumpFun})`);
+    expect(event.content).toContain(
+      `"history" => Acme.Cast.list(struct.history, fn item -> Acme.Cast.dump_struct(item, ${dumpFun}) end)`,
+    );
+  });
+
+  it('dumps a discriminated union of one model with the to_map/1 of that model', () => {
+    const eventModel: Model = {
+      name: 'Event',
+      fields: [
+        {
+          name: 'data',
+          type: {
+            kind: 'union',
+            variants: [{ kind: 'model', name: 'Organization' }],
+            // `NoSuchModel` has no module, so the cast and the dump do not name it.
+            discriminator: { property: 'object', mapping: { organization: 'Organization', other: 'NoSuchModel' } },
+          },
+          required: true,
+        },
+      ],
+    };
+    const files = generate([eventModel, organization, organizationDomain]);
+    const event = files.find((f) => f.path.endsWith('event.ex'))!;
+    expect(event.content).toContain('"data" => Acme.Cast.dump_struct(struct.data, &Acme.Organization.to_map/1)');
+    expect(event.content).not.toContain('NoSuchModel');
+  });
+
+  it('dumps a union that has no discriminator as it is', () => {
+    const eventModel: Model = {
+      name: 'Event',
+      fields: [
+        {
+          name: 'data',
+          type: {
+            kind: 'union',
+            variants: [
+              { kind: 'model', name: 'Organization' },
+              { kind: 'primitive', type: 'string' },
+            ],
+          },
+          required: true,
+        },
+      ],
+    };
+    const files = generate([eventModel, organization, organizationDomain]);
+    const event = files.find((f) => f.path.endsWith('event.ex'))!;
+    expect(event.content).toContain('data: map["data"]');
+    expect(event.content).toContain('"data" => struct.data');
+  });
+
   it('escapes wire names and discriminator strings embedded in Elixir literals', () => {
     const oddModel: Model = {
       name: 'Odd',

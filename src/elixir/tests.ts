@@ -18,7 +18,14 @@ import {
   nsPascal,
   escapeString,
 } from './naming.js';
-import { buildFixtureEntries, catchAllSample, generateFixtureFiles, fixtureName, roundTripSample } from './fixtures.js';
+import {
+  buildFixtureEntries,
+  catchAllSample,
+  generateFixtureFiles,
+  fixtureName,
+  fixtureVariant,
+  roundTripSample,
+} from './fixtures.js';
 import {
   buildListScaffoldingSkip,
   getSyntheticEnums,
@@ -79,15 +86,11 @@ function groupResponseModels(group: MountGroup, modelNames: Set<string>, models:
   for (const resolved of group.resolvedOps) {
     const op = resolved.operation;
     const plan = planOperation(op);
-    if (plan.isPaginated && op.pagination) {
-      const item = modelRefName(resolvePaginationItemType(op.pagination.itemType, models), modelNames);
-      if (item) out.add(item);
-    }
-    const response = modelRefName(op.response, modelNames);
-    if (response) out.add(response);
-    if (op.response.kind === 'array') {
-      const item = modelRefName(op.response.items, modelNames);
-      if (item) out.add(item);
+    const refs = [op.response];
+    if (plan.isPaginated && op.pagination) refs.unshift(resolvePaginationItemType(op.pagination.itemType, models));
+    if (op.response.kind === 'array') refs.push(op.response.items);
+    for (const ref of refs) {
+      for (const name of responseModelNames(ref, modelNames)) out.add(name);
     }
     for (const wrapper of resolved.wrappers ?? []) {
       if (wrapper.responseModelName && modelNames.has(wrapper.responseModelName)) {
@@ -571,10 +574,32 @@ function fixtureAt(data: unknown, path: string[]): unknown {
   return cur;
 }
 
+/**
+ * The model that the fixture of `ref` decodes to: the model that `ref` names,
+ * or the variant that the fixture of a discriminated union shows (see
+ * `fixtureVariant`).
+ */
 function modelRefName(ref: TypeRef, modelNames: Set<string>): string | null {
   if (ref.kind === 'model' && modelNames.has(ref.name)) return ref.name;
   if (ref.kind === 'nullable') return modelRefName(ref.inner, modelNames);
+  if (ref.kind === 'union') {
+    const variant = fixtureVariant(ref);
+    return variant && modelNames.has(variant.modelName) ? variant.modelName : null;
+  }
   return null;
+}
+
+/**
+ * Each model that a response of the type `ref` can decode to: the model that
+ * `ref` names, or each variant model of a discriminated union.
+ */
+function responseModelNames(ref: TypeRef, modelNames: Set<string>): string[] {
+  if (ref.kind === 'nullable') return responseModelNames(ref.inner, modelNames);
+  if (ref.kind === 'union' && fixtureVariant(ref)) {
+    return [...new Set(Object.values(ref.discriminator!.mapping))].filter((name) => modelNames.has(name));
+  }
+  const name = modelRefName(ref, modelNames);
+  return name ? [name] : [];
 }
 
 /** Unwrap nullable to reach the underlying kind of a query param. */

@@ -1,4 +1,4 @@
-import type { EmitterContext, GeneratedFile, Model, Field, Enum, TypeRef, Operation } from '@workos/oagen';
+import type { EmitterContext, GeneratedFile, Model, Field, Enum, TypeRef, UnionType, Operation } from '@workos/oagen';
 import { toSnakeCase, planOperation } from '@workos/oagen';
 import { fieldName as structKeyName, functionName } from './naming.js';
 import { orderedFields } from './models.js';
@@ -159,24 +159,39 @@ export function sampleForType(
       return sampleForModel(model, models, enums, depth, new Set([...visited, ref.name]));
     }
     case 'union': {
-      if (ref.compositionKind !== 'allOf' && ref.discriminator) {
-        const [value, modelName] = Object.entries(ref.discriminator.mapping)[0] ?? [];
-        if (value !== undefined && modelName !== undefined) {
-          const model = models.get(modelName);
-          if (model && !visited.has(modelName) && depth < MAX_DEPTH) {
-            const sample = sampleForModel(model, models, enums, depth, new Set([...visited, modelName])) as Record<
-              string,
-              unknown
-            >;
-            sample[ref.discriminator.property] = value;
-            return sample;
-          }
+      const variant = fixtureVariant(ref);
+      if (variant) {
+        const model = models.get(variant.modelName);
+        if (model && !visited.has(variant.modelName) && depth < MAX_DEPTH) {
+          const sample = sampleForModel(
+            model,
+            models,
+            enums,
+            depth,
+            new Set([...visited, variant.modelName]),
+          ) as Record<string, unknown>;
+          sample[variant.property] = variant.value;
+          return sample;
         }
       }
       const first = ref.variants[0];
       return first ? sampleForType(first, models, enums, fieldName, depth, visited) : null;
     }
   }
+}
+
+/**
+ * The variant that a sample of a discriminated union shows: the first entry
+ * of the mapping. `property` and `value` are the discriminator property and
+ * its wire value, and `modelName` is the model that `from_map/1` casts the
+ * sample to. Undefined for a union that has no discriminator. The fixtures,
+ * the round-trip samples and the test patterns use it, so they agree.
+ */
+export function fixtureVariant(ref: UnionType): { property: string; value: string; modelName: string } | undefined {
+  if (ref.compositionKind === 'allOf' || !ref.discriminator) return undefined;
+  const [value, modelName] = Object.entries(ref.discriminator.mapping)[0] ?? [];
+  if (value === undefined || modelName === undefined) return undefined;
+  return { property: ref.discriminator.property, value, modelName };
 }
 
 /**
@@ -241,9 +256,18 @@ function roundTripValue(
       return roundTripSample(nested, models, enums, depth, new Set([...visited, ref.name]));
     }
     case 'union': {
-      // Unions deserialize through a variant-specific caster; keep them out of
-      // the round-trip payload rather than guessing which variant wins.
-      return undefined;
+      // A discriminated union round-trips through the struct of one variant:
+      // `from_map/1` casts the sample by its discriminator value and `to_map/1`
+      // dumps that struct. The sample of the variant must have the
+      // discriminator property, or `to_map/1` does not write the value back.
+      // Each other union stays out of the payload: no caster reads it.
+      const variant = fixtureVariant(ref);
+      const model = variant && models.get(variant.modelName);
+      if (!variant || !model || visited.has(model.name) || depth >= MAX_DEPTH) return undefined;
+      const sample = roundTripSample(model, models, enums, depth, new Set([...visited, model.name]));
+      if (!(variant.property in sample)) return undefined;
+      sample[variant.property] = variant.value;
+      return sample;
     }
     default:
       return sampleForType(ref, models, enums, fieldName, depth, visited);

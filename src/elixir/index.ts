@@ -14,6 +14,12 @@ import { generateResources } from './resources.js';
 import { generateTests } from './tests.js';
 import { buildOperationsMap } from './manifest.js';
 import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
+import {
+  findLossyDiscriminatedBases,
+  rewriteLossyBaseFields,
+  rewriteLossyBasesInContext,
+  type LossyDiscriminatedBases,
+} from '../shared/discriminated-base.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
 
 /** Ensure every generated file's content ends with a trailing newline. */
@@ -47,11 +53,52 @@ function enrichModelsForElixir(models: Model[], enums: Enum[]): Model[] {
   });
 }
 
+/** The lossy discriminated bases of a run, and the context that the generators read. */
+interface VariantView {
+  lossy: LossyDiscriminatedBases;
+  ctx: EmitterContext;
+}
+
+const variantViews = new WeakMap<EmitterContext, VariantView>();
+
+/**
+ * The view of `ctx` in which each reference to a lossy discriminated base is
+ * the discriminated union of its variants (see `discriminated-base.ts`). The
+ * generators cast such a union with `Cast.discriminated/3`, as they do for
+ * `ApiKey.owner`, so the SDK decodes the reference to the struct of the
+ * variant.
+ *
+ * The view has no base model: after the rewrite no type refers to it, and a
+ * request body is a plain map. Thus the SDK gets no module for a struct that
+ * no function returns.
+ *
+ * Each entry point of the emitter gets the same view for one `ctx`.
+ */
+function variantView(ctx: EmitterContext): VariantView {
+  let view = variantViews.get(ctx);
+  if (!view) {
+    const lossy = findLossyDiscriminatedBases(ctx.spec.models);
+    view = { lossy, ctx };
+    if (lossy.size > 0) {
+      const rewritten = rewriteLossyBasesInContext(ctx, lossy);
+      const models = rewritten.spec.models.filter((model) => !lossy.has(model.name));
+      view.ctx = { ...rewritten, spec: { ...rewritten.spec, models } };
+    }
+    variantViews.set(ctx, view);
+  }
+  return view;
+}
+
 export const elixirEmitter: Emitter = {
   language: 'elixir',
 
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateModels(enrichModelsForElixir(models, ctx.spec.enums), ctx));
+    const view = variantView(ctx);
+    // The rewrite comes after the enrichment, so that it also reads the fields
+    // that the enrichment adds.
+    const enriched = enrichModelsForElixir(models, ctx.spec.enums);
+    const written = rewriteLossyBaseFields(enriched, view.lossy).filter((model) => !view.lossy.has(model.name));
+    return ensureTrailingNewlines(generateModels(written, view.ctx));
   },
 
   generateEnums(enums: Enum[], ctx: EmitterContext): GeneratedFile[] {
@@ -59,7 +106,7 @@ export const elixirEmitter: Emitter = {
   },
 
   generateResources(services: Service[], ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateResources(services, ctx));
+    return ensureTrailingNewlines(generateResources(services, variantView(ctx).ctx));
   },
 
   generateClient(): GeneratedFile[] {
@@ -79,11 +126,15 @@ export const elixirEmitter: Emitter = {
   },
 
   generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateTests(spec, ctx));
+    void spec;
+    const view = variantView(ctx);
+    return ensureTrailingNewlines(generateTests(view.ctx.spec, view.ctx));
   },
 
   buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {
-    return buildOperationsMap(spec, ctx);
+    // The view gives the same module names as in `generateResources`: a
+    // service takes the `Service` suffix only for a model that the SDK has.
+    return buildOperationsMap(spec, variantView(ctx).ctx);
   },
 
   fileHeader(): string {
