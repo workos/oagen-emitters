@@ -4,6 +4,14 @@ import { docCommentLines } from './doc-comments.js';
 import { isEnumInScope, fileExistsAfterRun, priorManifestBasenames } from '../shared/resolved-ops.js';
 
 /**
+ * The names that a fallback variant can have, in the sequence of preference.
+ * The fallback variant keeps a wire value that this SDK version does not
+ * know. A generator takes the first name that no other variant has. The enum
+ * of a union that reads its discriminator uses the same names (`type-map.ts`).
+ */
+export const FALLBACK_VARIANT_NAMES: readonly string[] = ['Unknown', 'Unrecognized', 'Other', 'OagenUnknown'];
+
+/**
  * Generate one Rust source file per enum under `src/enums/`, plus a
  * `src/enums/mod.rs` barrel.
  *
@@ -94,7 +102,7 @@ function renderEnum(e: Enum): string {
   // Prefer `Unknown` for ergonomics; fall back to less-likely names for the
   // (rare) enums whose spec already defines `Unknown`/`Unrecognized`/`Other`.
   const taken = new Set(order);
-  const FB = ['Unknown', 'Unrecognized', 'Other', 'OagenUnknown'].find((c) => !taken.has(c)) ?? 'OagenUnknown';
+  const FB = FALLBACK_VARIANT_NAMES.find((c) => !taken.has(c)) ?? 'OagenUnknown';
 
   lines.push('use serde::{Deserialize, Serialize};');
   lines.push('use std::fmt;');

@@ -9,6 +9,7 @@ import type {
   ResolvedOperation,
   ResolvedWrapper,
   TypeRef,
+  UnionType,
 } from '@workos/oagen';
 import { methodName, moduleName, typeName } from './naming.js';
 import { scopedMountGroups, groupTypeBaseName } from '../shared/resolved-ops.js';
@@ -18,6 +19,9 @@ import { catchAllField, catchAllFixtureKey } from '../shared/model-utils.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { isInlineEnvelopeList } from './resources.js';
 import { bearerOverrideScheme } from '../shared/security.js';
+import { wrapperResponseRef } from './variant-view.js';
+import { UnionRegistry } from './type-map.js';
+import { discriminatedBaseName } from '../shared/discriminated-base.js';
 
 /**
  * Generate integration tests under `tests/`. Each mount group gets one
@@ -34,8 +38,16 @@ import { bearerOverrideScheme } from '../shared/security.js';
  *     comma-joined).
  *
  * URL-builder ops (no HTTP call) only get the round-trip test.
+ *
+ * `registry` gives the name of the enum of a lossy discriminated base (see
+ * `renderBaseUnionTests`). Give the registry of the run, which holds each
+ * enum that the models and the resources registered.
  */
-export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
+export function generateTests(
+  spec: ApiSpec,
+  ctx: EmitterContext,
+  registry: UnionRegistry = new UnionRegistry(),
+): GeneratedFile[] {
   const files: GeneratedFile[] = [];
 
   files.push(...generateFixtures(spec, ctx));
@@ -54,7 +66,7 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
     if (group.operations.length === 0) continue;
     files.push({
       path: `tests/${moduleName(mountName)}_test.rs`,
-      content: renderMountTest(mountName, group.resolvedOps, ctx, modelMap, enumMap),
+      content: renderMountTest(mountName, group.resolvedOps, ctx, modelMap, enumMap, registry),
       overwriteExisting: true,
     });
   }
@@ -91,6 +103,7 @@ function renderMountTest(
   ctx: EmitterContext,
   modelMap: Map<string, Model>,
   enumMap: Map<string, Enum>,
+  registry: UnionRegistry,
 ): string {
   const accessor = moduleName(mountName);
   const crate = crateName(ctx);
@@ -130,8 +143,9 @@ function renderMountTest(
   // these operations reach. The round-trip tests above do not read the response.
   // Two model names can have one module name. The model emitter keeps the
   // first such model, and the name of the test comes from the module name.
+  const reached = typesReachedBy(resolvedOps, modelMap, ctx);
   const testedModules = new Set<string>();
-  for (const model of catchAllModelsReachedBy(resolvedOps, modelMap)) {
+  for (const model of reached.catchAllModels) {
     const module = moduleName(model.name);
     if (testedModules.has(module)) continue;
     const test = renderCatchAllTest(model, crate, modelMap, enumMap);
@@ -141,6 +155,15 @@ function renderMountTest(
     lines.push('');
   }
 
+  // Add the tests of the wire shape for each lossy discriminated base that
+  // these operations reach. The round-trip tests above do not read the response.
+  const unionTests = reached.baseUnions.map((union) => renderBaseUnionTests(union, registry, crate, modelMap, enumMap));
+  // Write the helper only for a test that calls it: the SDK refuses dead code.
+  if (unionTests.some((test) => test.some((line) => line.includes('has_each_key(')))) {
+    lines.push(...HAS_EACH_KEY, '');
+  }
+  for (const test of unionTests) lines.push(...test, '');
+
   // Trim a trailing blank line.
   while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
 
@@ -148,14 +171,22 @@ function renderMountTest(
 }
 
 /**
- * The models with a catch-all map (`catchAllField`) that `resolvedOps` reach.
- * The search starts at each response and each request body, and follows the
- * fields of each model. The result keeps the sequence of the operations, and
- * holds each model one time.
+ * The types that `resolvedOps` reach and that get a test of their wire shape:
+ * the models with a catch-all map (`catchAllField`), and the unions that
+ * replace a lossy discriminated base (`discriminatedBaseName`). The search
+ * starts at each response and each request body, and follows the fields of
+ * each model. Each list keeps the sequence of the operations. It holds each
+ * model one time, and one union for each base.
  */
-function catchAllModelsReachedBy(resolvedOps: ResolvedOperation[], modelMap: Map<string, Model>): Model[] {
-  const found: Model[] = [];
+function typesReachedBy(
+  resolvedOps: ResolvedOperation[],
+  modelMap: Map<string, Model>,
+  ctx: EmitterContext,
+): { catchAllModels: Model[]; baseUnions: UnionType[] } {
+  const catchAllModels: Model[] = [];
+  const baseUnions: UnionType[] = [];
   const visited = new Set<string>();
+  const visitedBases = new Set<string>();
   const visit = (ref: TypeRef | undefined): void => {
     if (!ref) return;
     switch (ref.kind) {
@@ -164,7 +195,7 @@ function catchAllModelsReachedBy(resolvedOps: ResolvedOperation[], modelMap: Map
         visited.add(ref.name);
         const model = modelMap.get(ref.name);
         if (!model) return;
-        if (catchAllField(model)) found.push(model);
+        if (catchAllField(model)) catchAllModels.push(model);
         for (const field of model.fields) visit(field.type);
         return;
       }
@@ -174,8 +205,14 @@ function catchAllModelsReachedBy(resolvedOps: ResolvedOperation[], modelMap: Map
         return visit(ref.valueType);
       case 'nullable':
         return visit(ref.inner);
-      case 'union':
+      case 'union': {
+        const base = discriminatedBaseName(ref);
+        if (base !== undefined && !visitedBases.has(base)) {
+          visitedBases.add(base);
+          baseUnions.push(ref);
+        }
         return ref.variants.forEach(visit);
+      }
       default:
         return;
     }
@@ -184,10 +221,131 @@ function catchAllModelsReachedBy(resolvedOps: ResolvedOperation[], modelMap: Map
     visit(r.operation.response);
     visit(r.operation.requestBody);
     for (const w of r.wrappers ?? []) {
-      if (w.responseModelName) visit({ kind: 'model', name: w.responseModelName });
+      visit(wrapperResponseRef(w, ctx));
     }
   }
-  return found;
+  return { catchAllModels, baseUnions };
+}
+
+/**
+ * The Rust source of a function that the tests of `renderBaseUnionTests`
+ * call. It tells if a written JSON value has each key of a sample, at each
+ * depth. It does not compare the scalar values: serde writes an `f64` as
+ * `1.0` when the sample has `1`.
+ */
+const HAS_EACH_KEY = [
+  '/// Whether `written` has each key of `sample`, at each depth.',
+  'fn has_each_key(sample: &serde_json::Value, written: &serde_json::Value) -> bool {',
+  '    match (sample, written) {',
+  '        (serde_json::Value::Object(sample), serde_json::Value::Object(written)) => {',
+  '            sample.iter().all(|(key, value)| {',
+  '                written.get(key).is_some_and(|other| has_each_key(value, other))',
+  '            })',
+  '        }',
+  '        (serde_json::Value::Array(sample), serde_json::Value::Array(written)) => {',
+  '            sample.len() == written.len()',
+  '                && sample.iter().zip(written).all(|(value, other)| has_each_key(value, other))',
+  '        }',
+  '        _ => true,',
+  '    }',
+  '}',
+];
+
+/**
+ * The tests of the enum of a lossy discriminated base (see
+ * `UnionRegistry.readsDiscriminator`). A struct of the base dropped each
+ * field that only a variant has. These tests fail when the SDK drops such a
+ * field again.
+ *
+ * The first test reads a sample of each discriminator value of the mapping.
+ * It fails if the value does not select its variant, if a key of the sample
+ * is not in the JSON after the write, or if a second read and write changes
+ * the JSON. The sample is the fixture of the variant model, with the
+ * discriminator set to that value.
+ *
+ * The second test reads a value with a discriminator that the mapping does
+ * not have. It fails if the read fails, or if the JSON changes after the
+ * write.
+ */
+function renderBaseUnionTests(
+  union: UnionType,
+  registry: UnionRegistry,
+  crate: string,
+  modelMap: Map<string, Model>,
+  enumMap: Map<string, Enum>,
+): string[] {
+  const base = discriminatedBaseName(union)!;
+  const { property, mapping } = union.discriminator!;
+  // The registry gives the name that it gave to the models and the resources.
+  const enumName = registry.register(union, base);
+  const arms = registry.armsOf(enumName) ?? [];
+  const test = moduleName(enumName);
+  const propertyLiteral = JSON.stringify(property);
+  const typeAlias = `    type Union = ${crate}::models::${enumName};`;
+  const lines: string[] = [];
+
+  const samples: { value: string; arm: string; json: string }[] = [];
+  for (const [value, variantName] of Object.entries(mapping)) {
+    const arm = arms[union.variants.findIndex((v) => v.kind === 'model' && v.name === variantName)];
+    const variantModel = modelMap.get(variantName);
+    if (!arm || !variantModel) continue;
+    const sample = generateModelFixture(variantModel, modelMap, enumMap, new Set());
+    sample[property] = value;
+    samples.push({ value, arm: arm.name, json: JSON.stringify(sample) });
+  }
+
+  if (samples.length > 0) {
+    lines.push('#[test]');
+    lines.push(`fn ${test}_reads_each_variant() {`);
+    lines.push(typeAlias);
+    lines.push('    // Reads a sample, and makes sure that a write keeps each key of it.');
+    lines.push('    let read = |value: &str, json: &str| -> Union {');
+    lines.push('        let sample: serde_json::Value = serde_json::from_str(json).expect("parse the sample");');
+    lines.push('        let read: Union = serde_json::from_value(sample.clone())');
+    lines.push('            .unwrap_or_else(|err| panic!("cannot read the sample of `{value}`: {err}"));');
+    lines.push('        let written = serde_json::to_value(&read).expect("write the variant");');
+    lines.push(
+      '        assert!(has_each_key(&sample, &written), "expected each key of the sample of `{value}` after the write, got {written}");',
+    );
+    lines.push(
+      `        assert_eq!(written.get(${propertyLiteral}), sample.get(${propertyLiteral}), "expected the discriminator of \`{value}\` after the write");`,
+    );
+    lines.push(
+      '        let read_back: Union = serde_json::from_value(written.clone()).expect("read the written variant");',
+    );
+    lines.push(
+      '        assert_eq!(serde_json::to_value(&read_back).expect("write the variant"), written, "expected an equal value of `{value}` after the round trip");',
+    );
+    lines.push('        read');
+    lines.push('    };');
+    for (const { value, arm, json } of samples) {
+      lines.push(`    let variant = read(${JSON.stringify(value)}, ${JSON.stringify(json)});`);
+      // The message has no discriminator value: the value is not always safe
+      // in a format string, and `{variant:?}` shows what the SDK read.
+      lines.push(`    assert!(matches!(variant, Union::${arm}(_)), "expected ${arm}, got {variant:?}");`);
+    }
+    lines.push('}');
+    lines.push('');
+  }
+
+  // A discriminator value that the mapping does not have.
+  let unknown = 'oagen_unknown_value';
+  while (unknown in mapping) unknown += '_';
+  const fallback = registry.fallbackArmOf(enumName) ?? 'Unknown';
+  const unknownJson = JSON.stringify({ [property]: unknown, oagen_unknown_key: 1 });
+  lines.push('#[test]');
+  lines.push(`fn ${test}_keeps_an_unknown_value() {`);
+  lines.push(typeAlias);
+  lines.push(
+    `    let sample: serde_json::Value = serde_json::from_str(${JSON.stringify(unknownJson)}).expect("parse the sample");`,
+  );
+  lines.push('    let read: Union = serde_json::from_value(sample.clone()).expect("read an unknown discriminator");');
+  lines.push(`    assert!(matches!(read, Union::${fallback}(_)), "expected the fallback arm, got {read:?}");`);
+  lines.push(
+    '    assert_eq!(serde_json::to_value(&read).expect("write the value"), sample, "expected the value as the API sent it");',
+  );
+  lines.push('}');
+  return lines;
 }
 
 /**
@@ -853,9 +1011,7 @@ function renderWrapperTest(
   const httpMethod = op.httpMethod.toUpperCase();
   // Wrapper response is the wrapper's responseModelName (or the operation's
   // declared response when none is overridden).
-  const responseExpr = wrapper.responseModelName
-    ? responseBodyExpr({ kind: 'model', name: wrapper.responseModelName }, modelMap, enumMap)
-    : responseBodyExpr(op.response, modelMap, enumMap);
+  const responseExpr = responseBodyExpr(wrapperResponseRef(wrapper, ctx) ?? op.response, modelMap, enumMap);
 
   const params = resolveWrapperParams(wrapper, ctx);
   const callArgs: string[] = [];

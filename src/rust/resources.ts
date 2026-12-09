@@ -26,6 +26,7 @@ import { resolveWrapperParams, type ResolvedWrapperParam } from '../shared/wrapp
 import { bearerOverrideScheme } from '../shared/security.js';
 import { operationDoc } from '../shared/operation-doc.js';
 import { baselineMethodParams } from '../shared/baseline-params.js';
+import { wrapperResponseRef } from './variant-view.js';
 
 /**
  * Generate one resource file per mount target under `src/resources/`, plus a
@@ -111,7 +112,7 @@ function renderMountGroup(
         const paramsType = `${typeName(wrapper.name)}Params`;
         const params = resolveWrapperParams(wrapper, ctx);
         paramsStructs.push(renderWrapperParamsStruct(paramsType, op, wrapper, params, registry, ctx));
-        methods.push(renderWrapperMethod(op, wrapper, params, paramsType, wrapperMethodName));
+        methods.push(renderWrapperMethod(op, wrapper, params, paramsType, wrapperMethodName, ctx, registry));
       }
       continue;
     }
@@ -137,11 +138,11 @@ function renderMountGroup(
     if (!emptyParams) {
       paramsStructs.push(renderParamsStruct(paramsType, op, resolved, registry, ctx, groupEmitter));
     }
-    methods.push(renderMethod(op, resolved, paramsType, m, emptyParams));
+    methods.push(renderMethod(op, resolved, paramsType, m, emptyParams, registry));
 
     // Auto-paging variant driven by `op.pagination` IR metadata. URL-builder
     // and HTTP-less ops never qualify.
-    const autoPaging = renderAutoPagingMethod(op, resolved, paramsType, m, ctx);
+    const autoPaging = renderAutoPagingMethod(op, resolved, paramsType, m, ctx, registry);
     if (autoPaging) methods.push(autoPaging);
   }
 
@@ -875,13 +876,14 @@ function renderMethod(
   paramsType: string,
   method: string,
   emptyParams: boolean,
+  registry: UnionRegistry,
 ): string {
   const plan = planOperation(op);
   const segments = parsePathTemplate(op.path);
   const pathArgList = op.pathParams.map((p) => `${methodName(p.name)}: &str`);
   const pathArgNames = op.pathParams.map((p) => methodName(p.name));
 
-  const returnType = renderResponseType(op);
+  const returnType = renderResponseType(op, registry);
   const bodyRequired = isBodyRequired(op);
   const tokenParam = bearerOverrideToken(op);
 
@@ -1101,6 +1103,7 @@ function renderAutoPagingMethod(
   paramsType: string,
   method: string,
   ctx: EmitterContext,
+  registry: UnionRegistry,
 ): string | null {
   if (!op.pagination) return null;
   // Only cursor pagination is implemented today; offset / link-header would
@@ -1131,13 +1134,13 @@ function renderAutoPagingMethod(
     // The IR's `pagination.itemType` is the response wrapper model (e.g.
     // `OrganizationList`), so reach into the model's `data: Vec<T>` field to
     // pull out the actual element type.
-    itemType = mapTypeRef(dataField.type.items);
+    itemType = mapTypeRef(dataField.type.items, { registry });
   } else if (isInlineEnvelopeList(op) && cursorParam === 'after') {
     // Inline-envelope responses decode into `crate::pagination::Page<T>`,
     // which declares `data` + `list_metadata.after` by construction — only
     // the request-side cursor param needs to exist.
     if (!op.queryParams.some((p) => p.name === cursorParam)) return null;
-    itemType = mapTypeRef((op.response as { items: TypeRef }).items);
+    itemType = mapTypeRef((op.response as { items: TypeRef }).items, { registry });
   } else {
     return null;
   }
@@ -1363,11 +1366,14 @@ function renderWrapperMethod(
   params: ResolvedWrapperParam[],
   paramsType: string,
   method: string,
+  ctx: EmitterContext,
+  registry: UnionRegistry,
 ): string {
   const segments = parsePathTemplate(op.path);
   const pathArgList = op.pathParams.map((p) => `${methodName(p.name)}: &str`);
   const pathArgNames = op.pathParams.map((p) => methodName(p.name));
-  const returnType = wrapper.responseModelName ? typeName(wrapper.responseModelName) : renderResponseType(op);
+  const responseRef = wrapperResponseRef(wrapper, ctx);
+  const returnType = responseRef ? mapTypeRef(responseRef, { registry }) : renderResponseType(op, registry);
 
   const sig: string[] = [];
   const docLines: string[] = [];
@@ -1577,12 +1583,17 @@ function methodDocLines(op: Operation): string[] {
   return lines;
 }
 
-function renderResponseType(op: Operation): string {
+/**
+ * The Rust type of the response of `op`. The registry has no hint here, so it
+ * gets only the union of a lossy discriminated base (see `mapTypeRef`): that
+ * union decodes to the struct of the variant, as it does in a model field.
+ */
+function renderResponseType(op: Operation, registry: UnionRegistry): string {
   if (isEmptyResponse(op)) return '()';
   if (isInlineEnvelopeList(op)) {
-    return `crate::pagination::Page<${mapTypeRef((op.response as { items: TypeRef }).items)}>`;
+    return `crate::pagination::Page<${mapTypeRef((op.response as { items: TypeRef }).items, { registry })}>`;
   }
-  return mapTypeRef(op.response!);
+  return mapTypeRef(op.response!, { registry });
 }
 
 /**

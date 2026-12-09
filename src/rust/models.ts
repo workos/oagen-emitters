@@ -1,6 +1,6 @@
 import type { Model, EmitterContext, GeneratedFile, Field, TypeRef } from '@workos/oagen';
 import { typeName, domainFieldName, moduleName } from './naming.js';
-import { mapTypeRef, makeOptional, UnionRegistry } from './type-map.js';
+import { mapTypeRef, makeOptional, UnionRegistry, variantModelName } from './type-map.js';
 import { applySecretRedaction } from './secret.js';
 import { deprecatedAttr, docCommentLines } from './doc-comments.js';
 import { isModelInScope, fileExistsAfterRun, priorManifestBasenames } from '../shared/resolved-ops.js';
@@ -26,7 +26,7 @@ export function generateModels(models: Model[], ctx: EmitterContext, registry: U
   // union. serde consumes that property as the enum tag and strips it from the
   // variant body during deserialization, so a *required* field of the same
   // name can never be satisfied ("missing field `type`"). See renderField.
-  const taggedVariantFields = collectTaggedVariantFields(models);
+  const taggedVariantFields = collectTaggedVariantFields(models, registry);
 
   for (const model of models) {
     // Empty-field, non-discriminator models still need to be emitted as an
@@ -100,13 +100,17 @@ export function generateModels(models: Model[], ctx: EmitterContext, registry: U
 /**
  * Walk every model field and record which models are arms of an
  * internally-tagged union, mapped to that union's discriminator property.
+ *
+ * A union whose enum reads its discriminator (`registry.readsDiscriminator`)
+ * is not internally tagged: its variant struct gets the full JSON object, and
+ * keeps its discriminator field as it is.
  */
-function collectTaggedVariantFields(models: Model[]): Map<string, string> {
+function collectTaggedVariantFields(models: Model[], registry: UnionRegistry): Map<string, string> {
   const out = new Map<string, string>();
   const visit = (ref: TypeRef): void => {
     switch (ref.kind) {
       case 'union':
-        if (ref.discriminator?.property) {
+        if (ref.discriminator?.property && !registry.readsDiscriminator(ref)) {
           for (const variant of ref.variants) {
             const name = variantModelName(variant);
             if (name) out.set(name, ref.discriminator.property);
@@ -129,13 +133,6 @@ function collectTaggedVariantFields(models: Model[]): Map<string, string> {
   };
   for (const model of models) for (const field of model.fields) visit(field.type);
   return out;
-}
-
-/** Resolve the underlying model name of a union arm, unwrapping a nullable. */
-function variantModelName(ref: TypeRef): string | null {
-  if (ref.kind === 'model') return ref.name;
-  if (ref.kind === 'nullable') return variantModelName(ref.inner);
-  return null;
 }
 
 function renderModel(model: Model, registry: UnionRegistry, tagField?: string): string {
