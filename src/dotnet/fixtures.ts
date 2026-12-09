@@ -9,6 +9,10 @@ import {
 } from '../shared/model-utils.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import { conformExample } from '../shared/fixture-examples.js';
+import type { LossyDiscriminatedBases } from '../shared/discriminated-base.js';
+
+/** No base decodes to a variant: each model gets the sample of its own fields. */
+const NO_VARIANT_BASES: LossyDiscriminatedBases = new Map();
 
 /**
  * Prefix mapping for generating realistic ID fixture values.
@@ -31,6 +35,10 @@ export const ID_PREFIXES: Record<string, string> = {
 
 /**
  * Generate JSON fixture files for test data.
+ *
+ * `variantBases` has the discriminated bases that the SDK decodes to the class
+ * of a variant. The sample of such a base is the sample of one variant (see
+ * `generateModelFixture`).
  */
 export function generateFixtures(
   spec: {
@@ -39,6 +47,7 @@ export function generateFixtures(
     services: any[];
   },
   ctx: EmitterContext,
+  variantBases: LossyDiscriminatedBases = NO_VARIANT_BASES,
 ): { path: string; content: string }[] {
   if (spec.models.length === 0) return [];
 
@@ -72,7 +81,10 @@ export function generateFixtures(
     const fixturePath = `testdata/${fixtureFileName(model.name)}.json`;
     if (!isModelInScope(model.name, ctx)) continue;
 
-    const fixture = model.fields.length === 0 ? {} : generateModelFixture(model, modelMap, enumMap);
+    const fixture =
+      model.fields.length === 0 && !variantBases.has(model.name)
+        ? {}
+        : generateModelFixture(model, modelMap, enumMap, variantBases);
 
     files.push({
       path: fixturePath,
@@ -107,8 +119,8 @@ export function generateFixtures(
         if (itemModel) {
           const unwrapped = unwrapListModel(itemModel, modelMap);
           if (unwrapped) itemModel = unwrapped;
-          if (itemModel.fields.length === 0) continue;
-          const fixture = generateModelFixture(itemModel, modelMap, enumMap);
+          if (itemModel.fields.length === 0 && !variantBases.has(itemModel.name)) continue;
+          const fixture = generateModelFixture(itemModel, modelMap, enumMap, variantBases);
           const listFixture = {
             data: [fixture],
             list_metadata: {
@@ -158,11 +170,21 @@ export function generateFixtures(
   return [...byPath.values()];
 }
 
+/**
+ * The sample object of a model. For a base of `variantBases`, the sample is
+ * that of the first variant of the mapping: it has the discriminator and each
+ * field of the variant, so the SDK decodes it to the class of the variant.
+ */
 export function generateModelFixture(
   model: Model,
   modelMap: Map<string, Model>,
   enumMap: Map<string, Enum>,
+  variantBases: LossyDiscriminatedBases = NO_VARIANT_BASES,
 ): Record<string, any> {
+  const firstVariant = variantBases.get(model.name)?.variants[0];
+  const variant = firstVariant?.kind === 'model' ? modelMap.get(firstVariant.name) : undefined;
+  if (variant && variant !== model) return generateModelFixture(variant, modelMap, enumMap, variantBases);
+
   const fixture: Record<string, any> = {};
 
   const seenFieldNames = new Set<string>();
@@ -181,17 +203,24 @@ export function generateModelFixture(
     // top level, under a key no named field claims, as the API writes it.
     if (isCatchAllField(model, field)) {
       const valueType = (field.type as { valueType: TypeRef }).valueType;
-      fixture[catchAllFixtureKey(model)!] = generateFieldValue(valueType, 'value', model.name, modelMap, enumMap);
+      fixture[catchAllFixtureKey(model)!] = generateFieldValue(
+        valueType,
+        'value',
+        model.name,
+        modelMap,
+        enumMap,
+        variantBases,
+      );
       continue;
     }
     const wireName = field.name;
     if (field.example !== undefined) {
       fixture[wireName] = conformExample(field.type, field.example, {
         modelMap,
-        buildModel: (nested) => generateModelFixture(nested, modelMap, enumMap),
+        buildModel: (nested) => generateModelFixture(nested, modelMap, enumMap, variantBases),
       });
     } else {
-      fixture[wireName] = generateFieldValue(field.type, field.name, model.name, modelMap, enumMap);
+      fixture[wireName] = generateFieldValue(field.type, field.name, model.name, modelMap, enumMap, variantBases);
     }
   }
 
@@ -204,6 +233,7 @@ function generateFieldValue(
   modelName: string,
   modelMap: Map<string, Model>,
   enumMap: Map<string, Enum>,
+  variantBases: LossyDiscriminatedBases,
 ): any {
   switch (ref.kind) {
     case 'primitive':
@@ -216,7 +246,7 @@ function generateFieldValue(
     }
     case 'model': {
       const nested = modelMap.get(ref.name);
-      if (nested) return generateModelFixture(nested, modelMap, enumMap);
+      if (nested) return generateModelFixture(nested, modelMap, enumMap, variantBases);
       return {};
     }
     case 'array': {
@@ -226,19 +256,19 @@ function generateFieldValue(
           return e.values.map((v) => v.value);
         }
       }
-      const item = generateFieldValue(ref.items, fName, modelName, modelMap, enumMap);
+      const item = generateFieldValue(ref.items, fName, modelName, modelMap, enumMap, variantBases);
       return [item];
     }
     case 'nullable':
-      return generateFieldValue(ref.inner, fName, modelName, modelMap, enumMap);
+      return generateFieldValue(ref.inner, fName, modelName, modelMap, enumMap, variantBases);
     case 'union':
       if (ref.variants.length > 0) {
-        return generateFieldValue(ref.variants[0], fName, modelName, modelMap, enumMap);
+        return generateFieldValue(ref.variants[0], fName, modelName, modelMap, enumMap, variantBases);
       }
       return null;
     case 'map':
       return {
-        key: generateFieldValue(ref.valueType, 'value', modelName, modelMap, enumMap),
+        key: generateFieldValue(ref.valueType, 'value', modelName, modelMap, enumMap, variantBases),
       };
   }
 }

@@ -1,4 +1,4 @@
-import type { ApiSpec, Service, Operation, EmitterContext, GeneratedFile } from '@workos/oagen';
+import type { ApiSpec, Model, Service, Operation, EmitterContext, GeneratedFile, TypeRef } from '@workos/oagen';
 import { planOperation } from '@workos/oagen';
 import {
   fixtureFileName,
@@ -11,9 +11,10 @@ import {
   resolveMethodStem,
   serviceTypeName,
 } from './naming.js';
-import { isValueTypeRef, resolveModelName } from './type-map.js';
+import { isModelAlias, isValueTypeRef, resolveModelName } from './type-map.js';
 import { catchAllValueType, discriminatedModelNames, dotnetCatchAllField } from './catch-all.js';
-import { catchAllFixtureKey, enrichModelsFromSpec } from '../shared/model-utils.js';
+import { catchAllField, catchAllFixtureKey, enrichModelsFromSpec } from '../shared/model-utils.js';
+import type { DiscriminatedBaseUnion, LossyDiscriminatedBases } from '../shared/discriminated-base.js';
 import {
   resolveResourceClassName,
   sortPathParamsByTemplateOrder,
@@ -22,8 +23,9 @@ import {
 } from './resources.js';
 import type { GroupClassNames } from './resources.js';
 import { generateFixtures, generateModelFixture } from './fixtures.js';
-import { isListWrapperModel } from './models.js';
+import { isListWrapperModel, modelPropertyName } from './models.js';
 import {
+  isModelInScope,
   scopedMountGroups,
   buildResolvedLookup,
   lookupResolved,
@@ -34,18 +36,33 @@ import {
 import { bearerOverrideScheme } from '../shared/security.js';
 import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
+/** What `generateTests` must know about the bases that decode to a variant. */
+export interface VariantTestOptions {
+  /**
+   * The discriminated bases that the SDK decodes to the class of a variant
+   * (`DotnetModels.variantBases`). The default is none.
+   */
+  variantBases?: LossyDiscriminatedBases;
+  /**
+   * Tells if a test can name the class and the fixture of a variant model:
+   * the two files are on disk after the run. The default is `true`.
+   */
+  variantIsTestable?: (modelName: string) => boolean;
+}
+
 /**
  * Generate C# test files and JSON fixtures.
  */
-export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
+export function generateTests(spec: ApiSpec, ctx: EmitterContext, options: VariantTestOptions = {}): GeneratedFile[] {
   const files: GeneratedFile[] = [];
+  const variantBases: LossyDiscriminatedBases = options.variantBases ?? new Map();
 
   // Generate fixture JSON files. Fixtures are fully generated artifacts, so
   // overwrite rather than let the writer deep-merge into the on-disk JSON — a
   // merge preserves stale entries (e.g. an old `metadata: { "key": {} }` map
   // placeholder survives after the example became `{ "timezone": ... }`, leaving
   // an object value a `Dictionary<string,string>` model can't deserialize).
-  const fixtures = generateFixtures(spec, ctx);
+  const fixtures = generateFixtures(spec, ctx, variantBases);
   for (const fixture of fixtures) {
     files.push({
       path: fixture.path,
@@ -68,14 +85,21 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
   for (const { name: mountName, operations } of testEntries) {
     if (operations.length === 0) continue;
     const mergedService: Service = { name: mountName, operations };
-    const testFile = generateServiceTest(mergedService, spec, ctx);
+    const testFile = generateServiceTest(mergedService, spec, ctx, variantBases);
     if (testFile) files.push(testFile);
   }
+
+  files.push(...generateVariantTests(spec, ctx, variantBases, options.variantIsTestable ?? (() => true)));
 
   return files;
 }
 
-function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContext): GeneratedFile | null {
+function generateServiceTest(
+  service: Service,
+  spec: ApiSpec,
+  ctx: EmitterContext,
+  variantBases: LossyDiscriminatedBases,
+): GeneratedFile | null {
   if (service.operations.length === 0) return null;
 
   const resolvedName = resolveResourceClassName(service, ctx);
@@ -153,6 +177,9 @@ function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContex
     if (isPaginated && op.pagination) {
       // Paginated test
       let fixturePath: string | null = null;
+      // The class of the variant that the first item of the page holds, when
+      // the item is a base that decodes to a variant.
+      let itemVariantClass: string | null = null;
       const paginationItemType = op.pagination.itemType;
       if (paginationItemType.kind === 'model') {
         const itemModel = spec.models.find((m) => m.name === paginationItemType.name);
@@ -166,6 +193,7 @@ function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContex
             }
           }
           fixturePath = `testdata/list_${fixtureFileName(resolved.name)}.json`;
+          itemVariantClass = variantClassOfSample(resolved, spec, variantBases);
         }
       }
 
@@ -188,6 +216,9 @@ function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContex
       lines.push('            Assert.NotNull(result);');
       if (fixturePath) {
         lines.push('            Assert.NotEmpty(result.Data);');
+        if (itemVariantClass) {
+          lines.push(`            Assert.IsType<${itemVariantClass}>(result.Data[0]);`);
+        }
       }
       lines.push(`            this.httpMock.AssertRequestWasMade(HttpMethod.Get, "${expectedPath}");`);
       lines.push('        }');
@@ -253,11 +284,14 @@ function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContex
       if (!isArrayResp) {
         const respModelDef = spec.models.find((m) => m.name === respModel);
         if (respModelDef) {
-          const assertions = buildFixtureAssertions(respModelDef, spec);
+          const assertions = buildFixtureAssertions(respModelDef, spec, variantBases);
           for (const assertion of assertions) {
             lines.push(`            ${assertion}`);
           }
           for (const assertion of buildCatchAllAssertions(respModelDef, spec)) {
+            lines.push(`            ${assertion}`);
+          }
+          for (const assertion of buildVariantAssertions(respModelDef, spec, variantBases)) {
             lines.push(`            ${assertion}`);
           }
         }
@@ -760,7 +794,7 @@ function buildGroupedQuerySeed(
  * to C# `string` (plain strings, formats like email/uuid, dates-as-strings).
  * Enums and numeric types need dedicated representations and are skipped here.
  */
-function isSeedableStringRef(ref: import('@workos/oagen').TypeRef): boolean {
+function isSeedableStringRef(ref: TypeRef): boolean {
   if (ref.kind !== 'primitive') return false;
   if (ref.type !== 'string') return false;
   // `binary` maps to byte[], not a string literal
@@ -779,21 +813,29 @@ function buildExpectedPath(op: Operation): string {
   return expected;
 }
 
-function buildFixtureAssertions(model: import('@workos/oagen').Model, spec: ApiSpec): string[] {
+/**
+ * The exact fixture payload the generator emits for `model`, or an empty
+ * object if the fixture builder throws.
+ */
+function responseFixture(model: Model, spec: ApiSpec, variantBases: LossyDiscriminatedBases): Record<string, unknown> {
+  const modelMap = new Map(spec.models.map((m) => [m.name, m]));
+  const enumMap = new Map(spec.enums.map((e) => [e.name, e]));
+  try {
+    return generateModelFixture(model, modelMap, enumMap, variantBases);
+  } catch {
+    return {};
+  }
+}
+
+function buildFixtureAssertions(model: Model, spec: ApiSpec, variantBases: LossyDiscriminatedBases): string[] {
   const assertions: string[] = [];
 
   // Compute the exact fixture payload the generator emits for this model so
   // we can assert against those values verbatim. Mapping regressions
   // (snake_case drift, nested field loss) fail deterministically instead of
-  // silently passing NotEmpty checks.
-  const modelMap = new Map(spec.models.map((m) => [m.name, m]));
-  const enumMap = new Map(spec.enums.map((e) => [e.name, e]));
-  let fixture: Record<string, unknown> = {};
-  try {
-    fixture = generateModelFixture(model, modelMap, enumMap);
-  } catch {
-    // Fall back to shape-only assertions if the fixture builder throws.
-  }
+  // silently passing NotEmpty checks. An empty object (the fixture builder
+  // threw) gives shape-only assertions.
+  const fixture = responseFixture(model, spec, variantBases);
 
   const idField = model.fields.find((f) => f.required && f.name === 'id');
   if (idField) {
@@ -832,6 +874,186 @@ function buildFixtureAssertions(model: import('@workos/oagen').Model, spec: ApiS
   return assertions;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The variant model that the sample of a base holds: the model that the
+ * mapping of `union` gives for the discriminator value of `sample`.
+ */
+function fixtureVariant(sample: unknown, union: DiscriminatedBaseUnion): string | undefined {
+  if (!isRecord(sample)) return undefined;
+  const value = sample[union.discriminator.property];
+  if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return undefined;
+  const { mapping } = union.discriminator;
+  return Object.prototype.hasOwnProperty.call(mapping, String(value)) ? mapping[String(value)] : undefined;
+}
+
+/**
+ * The class of the variant that the sample of `model` holds, when `model` is a
+ * base of `variantBases`. If not, `null`.
+ */
+function variantClassOfSample(model: Model, spec: ApiSpec, variantBases: LossyDiscriminatedBases): string | null {
+  const union = variantBases.get(model.name);
+  const variant = union && fixtureVariant(responseFixture(model, spec, variantBases), union);
+  return variant && !isModelAlias(variant) ? modelClassName(variant) : null;
+}
+
+/**
+ * Assertions for a response model that refers to a base of `variantBases`, or
+ * that is one. The reference is a property, an item of a list property or a
+ * value of a dictionary property. The fixture holds one variant of the base.
+ * The client decodes it to the class of that variant, and the class is the
+ * same after a round trip through the serializer of the client.
+ */
+function buildVariantAssertions(model: Model, spec: ApiSpec, variantBases: LossyDiscriminatedBases): string[] {
+  if (variantBases.size === 0) return [];
+
+  const fixture = responseFixture(model, spec, variantBases);
+  const cls = modelClassName(model.name);
+  /** `access` is the path from the response to the value: empty, `.Property`, `.Property[0]` or `.Property["key"]`. */
+  const checks: Array<{ access: string; variantClass: string }> = [];
+  const add = (access: string, sample: unknown, type: TypeRef): void => {
+    const target = type.kind === 'nullable' ? type.inner : type;
+    const union = target.kind === 'model' ? variantBases.get(target.name) : undefined;
+    const variant = union && fixtureVariant(sample, union);
+    if (variant && !isModelAlias(variant)) checks.push({ access, variantClass: modelClassName(variant) });
+  };
+
+  add('', fixture, { kind: 'model', name: model.name });
+  const seen = new Set<string>();
+  for (const field of model.fields) {
+    const property = modelPropertyName(field, cls);
+    if (seen.has(property)) continue;
+    seen.add(property);
+    // A test that reads a deprecated property does not compile without a warning.
+    if (field.deprecated) continue;
+    const type = field.type.kind === 'nullable' ? field.type.inner : field.type;
+    const sample = fixture[field.name];
+    if (type.kind === 'array') {
+      if (Array.isArray(sample) && sample.length > 0) add(`.${property}[0]`, sample[0], type.items);
+    } else if (type.kind === 'map') {
+      const key = isRecord(sample) ? Object.keys(sample)[0] : undefined;
+      if (key !== undefined)
+        add(`.${property}[${csStringLiteral(key)}]`, (sample as Record<string, unknown>)[key], type.valueType);
+    } else {
+      add(`.${property}`, sample, type);
+    }
+  }
+  if (checks.length === 0) return [];
+
+  const lines = checks.map((c) => `Assert.IsType<${c.variantClass}>(result${c.access});`);
+  lines.push(`var roundTrip = RequestUtilities.FromJson<${cls}>(RequestUtilities.ToJsonString(result));`);
+  for (const c of checks) lines.push(`Assert.IsType<${c.variantClass}>(roundTrip${c.access});`);
+  return lines;
+}
+
+/**
+ * One test class for each base of `variantBases`. For each variant, the test
+ * reads the fixture of the variant model through the base class. The result
+ * must be the class of the variant, and the serializer of the client must
+ * write each key of the fixture. A discriminator value that the SDK does not
+ * know must give the base class.
+ *
+ * The service tests read one variant for each reference to a base. These
+ * tests read each variant, at each level: a base that only a variant of a
+ * second base refers to gets its own class.
+ */
+function generateVariantTests(
+  spec: ApiSpec,
+  ctx: EmitterContext,
+  variantBases: LossyDiscriminatedBases,
+  variantIsTestable: (modelName: string) => boolean,
+): GeneratedFile[] {
+  const files: GeneratedFile[] = [];
+  const modelsByName = new Map(spec.models.map((m) => [m.name, m]));
+
+  for (const [baseName, union] of variantBases) {
+    // The test class goes with the class of the base: an out-of-scope base
+    // keeps the files that it has on disk.
+    if (!isModelInScope(baseName, ctx)) continue;
+
+    const baseClass = modelClassName(baseName);
+    const testClass = `${baseClass}VariantsTest`;
+    const property = csStringLiteral(union.discriminator.property);
+    const { mapping } = union.discriminator;
+
+    const variantClasses: Array<{ cls: string; fixture: string }> = [];
+    for (const variantName of new Set(Object.values(mapping))) {
+      const variant = modelsByName.get(variantName);
+      // The class of a variant with a catch-all map keeps the map as a named
+      // property (see dotnetCatchAllField), so it does not write the sample
+      // entry of the fixture.
+      if (!variant || isModelAlias(variantName) || catchAllField(variant)) continue;
+      if (!variantIsTestable(variantName)) continue;
+      variantClasses.push({ cls: modelClassName(variantName), fixture: fixtureFileName(variantName) });
+    }
+
+    let unknownValue = 'oagen_unknown_variant';
+    while (Object.prototype.hasOwnProperty.call(mapping, unknownValue)) unknownValue += '_';
+    const unknownJson = JSON.stringify({ [union.discriminator.property]: unknownValue });
+
+    const lines: string[] = [];
+    lines.push(`namespace ${ctx.namespacePascal}Tests`);
+    lines.push('{');
+    // Only the helper of the variant tests reads a JSON object.
+    if (variantClasses.length > 0) lines.push('    using Newtonsoft.Json.Linq;');
+    lines.push(`    using ${ctx.namespacePascal};`);
+    lines.push('    using Xunit;');
+    lines.push('');
+    lines.push(`    public class ${testClass}`);
+    lines.push('    {');
+    for (const variant of variantClasses) {
+      lines.push('        [Fact]');
+      lines.push(`        public void TestDecodes${variant.cls}()`);
+      lines.push('        {');
+      lines.push(`            AssertVariant<${variant.cls}>("testdata/${variant.fixture}.json");`);
+      lines.push('        }');
+      lines.push('');
+    }
+    lines.push('        [Fact]');
+    lines.push('        public void TestUnknownDiscriminator()');
+    lines.push('        {');
+    lines.push(`            var decoded = RequestUtilities.FromJson<${baseClass}>(${csStringLiteral(unknownJson)});`);
+    lines.push(`            Assert.IsType<${baseClass}>(decoded);`);
+    lines.push('        }');
+    if (variantClasses.length > 0) {
+      lines.push('');
+      lines.push('        private static void AssertVariant<TVariant>(string fixturePath)');
+      lines.push('        {');
+      lines.push('            var json = System.IO.File.ReadAllText(fixturePath);');
+      lines.push(`            var decoded = RequestUtilities.FromJson<${baseClass}>(json);`);
+      lines.push('            Assert.IsType<TVariant>(decoded);');
+      lines.push('');
+      lines.push('            var serialized = RequestUtilities.ToJsonString(decoded);');
+      lines.push('            var fixture = JObject.Parse(json);');
+      lines.push('            var wire = JObject.Parse(serialized);');
+      lines.push(`            Assert.Equal(fixture.Value<string>(${property}), wire.Value<string>(${property}));`);
+      lines.push('            foreach (var key in fixture.Properties())');
+      lines.push('            {');
+      lines.push('                if (key.Value.Type != JTokenType.Null)');
+      lines.push('                {');
+      lines.push('                    Assert.NotNull(wire[key.Name]);');
+      lines.push('                }');
+      lines.push('            }');
+      lines.push('');
+      lines.push(`            Assert.IsType<TVariant>(RequestUtilities.FromJson<${baseClass}>(serialized));`);
+      lines.push('        }');
+    }
+    lines.push('    }');
+    lines.push('}');
+
+    files.push({
+      path: `Tests/${testClass}.cs`,
+      content: lines.join('\n'),
+      overwriteExisting: true,
+    });
+  }
+
+  return files;
+}
+
 /**
  * Assertions for a response model that has a catch-all map, for the two
  * serializers the SDK supports. The fixture's sample entry, and no named
@@ -839,7 +1061,7 @@ function buildFixtureAssertions(model: import('@workos/oagen').Model, spec: ApiS
  * the object, with no key for the map itself. With Newtonsoft.Json, the
  * serializer of the client, the whole object survives a round trip.
  */
-function buildCatchAllAssertions(model: import('@workos/oagen').Model, spec: ApiSpec): string[] {
+function buildCatchAllAssertions(model: Model, spec: ApiSpec): string[] {
   const catchAll = dotnetCatchAllField(model, discriminatedModelNames(enrichModelsFromSpec(spec.models)));
   if (!catchAll) return [];
 
