@@ -9,6 +9,7 @@ import type {
   Service,
 } from '@workos/oagen';
 import { generateModels, enrichModelsForRuby } from './models.js';
+import { generateWebhookEventDataModels, generateWebhookEventDataModelsTest } from './webhook-events.js';
 import { generateEnums } from './enums.js';
 import { generateResources } from './resources.js';
 import { generateClient } from './client.js';
@@ -32,7 +33,10 @@ export const rubyEmitter: Emitter = {
   language: 'ruby',
 
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
-    const modelFiles = generateModels(enrichModelsForRuby(models, ctx.spec.enums), ctx);
+    const enriched = enrichModelsForRuby(models, ctx.spec.enums);
+    const modelFiles = generateModels(enriched, ctx);
+    const eventDataModels = generateWebhookEventDataModels(enriched, ctx);
+    if (eventDataModels) modelFiles.push(eventDataModels);
     return ensureTrailingNewlines(modelFiles);
   },
 
@@ -63,7 +67,10 @@ export const rubyEmitter: Emitter = {
   },
 
   generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
-    return ensureTrailingNewlines(generateTests(spec, ctx));
+    const testFiles = generateTests(spec, ctx);
+    const eventDataModelsTest = generateWebhookEventDataModelsTest(enrichModelsForRuby(spec.models, spec.enums), ctx);
+    if (eventDataModelsTest) testFiles.push(eventDataModelsTest);
+    return ensureTrailingNewlines(testFiles);
   },
 
   buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {

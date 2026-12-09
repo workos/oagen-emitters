@@ -119,6 +119,20 @@ export function buildModelAliasMap(models: Model[], ctx: EmitterContext): Map<st
 }
 
 /**
+ * Returns the function that gives the folder under `lib/workos/` of a model,
+ * by the name of the model. `models` are the enriched models.
+ */
+export function modelDirResolver(models: Model[], ctx: EmitterContext): (modelName: string) => string {
+  const modelToService = assignModelsByPrimarySurface(models, ctx.spec.services, ctx.modelHints);
+  const mountDirMap = buildMountDirMap(ctx);
+  return (modelName) => {
+    const service = modelToService.get(modelName);
+    if (!service) return classifyUnassignedModel(modelName);
+    return mountDirMap.get(service) ?? classifyUnassignedModel(modelName);
+  };
+}
+
+/**
  * Generate Ruby model classes from IR Model definitions.
  *
  * Each model becomes a file at `lib/workos/{snake_name}.rb` containing
@@ -139,13 +153,7 @@ export function generateModels(models: Model[], ctx: EmitterContext): GeneratedF
   // through an error body or a union's variants is an orphan. Orphans land in
   // `shared/`. Zeitwerk is
   // told to collapse each subfolder (in client.ts) so the namespace stays flat.
-  const modelToService = assignModelsByPrimarySurface(models, ctx.spec.services, ctx.modelHints);
-  const mountDirMap = buildMountDirMap(ctx);
-  const dirFor = (modelName: string): string => {
-    const service = modelToService.get(modelName);
-    if (!service) return classifyUnassignedModel(modelName);
-    return mountDirMap.get(service) ?? classifyUnassignedModel(modelName);
-  };
+  const dirFor = modelDirResolver(models, ctx);
 
   const files: GeneratedFile[] = [];
 
