@@ -20,16 +20,29 @@ import { enrichmentReadsVariants } from './model-utils.js';
  *
  * 1. Find the bases one time for each run:
  *    `const lossy = findLossyDiscriminatedBases(ctx.spec.models)`.
- *    Use `ctx.spec.models` in each entry point. Then each entry point gets
- *    the same result.
+ *    Use `ctx.spec.models` in each entry point, and not the list that the
+ *    entry point got. Then each entry point gets the same result.
  * 2. In `generateModels`, do the enrichment of the emitter first
  *    (`enrichModelsFromSpec`, a flatten step). Then call
  *    `rewriteLossyBaseFields(models, lossy)` and write the result.
  * 3. In each other entry point (`generateResources`, `generateClient`,
- *    `generateTests`), read the models and the operations from
- *    `rewriteLossyBasesInContext(ctx, lossy)`. Do not read them from the
- *    `services` argument or the `spec` argument of the entry point. For one
- *    type reference, call `rewriteLossyBaseRef(ref, lossy)`.
+ *    `generateTests`), rewrite the argument that the entry point got. Call
+ *    `rewriteLossyBaseFields(spec.models, lossy)` for its models. Call
+ *    `rewriteLossyBaseOperation(op, lossy)` for each operation of its
+ *    services. Write files for the models and the services of that argument
+ *    only.
+ *
+ *    Do not replace the argument with the lists of `ctx.spec`. The engine
+ *    gives each entry point the lists of the run: the models that the run
+ *    writes, and the services of its surface. On a scoped run (`--services`)
+ *    these lists are smaller than the lists of `ctx.spec`. An emitter that
+ *    writes from `ctx.spec` then writes fixtures and tests for models that
+ *    the run does not write.
+ *
+ *    Give the generators the context of `rewriteLossyBasesInContext(ctx,
+ *    lossy)` for each lookup: a model by its name, or the resolved operation
+ *    of an operation. For one type reference, call
+ *    `rewriteLossyBaseRef(ref, lossy)`.
  * 4. Make a decision about the base model. After the rewrite, no field and
  *    no response refers to it. A parameter or a request body can refer to
  *    it, because these functions do not change them. `lossy.has(model.name)`
