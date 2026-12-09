@@ -145,12 +145,19 @@ export const elixirEmitter: Emitter = {
     void targetDir;
     // mix format only accepts Elixir sources; filter out fixtures/README/etc.
     // cwd is the target dir, so mix picks up the repo's hand-owned .formatter.exs.
+    //
+    // The formatter runs two times. One pass is not always a fixed point: for
+    // a call that is too long for one line and ends with keyword arguments,
+    // Elixir 1.20 writes a layout that its next pass changes again. With one
+    // pass, `mix format --check-formatted` in the CI of the SDK fails on a
+    // file that the generator formatted.
     return {
       cmd: 'bash',
       args: [
         '-c',
         'EX_FILES=$(for f in "$@"; do case "$f" in *.ex|*.exs) echo "$f";; esac; done); ' +
-          'if [ -n "$EX_FILES" ]; then printf "%s\\n" "$EX_FILES" | xargs mix format; fi',
+          'if [ -n "$EX_FILES" ]; then for pass in 1 2; do ' +
+          'printf "%s\\n" "$EX_FILES" | xargs mix format || exit 1; done; fi',
         '--',
       ],
       batchSize: 1000,

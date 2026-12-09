@@ -13,6 +13,7 @@ import {
   fileName,
   fullModuleName,
   functionName,
+  paramKey,
   varName,
   fieldName,
   nsPascal,
@@ -279,7 +280,10 @@ function wrapperParamsLiteral(wrapper: ResolvedWrapper, ctx: EmitterContext): st
   const required = resolveWrapperParams(wrapper, ctx).filter((p) => !p.isOptional);
   if (required.length === 0) return '%{}';
   const entries = required.map(({ paramName, field }) => {
-    const key = varName(paramName);
+    // The key goes to the wire as it is. The sample value only needs a name
+    // that is easy to read.
+    const key = paramKey(field?.name ?? paramName);
+    const label = varName(paramName);
     const kind = field?.type.kind === 'nullable' ? field.type.inner.kind : field?.type.kind;
     const primType =
       field?.type.kind === 'primitive'
@@ -290,8 +294,8 @@ function wrapperParamsLiteral(wrapper: ResolvedWrapper, ctx: EmitterContext): st
     let value: string;
     if (primType === 'boolean') value = 'true';
     else if (primType === 'integer' || primType === 'number') value = '1';
-    else if (kind === 'array') value = `["test_${key}"]`;
-    else value = `"test_${key}"`;
+    else if (kind === 'array') value = `["test_${label}"]`;
+    else value = `"test_${label}"`;
     return `${key}: ${value}`;
   });
   return `%{${entries.join(', ')}}`;
@@ -626,7 +630,9 @@ function renderQueryEncodingTest(op: TestableOp, serviceModule: string, ctx: Emi
 
   for (const p of queryParams) {
     const kind = baseTypeKind(p.type);
-    const key = varName(p.name);
+    // The runtime sends this key as it is, so it is the wire name (`after`,
+    // not `after_`). The assertions below read the same name from the request.
+    const key = paramKey(p.name);
     if (kind === 'array' && !entries.some((e) => e.startsWith(`${key}:`))) {
       entries.push(`${key}: ["a", "b"]`);
       asserts.push(`      assert params["${escapeString(p.name)}"] == "a,b"`);

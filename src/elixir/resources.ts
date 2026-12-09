@@ -16,6 +16,7 @@ import {
   fieldName,
   fullModuleName,
   functionName,
+  paramKey,
   varName,
   escapeDoc,
   escapeString,
@@ -121,9 +122,12 @@ interface PathParamInfo {
   deprecated?: boolean;
 }
 
-/** `:atom` doc entry for a query param, tagging spec-deprecated ones. */
+/**
+ * `:atom` doc entry for a query param, tagging spec-deprecated ones. The atom
+ * is the key that the caller puts in `params`, so it is the wire name.
+ */
 function queryParamDoc(p: Parameter): string {
-  return `\`:${varName(p.name)}\`${p.deprecated ? ' (deprecated)' : ''}`;
+  return `\`:${paramKey(p.name)}\`${p.deprecated ? ' (deprecated)' : ''}`;
 }
 
 /** Doc bullet for a path param, tagging spec-deprecated ones. */
@@ -490,7 +494,7 @@ function renderWrapper(
   }
   const paramsDocParts: string[] = [];
   const wrapperParamDoc = (p: (typeof wrapperParams)[number]): string =>
-    `\`:${varName(p.paramName)}\`${p.field?.deprecated ? ' (deprecated)' : ''}`;
+    `\`:${paramKey(p.field?.name ?? p.paramName)}\`${p.field?.deprecated ? ' (deprecated)' : ''}`;
   if (required.length > 0) {
     paramsDocParts.push(`Required: ${required.map(wrapperParamDoc).join(', ')}.`);
   }
