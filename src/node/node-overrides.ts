@@ -1,7 +1,8 @@
 import type { EmitterContext, Model, ResolvedOperation } from '@workos/oagen';
 import { enrichModelsFromSpec } from '../shared/model-utils.js';
 import { nodeOptions } from './options.js';
-import { lossyBasesOf, markVariantDispatchers } from './variant-dispatch.js';
+import { markVariantDispatchers } from './variant-dispatch.js';
+import { lossyBaseViewOf } from '../shared/discriminated-base.js';
 
 const contextCache = new WeakMap<EmitterContext, EmitterContext>();
 
@@ -44,7 +45,7 @@ export function withNodeOperationOverrides(ctx: EmitterContext): EmitterContext 
 
   // A lossy discriminated base becomes a variant dispatcher, so that each
   // entry point of the emitter reaches the variants (see `variant-dispatch.ts`).
-  const enrichedModels = markVariantDispatchers(enrichSpecModels(ctx.spec.models), lossyBasesOf(ctx));
+  const enrichedModels = markVariantDispatchers(enrichSpecModels(ctx.spec.models), lossyBaseViewOf(ctx).lossy);
   const specChanged =
     enrichedModels.length !== ctx.spec.models.length || enrichedModels.some((m, i) => m !== ctx.spec.models[i]);
   const enrichedSpec = specChanged ? { ...ctx.spec, models: enrichedModels } : ctx.spec;

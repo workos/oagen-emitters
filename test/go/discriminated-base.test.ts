@@ -467,6 +467,20 @@ describe('go: the struct of a lossy discriminated base', () => {
     expect(files.get('radar.go')).toContain('opts ...RequestOption) (*EvidenceUnion, error) {');
   });
 
+  it('leaves models.go when an operation returns the base, with the content entry that the parser gives', () => {
+    // The parser gives `response` and its entry of `responseContents` the same
+    // object. The rewrite replaces that type, so no type names the base.
+    const response = ref('Evidence');
+    const parsed = makeOp({
+      ...getEvidence,
+      response,
+      responseContents: [{ contentType: 'application/json', type: response }],
+    });
+    const files = emit(radarModels, [{ name: 'Radar', operations: [getDetection, parsed] }]);
+    expect(files.get('models.go')).not.toMatch(/^type Evidence struct/m);
+    expect(files.get('radar.go')).toContain('opts ...RequestOption) (*EvidenceUnion, error) {');
+  });
+
   it('stays the type of each reference when the name of the wrapper is not free', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {

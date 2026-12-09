@@ -565,6 +565,24 @@ describe('rust: a lossy discriminated base that a request still names', () => {
   });
 });
 
+describe('rust: a lossy discriminated base that an operation returns', () => {
+  it('gets no struct, with the content entry that the parser gives', () => {
+    // The parser gives `response` and its entry of `responseContents` the same
+    // object. The rewrite replaces that type, so no type names the base.
+    const response = ref('Evidence');
+    const parsed = makeOp({
+      ...getEvidence,
+      response,
+      responseContents: [{ contentType: 'application/json', type: response }],
+    });
+    const files = emit(models, [{ name: 'Radar', operations: [getDetection, parsed] }]);
+    expect(files.models.map((f) => f.path)).not.toContain('src/models/evidence.rs');
+    expect(content(files.resources, 'src/resources/radar.rs')).toContain(
+      '    pub async fn get_evidence(&self, id: &str) -> Result<EvidenceOneOf, Error> {',
+    );
+  });
+});
+
 describe('rust: a discriminated base that is not lossy', () => {
   it('keeps its struct, and a reference to it', () => {
     const { models: files, resources } = emit();

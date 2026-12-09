@@ -129,12 +129,15 @@ const EVIDENCE_DUMP = [
   'end',
 ].join('\n');
 
-function emit(): { models: GeneratedFile[]; resources: GeneratedFile[]; tests: GeneratedFile[] } {
-  const spec = makeSpec({ models, services });
+function emit(
+  specModels: Model[] = models,
+  specServices: Service[] = services,
+): { models: GeneratedFile[]; resources: GeneratedFile[]; tests: GeneratedFile[] } {
+  const spec = makeSpec({ models: specModels, services: specServices });
   const ctx = makeCtx(spec);
   return {
-    models: elixirEmitter.generateModels(models, ctx),
-    resources: elixirEmitter.generateResources(services, ctx),
+    models: elixirEmitter.generateModels(specModels, ctx),
+    resources: elixirEmitter.generateResources(specServices, ctx),
     tests: elixirEmitter.generateTests(spec, ctx),
   };
 }
@@ -269,6 +272,58 @@ describe('elixir: a reference to a lossy discriminated base', () => {
       );
       expect(roundTrip).not.toContain('Acme.Evidence');
     });
+  });
+});
+
+describe('elixir: a lossy discriminated base that a request still names', () => {
+  // The rewrite does not change a request body. The module of that base
+  // stays, as before. The module of a base that no type names does not.
+  const report = makeOp({
+    name: 'reportEvidence',
+    httpMethod: 'post',
+    path: '/radar/reports',
+    requestBody: ref('Evidence'),
+    response: ref('Detection'),
+  });
+  const files = emit(models, [{ name: 'Radar', operations: [...services[0]!.operations, report] }]);
+  const paths = files.models.map((f) => f.path);
+
+  it('keeps the module of that base', () => {
+    expect(paths).toContain('lib/acme/evidence.ex');
+    expect(content(files.models, 'lib/acme/evidence.ex')).toContain('defmodule Acme.Evidence do');
+  });
+
+  it('casts each reference to the base to the struct of the variant', () => {
+    expect(content(files.models, 'lib/acme/detection.ex')).toContain(
+      `evidence: Acme.Cast.discriminated(map["evidence"], ${EVIDENCE_CAST},`,
+    );
+    expect(content(files.resources, 'lib/acme/radar.ex')).toContain(
+      `{:ok, Acme.Cast.discriminated(body, ${EVIDENCE_CAST}}`,
+    );
+  });
+
+  it('writes no module for a base that no type names', () => {
+    expect(paths).not.toContain('lib/acme/repeat_sign_up_details.ex');
+  });
+});
+
+describe('elixir: a lossy discriminated base that an operation returns', () => {
+  it('gets no module, with the content entry that the parser gives', () => {
+    // The parser gives `response` and its entry of `responseContents` the same
+    // object. The rewrite replaces that type, so no type names the base.
+    const response = ref('Evidence');
+    const parsed = makeOp({
+      name: 'getEvidence',
+      path: '/radar/evidence/{id}',
+      pathParams: idParam,
+      response,
+      responseContents: [{ contentType: 'application/json', type: response }],
+    });
+    const files = emit(models, [{ name: 'Radar', operations: [parsed] }]);
+    expect(files.models.map((f) => f.path)).not.toContain('lib/acme/evidence.ex');
+    expect(content(files.resources, 'lib/acme/radar.ex')).toContain(
+      `{:ok, Acme.Cast.discriminated(body, ${EVIDENCE_CAST}}`,
+    );
   });
 });
 

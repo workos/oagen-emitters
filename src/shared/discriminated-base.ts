@@ -1,5 +1,13 @@
 import type { EmitterContext, Model, Operation, Service, TypeRef, UnionType } from '@workos/oagen';
+import {
+  collectModelRefs,
+  collectRequestBodyTypes,
+  collectResponseBodyTypes,
+  collectResponseHeaders,
+  collectWebhookTypeRefs,
+} from '@workos/oagen';
 import { enrichmentReadsVariants } from './model-utils.js';
+import { declaredParams } from './resolved-ops.js';
 
 /**
  * Lossy discriminated bases.
@@ -14,41 +22,52 @@ import { enrichmentReadsVariants } from './model-utils.js';
  * The functions of this file change each such reference into a discriminated
  * union of the variant models. The IR gives the same type to an inline
  * discriminated `oneOf` (`ApiKey.owner`). Thus the code that an emitter has
- * for a discriminated union decodes the reference to the correct variant.
+ * for a discriminated union decodes the reference to the correct variant, in
+ * each position where the emitter has such code (see step 6).
  *
  * How to use this file in an emitter:
  *
- * 1. Find the bases one time for each run:
- *    `const lossy = findLossyDiscriminatedBases(ctx.spec.models)`.
- *    Use `ctx.spec.models` in each entry point, and not the list that the
- *    entry point got. Then each entry point gets the same result.
+ * 1. Get the view of the run in each entry point:
+ *    `const view = lossyBaseViewOf(ctx)`. `view.lossy` has the bases, and
+ *    `view.ctx` is the context after the rewrite. The view comes from
+ *    `ctx.spec.models`, and not from the list that the entry point got. Thus
+ *    each entry point gets the same view.
  * 2. In `generateModels`, do the enrichment of the emitter first
  *    (`enrichModelsFromSpec`, a flatten step). Then call
- *    `rewriteLossyBaseFields(models, lossy)` and write the result.
+ *    `rewriteLossyBaseFields(models, view.lossy)` and write the result.
  * 3. In each other entry point (`generateResources`, `generateClient`,
  *    `generateTests`), rewrite the argument that the entry point got. Call
- *    `rewriteLossyBaseFields(spec.models, lossy)` for its models. Call
- *    `rewriteLossyBaseOperation(op, lossy)` for each operation of its
+ *    `rewriteLossyBaseFields(spec.models, view.lossy)` for its models. Call
+ *    `rewriteLossyBaseOperation(op, view.lossy)` for each operation of its
  *    services. Write files for the models and the services of that argument
  *    only.
  *
- *    Do not replace the argument with the lists of `ctx.spec`. The engine
- *    gives each entry point the lists of the run: the models that the run
- *    writes, and the services of its surface. On a scoped run (`--services`)
- *    these lists are smaller than the lists of `ctx.spec`. An emitter that
- *    writes from `ctx.spec` then writes fixtures and tests for models that
- *    the run does not write.
+ *    Do not replace the argument with the lists of `ctx.spec` or of
+ *    `view.ctx.spec`. The engine gives each entry point the lists of the
+ *    run: the models that the run writes, and the services of its surface.
+ *    On a scoped run (`--services`) these lists are smaller than the lists
+ *    of `ctx.spec`. An emitter that writes from `ctx.spec` then writes
+ *    fixtures and tests for models that the run does not write.
  *
- *    Give the generators the context of `rewriteLossyBasesInContext(ctx,
- *    lossy)` for each lookup: a model by its name, or the resolved operation
- *    of an operation. For one type reference, call
- *    `rewriteLossyBaseRef(ref, lossy)`.
- * 4. Make a decision about the base model. After the rewrite, no field and
- *    no response refers to it. A parameter or a request body can refer to
- *    it, because these functions do not change them. `lossy.has(model.name)`
- *    is `true` for a base model.
+ *    Give the generators `view.ctx` for each lookup: a model by its name, or
+ *    the resolved operation of an operation. For one type reference, call
+ *    `rewriteLossyBaseRef(ref, view.lossy)`.
+ * 4. Make a decision about the base model. `view.lossy.has(model.name)` is
+ *    `true` for a base model. After the rewrite, no field and no response
+ *    refers to a base. A parameter, a request body or an error can still
+ *    name it, because the rewrite does not change them. An emitter that
+ *    writes no type for a base must keep each base that a type still names
+ *    (`referencedLossyBases`). `view.unreferenced` has the bases that it can
+ *    drop, and `view.prunedCtx` is `view.ctx` without their models.
  * 5. To give a union type the name of its base, call
  *    `discriminatedBaseName(union)`.
+ * 6. Make sure that the emitter decodes a union in each position where a
+ *    spec can have a reference: a field, a response, the items of an array
+ *    response, the values of a map response, and the items of a page. The
+ *    rewrite changes the type in each position, but it does not add the code
+ *    that decodes it. An emitter with no such code for one position gives
+ *    the raw value there. `docs/sdk-architecture/<language>.md` tells the
+ *    positions that an emitter does not decode.
  *
  * The functions do not change their input. They return the same object when
  * there is nothing to rewrite. Thus the output of an emitter stays the same
@@ -275,6 +294,179 @@ export function rewriteLossyBasesInContext(ctx: EmitterContext, lossy: LossyDisc
     }));
   }
   return rewritten;
+}
+
+/**
+ * The lossy bases that a type still names after the rewrite. An emitter must
+ * keep the type of each of them. It can write no type for each other base:
+ * no generated code names it.
+ *
+ * `ctx` is the context of the run, before the rewrite. `lossy` are the bases
+ * that the emitter rewrites: all the bases of the run, or a part of them.
+ *
+ * The rewrite changes the type of each field of each model. For an operation
+ * it changes `response`, the type of each entry of `successResponses`, and
+ * `pagination.itemType`. Thus only these inputs can name a base after the
+ * rewrite, and the function reads each of them:
+ *
+ * 1. The variants of each union of `lossy`. A base can be a variant of a
+ *    second base. The rewrite copies the variants of a union as they are,
+ *    and the code that decodes the union names the type of each variant.
+ *    This input also covers each field: after the rewrite, a field names a
+ *    base as a variant only. That is also true for a field that the
+ *    enrichment of an emitter adds, which `ctx.spec.models` does not have.
+ * 2. `Model.variants` of each model (a named `oneOf`). The rewrite changes
+ *    the fields of a model only.
+ * 3. The types of an operation that the rewrite does not change: each
+ *    parameter in each location, the request body, the body of each other
+ *    request media type, the body of each error, each envelope field of a
+ *    page, each response header, each secondary and fallback response body,
+ *    and each callback. A method signature, a request type, an error type or
+ *    the reader of a header can name these types.
+ * 4. The types of each webhook: its payload and its parameters. The rewrite
+ *    does not change a webhook, and an emitter can write the type of an
+ *    event from the payload.
+ *
+ * The `bases` of a model and the `inheritedFrom` of a field are not inputs.
+ * They tell where a field comes from, and no emitter writes a type from them.
+ *
+ * Do not give this function the context after the rewrite. In that context,
+ * the content entry of a response (`responseContents`) is not the same
+ * object as `response`, so oagen reads it as a secondary body that names the
+ * base.
+ */
+export function referencedLossyBases(ctx: EmitterContext, lossy: LossyDiscriminatedBases): Set<string> {
+  const referenced = new Set<string>();
+  if (lossy.size === 0) return referenced;
+  const read = (ref: TypeRef | undefined): void => {
+    if (!ref) return;
+    for (const name of collectModelRefs(ref)) {
+      if (lossy.has(name)) referenced.add(name);
+    }
+  };
+
+  for (const union of lossy.values()) union.variants.forEach(read);
+  for (const model of ctx.spec.models) (model.variants ?? []).forEach(read);
+  for (const service of ctx.spec.services) {
+    for (const op of service.operations) typesThatTheRewriteKeeps(op).forEach(read);
+  }
+  for (const webhook of ctx.spec.webhooks ?? []) collectWebhookTypeRefs(webhook).forEach(read);
+  return referenced;
+}
+
+/**
+ * The types of `op` that `rewriteLossyBaseOperation` does not change. When
+ * that function changes a new type, remove the type from this list.
+ */
+function typesThatTheRewriteKeeps(op: Operation): Array<TypeRef | undefined> {
+  return [
+    ...declaredParams(op).map((param) => param.type),
+    op.requestBody,
+    ...collectRequestBodyTypes(op).map((body) => body.type),
+    ...op.errors.map((error) => error.type),
+    ...(op.pagination?.envelopeFields ?? []).map((field) => field.type),
+    ...collectResponseHeaders(op).map((header) => header.type),
+    ...collectResponseBodyTypes(op).map((body) => body.type),
+    ...(op.callbacks ?? []).flatMap((callback) => collectWebhookTypeRefs(callback)),
+  ];
+}
+
+/** The lossy discriminated bases of a run, and the context of the run after the rewrite. */
+export interface LossyBaseView {
+  /** The lossy discriminated bases of the run (`findLossyDiscriminatedBases`). */
+  readonly lossy: LossyDiscriminatedBases;
+  /**
+   * The bases that no type names after the rewrite: each base of `lossy` that
+   * `referencedLossyBases` does not have. An emitter can write no type for
+   * them.
+   */
+  readonly unreferenced: ReadonlySet<string>;
+  /**
+   * The context after the rewrite (`rewriteLossyBasesInContext`). It has each
+   * model of the run, the lossy bases also.
+   */
+  readonly ctx: EmitterContext;
+  /**
+   * `ctx` without the models of `unreferenced`. It is for an emitter that
+   * writes no type for such a base.
+   */
+  readonly prunedCtx: EmitterContext;
+}
+
+const views = new WeakMap<EmitterContext, LossyBaseView>();
+
+/**
+ * The view of `ctx`: its lossy bases, and its context after the rewrite.
+ *
+ * The function keeps the view of each context. Thus each entry point of an
+ * emitter gets the same objects for one `ctx`, and the spec is read one time.
+ * An emitter must not keep a copy of this memo.
+ *
+ * A context that the view gives (`view.ctx`, `view.prunedCtx`) has the same
+ * view. Thus a generator that got one of them can call this function again.
+ * Without this rule, the call finds no base in `view.prunedCtx`, because that
+ * context does not have the base models.
+ *
+ * `view.ctx` and `view.prunedCtx` are `ctx` itself when the run has no lossy
+ * base. Thus the output of an emitter stays the same for such a run.
+ */
+export function lossyBaseViewOf(ctx: EmitterContext): LossyBaseView {
+  let view = views.get(ctx);
+  if (!view) {
+    view = new ContextView(ctx);
+    views.set(ctx, view);
+  }
+  return view;
+}
+
+/**
+ * The view of one context. It makes each part at the first read. Thus an
+ * emitter that reads `lossy` only does not do the rewrite, and does not read
+ * the operations.
+ */
+class ContextView implements LossyBaseView {
+  readonly lossy: LossyDiscriminatedBases;
+  private readonly source: EmitterContext;
+  private rewritten: EmitterContext | undefined;
+  private dropped: ReadonlySet<string> | undefined;
+  private pruned: EmitterContext | undefined;
+
+  constructor(source: EmitterContext) {
+    this.source = source;
+    this.lossy = findLossyDiscriminatedBases(source.spec.models);
+  }
+
+  get unreferenced(): ReadonlySet<string> {
+    if (!this.dropped) {
+      const referenced = referencedLossyBases(this.source, this.lossy);
+      this.dropped = new Set([...this.lossy.keys()].filter((name) => !referenced.has(name)));
+    }
+    return this.dropped;
+  }
+
+  get ctx(): EmitterContext {
+    if (!this.rewritten) {
+      this.rewritten = rewriteLossyBasesInContext(this.source, this.lossy);
+      views.set(this.rewritten, this);
+    }
+    return this.rewritten;
+  }
+
+  get prunedCtx(): EmitterContext {
+    if (!this.pruned) {
+      const rewritten = this.ctx;
+      const unreferenced = this.unreferenced;
+      this.pruned =
+        unreferenced.size === 0
+          ? rewritten
+          : {
+              ...rewritten,
+              spec: { ...rewritten.spec, models: rewritten.spec.models.filter((m) => !unreferenced.has(m.name)) },
+            };
+      views.set(this.pruned, this);
+    }
+    return this.pruned;
+  }
 }
 
 function rewriteModel(model: Model, lossy: LossyDiscriminatedBases): Model {

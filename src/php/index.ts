@@ -21,11 +21,10 @@ import { buildOperationsMap } from './manifest.js';
 import { initializeEnumDedup } from './naming.js';
 import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
 import {
-  findLossyDiscriminatedBases,
+  lossyBaseViewOf,
   rewriteLossyBaseFields,
   rewriteLossyBaseOperation,
-  rewriteLossyBasesInContext,
-  type LossyDiscriminatedBases,
+  type LossyBaseView,
 } from '../shared/discriminated-base.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
 
@@ -73,43 +72,31 @@ function enrichModelsForPhp(models: Model[], enums: Enum[]): Model[] {
   });
 }
 
-/** The lossy discriminated bases of a run, and the context that the generators read. */
-interface VariantView {
-  lossy: LossyDiscriminatedBases;
-  ctx: EmitterContext;
-}
-
-const variantViews = new WeakMap<EmitterContext, VariantView>();
-
-/**
- * The view of `ctx` in which each reference to a lossy discriminated base is
- * the discriminated union of its variants (see `discriminated-base.ts`). The
- * generators decode such a union with a `match` on the discriminator, as they
- * do for `ApiKey.owner`, so the SDK decodes the reference to the class of the
- * variant.
+/*
+ * Lossy discriminated bases (see `../shared/discriminated-base.ts`).
  *
- * The view keeps the base models. The class of a base is the type of a value
- * whose discriminator value the mapping does not have (see
- * `unionDispatchExpr`), and a parameter or a request body can refer to it.
+ * Each entry point reads the view of the run (`lossyBaseViewOf`). In that
+ * view, each reference to a lossy discriminated base is the discriminated
+ * union of its variants. The generators decode such a union with a `match` on
+ * the discriminator, as they do for `ApiKey.owner`. Thus a field, a response
+ * and each item of an array response decode to the class of the variant.
  *
- * Each entry point of the emitter gets the same view for one `ctx`.
+ * Two references do not decode to the variant. The runtime decodes the items
+ * of a page with one class name, so a page of a lossy base has the raw items.
+ * A response that is a map of a lossy base stays the raw array.
+ *
+ * The generators read `view.ctx`, which keeps the base models. The class of a
+ * base is the type of a value whose discriminator value the mapping does not
+ * have (see `unionDispatchExpr`), and a parameter or a request body can refer
+ * to it.
  */
-function variantView(ctx: EmitterContext): VariantView {
-  let view = variantViews.get(ctx);
-  if (!view) {
-    const lossy = findLossyDiscriminatedBases(ctx.spec.models);
-    view = { lossy, ctx: rewriteLossyBasesInContext(ctx, lossy) };
-    variantViews.set(ctx, view);
-  }
-  return view;
-}
 
 /**
  * `services` with the response types of the view. The engine gives an entry
  * point its own list of services (the surface of a scoped run), so the list is
  * rewritten, and not replaced by the list of the view.
  */
-function viewServices(services: Service[], view: VariantView): Service[] {
+function viewServices(services: Service[], view: LossyBaseView): Service[] {
   if (view.lossy.size === 0) return services;
   return services.map((service) => ({
     ...service,
@@ -122,7 +109,7 @@ export const phpEmitter: Emitter = {
 
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
     ensureNamingInitialized(ctx);
-    const view = variantView(ctx);
+    const view = lossyBaseViewOf(ctx);
     // The rewrite comes after the enrichment, so that it also reads the fields
     // that the enrichment adds.
     const enriched = enrichModelsForPhp(models, ctx.spec.enums);
@@ -137,7 +124,7 @@ export const phpEmitter: Emitter = {
 
   generateResources(services: Service[], ctx: EmitterContext): GeneratedFile[] {
     ensureNamingInitialized(ctx);
-    const view = variantView(ctx);
+    const view = lossyBaseViewOf(ctx);
     return ensureTrailingNewlines(generateResources(viewServices(services, view), view.ctx));
   },
 
@@ -159,7 +146,7 @@ export const phpEmitter: Emitter = {
 
   generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
     ensureNamingInitialized(ctx);
-    const view = variantView(ctx);
+    const view = lossyBaseViewOf(ctx);
     // The engine gives the reachable models and the surface services of the
     // run, so `spec` is rewritten, and not replaced by the spec of the view.
     const written =

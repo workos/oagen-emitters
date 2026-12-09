@@ -12,7 +12,8 @@ import type {
 } from '@workos/oagen';
 import { defaultSdkBehavior, toPascalCase, toSnakeCase } from '@workos/oagen';
 import { rubyEmitter } from '../../src/ruby/index.js';
-import { droppedBases, variantModels, variantOperation } from '../../src/ruby/discriminated-base.js';
+import { variantModels, variantOperation } from '../../src/ruby/discriminated-base.js';
+import { lossyBaseViewOf } from '../../src/shared/discriminated-base.js';
 
 const hasRuby = spawnSync('ruby', ['--version'], { timeout: 5000 }).status === 0;
 
@@ -774,6 +775,27 @@ describe('ruby: a lossy discriminated base that an operation still refers to', (
   });
 });
 
+describe('ruby: a lossy discriminated base that an operation returns', () => {
+  it('gets no class, with the content entry that the parser gives', () => {
+    // The parser gives `response` and its entry of `responseContents` the same
+    // object. The rewrite replaces that type, so no type names the base.
+    const response = ref('Evidence');
+    const parsed = makeOp({
+      name: 'getEvidence',
+      path: '/radar/evidence/{id}',
+      pathParams: idParam,
+      response,
+      responseContents: [{ contentType: 'application/json', type: response }],
+    });
+    const emitted = emit(models, [{ name: 'Radar', operations: [services[0]!.operations[0]!, parsed] }]);
+    expect(emitted.models.map((f) => f.path).filter((path) => path.endsWith('/evidence.rb'))).toEqual([]);
+    expect(emitted.signatures.map((f) => f.path)).not.toContain('rbi/workos/evidence.rbi');
+    expect(content(emitted.resources, 'lib/workos/radar.rb')).toContain(
+      '    # @return [WorkOS::BotDetection, WorkOS::RepeatSignUp]',
+    );
+  });
+});
+
 describe('ruby: two models that refer to two different lossy bases', () => {
   // The two bases have no field, so `Left` and `Right` had the same shape,
   // and `Right` was an alias of `Left`. They decode to different classes.
@@ -861,6 +883,6 @@ describe('ruby: a discriminated base that is not lossy', () => {
     // The generators get the same objects, so they write the same files.
     expect(variantModels(kept, ctx)).toBe(kept);
     expect(variantOperation(getEvent, ctx)).toBe(getEvent);
-    expect(droppedBases(ctx).size).toBe(0);
+    expect(lossyBaseViewOf(ctx).unreferenced.size).toBe(0);
   });
 });

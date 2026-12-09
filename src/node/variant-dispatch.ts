@@ -1,9 +1,5 @@
 import type { EmitterContext, Model, TypeRef } from '@workos/oagen';
-import {
-  findLossyDiscriminatedBases,
-  type DiscriminatedBaseUnion,
-  type LossyDiscriminatedBases,
-} from '../shared/discriminated-base.js';
+import type { DiscriminatedBaseUnion, LossyDiscriminatedBases } from '../shared/discriminated-base.js';
 
 /**
  * Variant dispatchers.
@@ -30,30 +26,18 @@ import {
  * emitter writes its interface, its serializer, its fixture and its tests as
  * it does for each other model.
  *
- * `markVariantDispatchers` gives the model of the base its variants
- * (`Model.variants`). The functions of oagen that walk the types of a model
- * read that key, so each variant is reachable from the base and goes to the
- * service of the base. The walks of this emitter read `dispatchedVariants`.
+ * The bases of a run come from `lossyBaseViewOf(ctx).lossy`, so each entry
+ * point of the emitter gets the same ones. `markVariantDispatchers` gives the
+ * model of the base its variants (`Model.variants`). The functions of oagen
+ * that walk the types of a model read that key, so each variant is reachable
+ * from the base and goes to the service of the base. The walks of this
+ * emitter read `dispatchedVariants`.
  */
 
 /** A model that `markVariantDispatchers` changed. */
 type VariantDispatcher = Model & { variantDispatch?: DiscriminatedBaseUnion };
 
-const lossyBasesByContext = new WeakMap<EmitterContext, LossyDiscriminatedBases>();
 const dispatcherNamesByContext = new WeakMap<EmitterContext, ReadonlySet<string>>();
-
-/**
- * The lossy discriminated bases of a run. Each entry point of the emitter
- * gets the same result, because the result comes from `ctx.spec.models`.
- */
-export function lossyBasesOf(ctx: EmitterContext): LossyDiscriminatedBases {
-  let lossy = lossyBasesByContext.get(ctx);
-  if (!lossy) {
-    lossy = findLossyDiscriminatedBases(ctx.spec.models);
-    lossyBasesByContext.set(ctx, lossy);
-  }
-  return lossy;
-}
 
 /**
  * Makes each lossy base of `models` a variant dispatcher. The model keeps its

@@ -37,8 +37,8 @@ import {
   toPascalCase,
 } from './naming.js';
 import { withNodeOperationOverrides } from './node-overrides.js';
-import { lossyBasesOf, markVariantDispatchers } from './variant-dispatch.js';
-import type { LossyDiscriminatedBases } from '../shared/discriminated-base.js';
+import { markVariantDispatchers } from './variant-dispatch.js';
+import { lossyBaseViewOf, type LossyDiscriminatedBases } from '../shared/discriminated-base.js';
 import { isNodeOwnedService, nodeOptions } from './options.js';
 import { setInlineEnumUnions, setDomainNameResolver } from './type-map.js';
 import { groupByMount } from '../shared/resolved-ops.js';
@@ -796,7 +796,7 @@ export const nodeEmitter: Emitter = {
   generateModels(models: Model[], ctx: EmitterContext): GeneratedFile[] {
     const nodeCtx = withNodeOperationOverrides(ctx);
     const surface = getSurface(nodeCtx);
-    const lossy = lossyBasesOf(ctx);
+    const lossy = lossyBaseViewOf(ctx).lossy;
     const enriched = enrichModelsForNode(models, lossy);
     // Detect `allOf [base, oneOf [variant, …]]` schemas and hand them off
     // to the discriminated-models module. Leave the model in the standard
@@ -871,7 +871,7 @@ export const nodeEmitter: Emitter = {
     const surface = getSurface(nodeCtx);
     // The engine gives the IR models. The fixtures and the serializer tests
     // must reach the variants of a variant dispatcher, as the models do.
-    const testModels = markVariantDispatchers(spec.models, lossyBasesOf(ctx));
+    const testModels = markVariantDispatchers(spec.models, lossyBaseViewOf(ctx).lossy);
     const testSpec = testModels === spec.models ? spec : { ...spec, models: testModels };
     const testFiles = nodeOptions(nodeCtx).regenerateOwnedTests
       ? applyLiveSurface(generateTestFiles(testSpec, nodeCtx), nodeCtx, surface)
