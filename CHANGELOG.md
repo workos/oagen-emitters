@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.29.1](https://github.com/workos/oagen-emitters/compare/v0.29.0...v0.29.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* decode a discriminated base to the model of its variant ([#355](https://github.com/workos/oagen-emitters/issues/355)) ([0fa035f](https://github.com/workos/oagen-emitters/commit/0fa035f7ae8aff78953b41573f87d07fb0fd3622))
+* **elixir:** use wire names for params keys and format two times ([#353](https://github.com/workos/oagen-emitters/issues/353)) ([914cc74](https://github.com/workos/oagen-emitters/commit/914cc746088ed46f68964079055633a0aed042cc))
+
 ## [0.29.0](https://github.com/workos/oagen-emitters/compare/v0.28.0...v0.29.0) (2026-12-09)
 
 
