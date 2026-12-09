@@ -692,10 +692,8 @@ function emitMethodBody(
       // Inject fields from client config. Fields surfaced as optional
       // override parameters (url-builder ops) are already in params when the
       // caller passed them explicitly — only fill from config when absent.
-      if (opInferFromClient.length > 0) {
-        for (const field of opInferFromClient) {
-          lines.push(...inferredFieldLines(field, 'params', method, clientOverrides.has(field)));
-        }
+      for (const field of opInferFromClient) {
+        lines.push(...inferredFieldLines(field, 'params', method, clientOverrides.has(field)));
       }
       if (usesClientCredentialDefaults) {
         if (op.queryParams.some((param) => param.name === 'client_id')) {
@@ -744,10 +742,8 @@ function emitMethodBody(
       }
     }
     // Inject fields from client config
-    if (opInferFromClient.length > 0) {
-      for (const field of opInferFromClient) {
-        lines.push(...inferredFieldLines(field, 'params', method));
-      }
+    for (const field of opInferFromClient) {
+      lines.push(...inferredFieldLines(field, 'params', method));
     }
     // isinstance dispatch for parameter groups
     emitGroupDispatch(lines, op);
@@ -797,10 +793,8 @@ function emitMethodBody(
           }
         }
         // Inject fields from client config into body
-        if (opInferFromClient.length > 0) {
-          for (const field of opInferFromClient) {
-            lines.push(...inferredFieldLines(field, 'body', method));
-          }
+        for (const field of opInferFromClient) {
+          lines.push(...inferredFieldLines(field, 'body', method));
         }
         // isinstance dispatch for parameter groups into body
         emitGroupDispatch(lines, op, 'body', collectBodyFieldTypes(op, ctx.spec.models));
@@ -841,10 +835,8 @@ function emitMethodBody(
         }
       }
       // Inject fields from client config into body
-      if (opInferFromClient.length > 0) {
-        for (const field of opInferFromClient) {
-          lines.push(...inferredFieldLines(field, 'body', method));
-        }
+      for (const field of opInferFromClient) {
+        lines.push(...inferredFieldLines(field, 'body', method));
       }
       // isinstance dispatch for parameter groups into body
       emitGroupDispatch(lines, op, 'body', collectBodyFieldTypes(op, ctx.spec.models));
@@ -963,10 +955,8 @@ function emitMethodBody(
       // Inject fields from client config. Fields surfaced as optional
       // override parameters (url-builder ops) are already in params when the
       // caller passed them explicitly — only fill from config when absent.
-      if (opInferFromClient.length > 0) {
-        for (const field of opInferFromClient) {
-          lines.push(...inferredFieldLines(field, 'params', method, clientOverrides.has(field)));
-        }
+      for (const field of opInferFromClient) {
+        lines.push(...inferredFieldLines(field, 'params', method, clientOverrides.has(field)));
       }
       if (usesClientCredentialDefaults) {
         if (op.queryParams.some((param) => param.name === 'client_id')) {
@@ -1634,15 +1624,13 @@ function buildErrorRaisesBlock(op: Operation): string[] {
   const lines: string[] = [];
   const emittedCodes = new Set<number>();
 
-  if (op.errors.length > 0) {
-    // Use per-operation error responses from the spec
-    for (const err of op.errors) {
-      const errorClass = STATUS_TO_ERROR[err.statusCode];
-      const desc = STATUS_TO_DESC[err.statusCode];
-      if (errorClass && !emittedCodes.has(err.statusCode)) {
-        lines.push(`${errorClass}: ${desc}`);
-        emittedCodes.add(err.statusCode);
-      }
+  // Use per-operation error responses from the spec
+  for (const err of op.errors) {
+    const errorClass = STATUS_TO_ERROR[err.statusCode];
+    const desc = STATUS_TO_DESC[err.statusCode];
+    if (errorClass && !emittedCodes.has(err.statusCode)) {
+      lines.push(`${errorClass}: ${desc}`);
+      emittedCodes.add(err.statusCode);
     }
   }
 

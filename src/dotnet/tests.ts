@@ -245,10 +245,8 @@ function generateServiceTest(service: Service, spec: ApiSpec, ctx: EmitterContex
         );
       }
       const callArgs = shapeSeed.seededCallArgs ?? buildMethodCallArgs(op, plan, ctx, resolvedName);
-      if (shapeSeed.setupLines.length > 0) {
-        for (const setupLine of shapeSeed.setupLines) {
-          lines.push(`            ${setupLine}`);
-        }
+      for (const setupLine of shapeSeed.setupLines) {
+        lines.push(`            ${setupLine}`);
       }
       lines.push(`            var result = await this.service.${method}(${callArgs});`);
       lines.push('            Assert.NotNull(result);');

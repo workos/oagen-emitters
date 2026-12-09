@@ -391,7 +391,7 @@ describe('VULN-2366: spec metadata remains data', () => {
       { name: 'Thing', fields: [{ name: 'status', required: true, type: { kind: 'enum', name: 'Status' } }] },
     ];
     const content = text(dotnetEnums(enums, context({ enums, models })));
-    const literal = '"x\\\")]\\r\\n\\u0085\\u2028\\u2029\\\\\\u0000"';
+    const literal = '"x\\")]\\r\\n\\u0085\\u2028\\u2029\\\\\\u0000"';
     expect(csLiteral(value)).toBe(literal);
     expect(escapeCsAttributeString(value)).toBe(literal.slice(1, -1));
     expect(content).toContain(`[EnumMember(Value = ${literal})]`);
