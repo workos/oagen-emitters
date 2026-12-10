@@ -34,12 +34,15 @@ function mapPrimitive(ref: PrimitiveType): string {
   if (ref.format === 'int64') return 'Long';
   switch (ref.type) {
     case 'string':
+      // `date-time` is `kotlin.time.Instant`, the standard library type. The SDK
+      // needs no date library for it (see `implicitImportsFor`).
+      //
       // `date` is a calendar date with no time or offset, so it cannot be parsed
-      // as an Instant — mapping both to Instant would throw at decode time on the
-      // first date-only field the spec introduces. The WorkOS spec currently has
-      // none (413 `date-time`, 0 `date`), so this changes no output today; it is
-      // here so that adding one is a type change rather than a runtime failure.
-      if (ref.format === 'date') return 'LocalDate';
+      // as an Instant: that mapping would throw at decode time on the first
+      // date-only field the spec introduces. It stays a `String`. The standard
+      // library has no calendar-date type, and a `String` keeps the wire text
+      // with no loss. The WorkOS spec currently has none (413 `date-time`,
+      // 0 `date`), so this changes no output today.
       if (ref.format === 'date-time') return 'Instant';
       return 'String';
     case 'integer':
@@ -87,11 +90,18 @@ export function fieldKotlinType(ref: TypeRef, required: boolean): string {
 /**
  * Imports implied by a Kotlin type expression. Callers collect these into the
  * file's import set so generated files compile standalone.
+ *
+ * `Instant` is `kotlin.time.Instant`, not `kotlinx.datetime.Instant`.
+ * kotlinx-datetime 0.7.0 removed its own `Instant` class in favor of the
+ * standard library type, so an SDK compiled against the old class fails with
+ * `NoClassDefFoundError` in an app that resolves kotlinx-datetime 0.7 or later.
+ * kotlinx.serialization 1.9.0 and later has a built-in serializer for the
+ * standard library type, so a model needs no annotation for it. The SDK build
+ * file must name that version or a later one.
  */
 export function implicitImportsFor(kotlinType: string): string[] {
   const imports: string[] = [];
-  if (/\bInstant\b/.test(kotlinType)) imports.push('kotlinx.datetime.Instant');
-  if (/\bLocalDate\b/.test(kotlinType)) imports.push('kotlinx.datetime.LocalDate');
+  if (/\bInstant\b/.test(kotlinType)) imports.push('kotlin.time.Instant');
   if (/\bJsonElement\b/.test(kotlinType)) imports.push('kotlinx.serialization.json.JsonElement');
   return imports;
 }

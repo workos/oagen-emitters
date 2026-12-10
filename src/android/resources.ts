@@ -49,8 +49,8 @@ export function generateResources(_services: Service[], ctx: EmitterContext): Ge
  * True when a `TypeRef` renders as Kotlin `String` — the case where `.toString()`
  * would be redundant. Covers primitive strings AND string-valued literals
  * (`{ kind: 'literal', value: 'login' }`), which `mapTypeRef` also renders as
- * `String`. Date/date-time strings are excluded: `mapTypeRef` renders those as
- * `Instant`/`LocalDate`, so they still need `.toString()` to produce wire text.
+ * `String`. Date-time strings are excluded: `mapTypeRef` renders those as
+ * `Instant`, so they still need `.toString()` to produce wire text.
  */
 function rendersAsString(ref: TypeRef): boolean {
   return mapTypeRef(unwrapNullableRef(ref)) === 'String';

@@ -12,7 +12,7 @@
  *
  * The SDK ships as an Android library (`com.android.library`), but nothing in the
  * GENERATED code touches Android APIs — it is OkHttp + kotlinx.serialization +
- * kotlinx.datetime, all pure JVM. So the driver compiles the SDK's
+ * the Kotlin standard library, all pure JVM. So the driver compiles the SDK's
  * `src/main/kotlin` as a plain `kotlin("jvm")` source set (the same trick
  * `sdk-kotlin.ts` uses), which avoids needing the Android SDK, an emulator, or an
  * instrumented test run just to observe HTTP traffic.
@@ -322,11 +322,11 @@ function serializeValue(value: unknown, s: Serialize, basePackage: string): stri
       if (value === 'true' || value === 'false') return value;
       return null;
     case 'instant': {
-      if (value instanceof Date) return `kotlinx.datetime.Instant.parse(${kotlinString(value.toISOString())})`;
+      if (value instanceof Date) return `kotlin.time.Instant.parse(${kotlinString(value.toISOString())})`;
       if (typeof value === 'string') {
         const ms = Date.parse(value);
         if (!Number.isNaN(ms)) {
-          return `kotlinx.datetime.Instant.parse(${kotlinString(new Date(ms).toISOString())})`;
+          return `kotlin.time.Instant.parse(${kotlinString(new Date(ms).toISOString())})`;
         }
       }
       return null;
@@ -473,9 +473,12 @@ function writeGradleProject(tmpDir: string, layout: SdkLayout, mainKt: string): 
   // The SDK is an Android library, but the generated code is pure JVM (OkHttp +
   // kotlinx), so compiling it as a `kotlin("jvm")` source set avoids needing the
   // Android SDK or an emulator just to observe HTTP traffic.
+  // The versions are those of the SDK build file. The generated models use
+  // `kotlin.time.Instant`: it needs a Kotlin release that has the type as
+  // stable API, and kotlinx.serialization 1.9.0 or later for its serializer.
   const buildGradle = `plugins {
-    kotlin("jvm") version "2.1.10"
-    kotlin("plugin.serialization") version "2.1.10"
+    kotlin("jvm") version "2.4.0"
+    kotlin("plugin.serialization") version "2.4.0"
     application
 }
 
@@ -493,9 +496,8 @@ sourceSets {
 }
 
 dependencies {
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
-    implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.6.1")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
 }
 

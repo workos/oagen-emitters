@@ -64,7 +64,7 @@ every axis that matters for an Android artifact:
 | Axis        | `kotlin` (server JVM)                 | `android` (this emitter)                    |
 | ----------- | ------------------------------------- | ------------------------------------------- |
 | JSON        | Jackson (reflection, `@JsonProperty`) | kotlinx.serialization (compile-time plugin) |
-| Dates       | `java.time.OffsetDateTime`            | `kotlinx.datetime.Instant`                  |
+| Dates       | `java.time.OffsetDateTime`            | `kotlin.time.Instant` (standard library)    |
 | HTTP        | JVM HTTP stack                        | OkHttp                                      |
 | Async       | `suspend` + `@JvmOverloads`           | `suspend`, no Java-interop overloads        |
 | Package     | hardcoded `com.workos`                | namespace-driven `com.{namespace}.android`  |
@@ -96,7 +96,7 @@ classpath. The package prefix is overridable via
 | **Android baseline**       | `jvmTarget`/`jvmToolchain` 17. No `minSdk`/`compileSdk` is declared — there is no Android plugin to declare them to                    |
 | **HTTP client**            | OkHttp — the de-facto Android standard, already present in most apps, and pairs with MockWebServer for wire-level tests                |
 | **JSON**                   | kotlinx.serialization (`@Serializable`, `@SerialName`) — compile-time, reflection-free, R8-safe                                        |
-| **Dates**                  | `kotlinx.datetime.Instant`, ISO-8601 (avoids the `java.time` desugaring requirement below API 26)                                      |
+| **Dates**                  | `kotlin.time.Instant`, ISO-8601. It is the standard library type, so the SDK needs no date library                                     |
 | **Documentation**          | KDoc (`/** … */`)                                                                                                                      |
 | **Type signatures**        | Inline — Kotlin needs no separate signature files, so `generateTypeSignatures` returns `[]`                                            |
 | **Linting / formatting**   | ktlint via `./gradlew ktlintFormat`; `formatCommand` no-ops when no `gradlew` is present so a missing toolchain never fails generation |
@@ -107,8 +107,8 @@ classpath. The package prefix is overridable via
 ### Why the JVM plugin, not `com.android.library`
 
 The target builds with `org.jetbrains.kotlin.jvm`. Nothing in the generated
-surface requires the Android SDK — OkHttp, kotlinx.serialization, and
-kotlinx.datetime are all plain JVM libraries, and the R8-safety argument for
+surface requires the Android SDK — OkHttp and kotlinx.serialization are plain
+JVM libraries, and the R8-safety argument for
 kotlinx.serialization over Jackson holds regardless of which plugin builds the
 module. Keeping the JVM plugin means the SDK builds and tests with no Android SDK
 installed, which is what CI actually does.
@@ -209,7 +209,8 @@ Implemented with the IR's `mapTypeRef` (`irMapTypeRef`) visitor.
 | IR `TypeRef`                                       | Kotlin type                                                                    |
 | -------------------------------------------------- | ------------------------------------------------------------------------------ |
 | `primitive` string                                 | `String`                                                                       |
-| `primitive` string, `format: date-time` / `date`   | `Instant` (`kotlinx.datetime.Instant`)                                         |
+| `primitive` string, `format: date-time`            | `Instant` (`kotlin.time.Instant`)                                              |
+| `primitive` string, `format: date`                 | `String` (the standard library has no calendar-date type)                      |
 | `primitive` string, `format: byte` / `binary`      | `ByteArray`                                                                    |
 | `primitive` string, `format: uuid` / `uri` / `url` | `String` (lossless wire round-trip)                                            |
 | `primitive` integer                                | `Long` (`Int` when `format: int32`)                                            |
@@ -252,7 +253,7 @@ Each IR `Model` → one `@Serializable public data class` file.
 ```kotlin
 package com.workos.android.models
 
-import kotlinx.datetime.Instant
+import kotlin.time.Instant
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -524,7 +525,9 @@ caller's query parameters, mirroring the iOS and Go emitters. They are skipped i
   (`Foo.serializer()`); any other raw shape is exposed to callers as a
   `JsonElement` parameter, since no named serializer can be derived.
 
-- **Dates** — `kotlinx.datetime.Instant` serializes as ISO-8601 by default.
+- **Dates** — `kotlin.time.Instant` serializes as ISO-8601. kotlinx.serialization
+  1.9.0 and later has the serializer built in, so the SDK build file names that
+  version or a later one.
 
 ---
 
