@@ -942,19 +942,14 @@ class SuiteGenerator {
         switch (ref.type) {
           case 'string': {
             // Keep the sample type in lockstep with `mapPrimitive` in type-map.ts:
-            // `date` maps to `LocalDate` (no time or offset), `date-time` to
-            // `Instant`. Emitting an `Instant` sample for a `date` field would not
-            // compile against a `LocalDate` parameter.
-            if (ref.format === 'date') {
-              return {
-                expr: 'LocalDate.parse("2023-01-01")',
-                imports: ['kotlinx.datetime.LocalDate'],
-              };
-            }
+            // `date-time` maps to `Instant`, and `date` stays a `String` (no
+            // time or offset). Emitting an `Instant` sample for a `date` field
+            // would not compile against a `String` parameter, so a `date` field
+            // takes the plain string sample below.
             if (ref.format === 'date-time') {
               return {
                 expr: 'Instant.parse("2023-01-01T00:00:00Z")',
-                imports: ['kotlinx.datetime.Instant'],
+                imports: ['kotlin.time.Instant'],
               };
             }
             if (ref.format === 'byte' || ref.format === 'binary') {
@@ -1275,7 +1270,7 @@ function ktScalarLiteral(kotlinType: string, value: unknown): string | null {
           : String(value)
         : null;
     default:
-      // Instant, LocalDate, ByteArray, JsonElement: no literal form that compares
+      // Instant, ByteArray, JsonElement: no literal form that compares
       // equal to a JSON string, so those fields are not assertion candidates.
       return null;
   }

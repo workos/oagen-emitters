@@ -84,7 +84,9 @@ function serializeDescriptor(ref: TypeRef): Serialize {
       return { kind: 'enum', enumType: typeName(base.name) };
     case 'primitive':
       if (base.type === 'unknown') return { kind: 'json' };
-      if (base.format === 'date-time' || base.format === 'date') return { kind: 'instant' };
+      // In lockstep with `mapPrimitive` in type-map.ts: only `date-time` is an
+      // `Instant`. A `date` is a `String` and falls through to the string kind.
+      if (base.format === 'date-time') return { kind: 'instant' };
       if (base.format === 'binary' || base.format === 'byte') return { kind: 'bytes' };
       if (base.type === 'string') return { kind: 'string' };
       if (base.type === 'integer') return { kind: base.format === 'int32' ? 'int' : 'long' };

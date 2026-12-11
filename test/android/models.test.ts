@@ -56,8 +56,27 @@ describe('android/models', () => {
     expect(content).toContain('public val createdAt: Instant? = null,');
     // explicit wire-key mapping
     expect(content).toContain('@SerialName("created_at")');
-    // Instant import is pulled in for date-time
-    expect(content).toContain('import kotlinx.datetime.Instant');
+    // The standard library Instant is imported for date-time. The SDK has no
+    // date library, so the model must not name kotlinx-datetime.
+    expect(content).toContain('import kotlin.time.Instant');
+    expect(content).not.toContain('kotlinx.datetime');
+  });
+
+  it('keeps a date field a String, with no date library import', () => {
+    const models: Model[] = [
+      {
+        name: 'Schedule',
+        fields: [
+          { name: 'start_date', type: { kind: 'primitive', type: 'string', format: 'date' }, required: true },
+          { name: 'end_date', type: { kind: 'primitive', type: 'string', format: 'date' }, required: false },
+        ],
+      },
+    ];
+    const content = generateModels(models, ctx)[0].content;
+    expect(content).toContain('public val startDate: String,');
+    expect(content).toContain('public val endDate: String? = null,');
+    expect(content).not.toContain('LocalDate');
+    expect(content).not.toContain('kotlinx.datetime');
   });
 
   it('orders required properties before nullable ones', () => {

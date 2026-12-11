@@ -181,10 +181,10 @@ describe('android/tests', () => {
     expect(content).not.toContain('assertEquals(1, result.total)');
   });
 
-  it('samples date fields as LocalDate and date-time as Instant (§6)', () => {
-    // `mapPrimitive` maps `format: date` to `LocalDate` and `date-time` to
-    // `Instant`. The sample constructor must match, or the generated test would
-    // not compile: an `Instant` cannot be passed to a `LocalDate` parameter.
+  it('samples date fields as String and date-time as the standard library Instant (§6)', () => {
+    // `mapPrimitive` maps `format: date-time` to `Instant` and keeps
+    // `format: date` a `String`. The sample must match, or the generated test
+    // would not compile: an `Instant` cannot be passed to a `String` parameter.
     // The WorkOS spec has no `date` field, so this pins the branch here.
     const datedBody: Model = {
       name: 'ScheduleOptions',
@@ -212,12 +212,14 @@ describe('android/tests', () => {
     };
     const ctx = makeCtx([datedService], [organizationModel, datedBody]);
     const content = generateTests(ctx.spec, ctx)[0].content ?? '';
-    expect(content).toContain('startDate = LocalDate.parse("2023-01-01")');
+    expect(content).toContain('startDate = "test_start_date"');
     expect(content).toContain('createdAt = Instant.parse("2023-01-01T00:00:00Z")');
-    expect(content).toContain('import kotlinx.datetime.LocalDate');
-    expect(content).toContain('import kotlinx.datetime.Instant');
+    expect(content).toContain('import kotlin.time.Instant');
     // the regression: a `date` field must not sample as an `Instant`
     expect(content).not.toContain('startDate = Instant.parse(');
+    // The SDK has no date library: no generated test names kotlinx-datetime.
+    expect(content).not.toContain('kotlinx.datetime');
+    expect(content).not.toContain('LocalDate');
   });
 
   it('emits §6 error-path tests derived from the spec error policy', () => {
