@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.30.0](https://github.com/workos/oagen-emitters/compare/v0.29.1...v0.30.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **android:** use the standard library Instant for timestamps ([#356](https://github.com/workos/oagen-emitters/issues/356))
+
+### Bug Fixes
+
+* **android:** use the standard library Instant for timestamps ([#356](https://github.com/workos/oagen-emitters/issues/356)) ([70534cb](https://github.com/workos/oagen-emitters/commit/70534cbd7036f42bd503e9d6edd9413be42e0871))
+
 ## [0.29.1](https://github.com/workos/oagen-emitters/compare/v0.29.0...v0.29.1) (2026-12-09)
 
 
