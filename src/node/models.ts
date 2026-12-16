@@ -11,6 +11,7 @@ import {
   wireInterfaceName,
   resolveMethodName,
   isAdoptedModelName,
+  isHandOwnedModel,
   buildServiceNameMap,
 } from './naming.js';
 import {
@@ -283,11 +284,7 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
     // Hand-owned types are declared in a hand-written file (e.g. generics the
     // spec cannot express). Never generate an interface for them; references
     // route to the existing declaration via its baseline source file.
-    if (
-      isHandOwnedType(ctx, model.name) ||
-      isHandOwnedType(ctx, resolveInterfaceName(model.name, ctx, { skipTypeAlias: true }))
-    )
-      continue;
+    if (isHandOwnedModel(ctx, model.name)) continue;
     const service = modelToService.get(model.name);
     const isOwnedModel = isNodeOwnedService(ctx, service);
     if (!isOwnedModel && !modelHasNewFields(model, ctx) && !forceGenerate.has(model.name)) continue;
@@ -956,11 +953,7 @@ export function generateSerializers(
     if (isListWrapperModel(model) && !serializerNonPaginatedRefs.has(model.name)) continue;
     if (discriminatedSerializerSkip?.has(model.name)) continue;
     // Hand-owned types keep their hand-written serializer (see generateModels).
-    if (
-      isHandOwnedType(ctx, model.name) ||
-      isHandOwnedType(ctx, resolveInterfaceName(model.name, ctx, { skipTypeAlias: true }))
-    )
-      continue;
+    if (isHandOwnedModel(ctx, model.name)) continue;
     const service = modelToService.get(model.name);
     const isOwnedModel = isNodeOwnedService(ctx, service);
     if (!isOwnedModel && !modelHasNewFields(model, ctx) && !forceGenerateSerializer.has(model.name)) continue;

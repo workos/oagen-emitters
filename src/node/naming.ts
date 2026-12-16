@@ -1,5 +1,5 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
-import { isNodeOwnedService } from './options.js';
+import { isHandOwnedType, isNodeOwnedService } from './options.js';
 import { liveSurfaceHasAutogenFile } from './live-surface.js';
 import { toKebabCase, toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName } from '../shared/resolved-ops.js';
@@ -546,4 +546,14 @@ export function resolveInterfaceName(name: string, ctx: EmitterContext, opts?: {
 
   const cleaned = ctx.apiSurface ? name : stripNoiseSuffixes(name);
   return toPascalCase(stripUrnPrefix(cleaned));
+}
+
+/**
+ * Whether the SDK declares the type of the IR model `name` in a protected file
+ * (see `isHandOwnedType`), under the IR name or under the name that the SDK
+ * gives the model. The generator writes no interface and no serializer for
+ * such a model, and it keeps the serializer suite that the SDK has.
+ */
+export function isHandOwnedModel(ctx: EmitterContext, name: string): boolean {
+  return isHandOwnedType(ctx, name) || isHandOwnedType(ctx, resolveInterfaceName(name, ctx, { skipTypeAlias: true }));
 }

@@ -1098,6 +1098,19 @@ function catchAllSerializeLine(catchAll: Field, ctx: EmitterContext): string {
   return `  ...Object.fromEntries(Object.entries(${access} ?? {}).map(([key, value]) => [key, ${converted}] as const)),`;
 }
 
+/**
+ * The fields of `model` whose wire value the serializer keeps, with no format
+ * conversion: a big integer that the existing SDK declares with another type
+ * (`number`). A timestamp always converts.
+ *
+ * An SDK that declares `bigint` has the converted type already. The generator
+ * writes that type on the first run, so the conversion must stay on each
+ * later run. Without it, the deserializer returns a `number` for a `bigint`
+ * field.
+ *
+ * The serializer tests call this function too (see tests.ts), so that a test
+ * expects the value that the serializer returns.
+ */
 export function buildSkipFormatFields(model: Model, baselineDomain: BaselineInterface | undefined): Set<string> {
   const skipFormatFields = new Set<string>();
   if (baselineDomain) {
@@ -1106,6 +1119,7 @@ export function buildSkipFormatFields(model: Model, baselineDomain: BaselineInte
       const baselineField = baselineDomain.fields?.[fieldName(field.name)];
       if (baselineField && !baselineField.type.includes('Date') && hasFormatConversion(field.type)) {
         if (hasDateTimeConversion(field.type)) continue;
+        if (/\bbigint\b/.test(baselineField.type)) continue;
         skipFormatFields.add(field.name);
       }
     }

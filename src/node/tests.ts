@@ -24,6 +24,7 @@ import {
   servicePropertyName,
   resolveMethodName,
   resolveInterfaceName,
+  isHandOwnedModel,
   resolveServiceName,
   wireInterfaceName,
   getDiscriminatedTestBranches,
@@ -32,7 +33,8 @@ import {
 } from './naming.js';
 import { catchAllSample, generateFixtures, buildBranchFixture, exampleFixtureValue } from './fixtures.js';
 import { isPlainObject } from '../shared/fixture-examples.js';
-import { hasFormatConversion, needsNullGuard } from './field-plan.js';
+import { buildSkipFormatFields, hasFormatConversion, needsNullGuard } from './field-plan.js';
+import { importsForSuite, readPriorSerializerSuites, type PriorSerializerSuites } from './serializer-suites.js';
 import {
   assertDeleteResponseIsSupported,
   resolveResourceClassName,
@@ -51,7 +53,7 @@ import {
   unwrapListModel,
 } from './utils.js';
 import { groupByMount, buildResolvedLookup, lookupResolved, isMountInScope } from '../shared/resolved-ops.js';
-import { isHandOwnedType, isNodeOwnedService, nodeOptions, planOperationFor, enumValueRemap } from './options.js';
+import { isNodeOwnedService, nodeOptions, planOperationFor, enumValueRemap } from './options.js';
 import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 import { variantDispatchOf } from './variant-dispatch.js';
 
@@ -1772,10 +1774,19 @@ function isReconstructableFromWire(ref: TypeRef): boolean {
  * serialize-only test feed the serializer the domain shape it actually expects
  * instead of the snake_case wire object — passing the raw fixture would
  * dereference `undefined` (e.g. `model.occurredAt.toISOString()`) and throw.
+ *
+ * A field for which `keeps` is true has its wire value in the domain model
+ * (see `KeepsWireFormat`), so it passes through.
  */
-function domainValueFromWire(field: Field, fixtureVar: string, modelMap?: Map<string, Model>): string {
+function domainValueFromWire(
+  model: Model,
+  field: Field,
+  fixtureVar: string,
+  keeps: KeepsWireFormat,
+  modelMap?: Map<string, Model>,
+): string {
   const access = `${fixtureVar}.${wireFieldName(field.name)}`;
-  const expr = domainValueExpr(field.type, access, modelMap, new Set());
+  const expr = keeps(model, field) ? access : domainValueExpr(field.type, access, modelMap, new Set(), keeps);
   if (expr === access) return access;
   // An optional field may be absent on the wire; guard so the inversion doesn't
   // run on `undefined` (the nullable case below guards explicit nulls).
@@ -1788,15 +1799,16 @@ function domainValueExpr(
   access: string,
   modelMap: Map<string, Model> | undefined,
   seen: Set<string>,
+  keeps: KeepsWireFormat,
 ): string {
   if (type.kind === 'nullable') {
-    const inner = domainValueExpr(type.inner, access, modelMap, seen);
+    const inner = domainValueExpr(type.inner, access, modelMap, seen, keeps);
     return inner === access ? access : `${access} != null ? ${inner} : ${access}`;
   }
   if (type.kind === 'primitive' && type.format === 'date-time') return `new Date(${access} as string)`;
   if (type.kind === 'primitive' && type.format === 'int64') return `BigInt(${access} as string | number)`;
   if (type.kind === 'array') {
-    const itemExpr = domainValueExpr(type.items, 'item', modelMap, seen);
+    const itemExpr = domainValueExpr(type.items, 'item', modelMap, seen, keeps);
     // Parenthesize the arrow body so an object-literal item (`{ ... }`) isn't
     // parsed as a block statement.
     return itemExpr === 'item' ? access : `(${access} as any[]).map((item) => (${itemExpr}))`;
@@ -1815,7 +1827,7 @@ function domainValueExpr(
       if (seenKeys.has(camel)) continue;
       seenKeys.add(camel);
       const fAccess = `${base}.${wireFieldName(f.name)}`;
-      let fExpr = domainValueExpr(f.type, fAccess, modelMap, next);
+      let fExpr = keeps(model, f) ? fAccess : domainValueExpr(f.type, fAccess, modelMap, next, keeps);
       if (fExpr !== fAccess && !f.required) fExpr = `${fAccess} !== undefined ? ${fExpr} : undefined`;
       parts.push(`${camel}: ${fExpr}`);
     }
@@ -1830,32 +1842,118 @@ function domainValueExpr(
  * output. Unions can't be reconstructed (variant ambiguity) and remapped enums
  * need a wire→domain mapping the reconstruction doesn't apply, so either makes
  * the round-trip inexact — fall back to a `toBeDefined()` smoke check there.
+ *
+ * Two more values make it inexact. The serializer converts each value of a
+ * map that holds a remapped enum or a variant dispatcher, and the
+ * reconstruction passes a map through. The serializer writes a big integer as
+ * a string, and a generated fixture holds a number.
  */
 function isReconstructableTree(
   ref: TypeRef,
   modelMap: Map<string, Model>,
   ctx: EmitterContext | undefined,
+  keeps: KeepsWireFormat,
   seen: Set<string> = new Set(),
 ): boolean {
-  if (ref.kind === 'nullable') return isReconstructableTree(ref.inner, modelMap, ctx, seen);
-  if (ref.kind === 'array') return isReconstructableTree(ref.items, modelMap, ctx, seen);
+  if (ref.kind === 'nullable') return isReconstructableTree(ref.inner, modelMap, ctx, keeps, seen);
+  if (ref.kind === 'array') return isReconstructableTree(ref.items, modelMap, ctx, keeps, seen);
   if (ref.kind === 'enum') return !(ctx && enumValueRemap(ctx, ref.name));
   if (ref.kind === 'model') {
     const model = modelMap.get(ref.name);
     if (!model) return false;
     if (seen.has(ref.name)) return true;
     const next = new Set(seen).add(ref.name);
-    return model.fields.every((f) => isReconstructableTree(f.type, modelMap, ctx, next));
+    return model.fields.every((f) => isReconstructableField(model, f, modelMap, ctx, keeps, next));
   }
-  return ref.kind === 'primitive' || ref.kind === 'literal' || ref.kind === 'map';
+  if (ref.kind === 'map') return !needsNullGuard(ref, ctx);
+  if (ref.kind === 'primitive') return ref.format !== 'int64';
+  return ref.kind === 'literal';
+}
+
+/** `isReconstructableTree` for a field. A field that keeps its wire value passes through. */
+function isReconstructableField(
+  model: Model,
+  field: Field,
+  modelMap: Map<string, Model>,
+  ctx: EmitterContext | undefined,
+  keeps: KeepsWireFormat,
+  seen: Set<string> = new Set(),
+): boolean {
+  return keeps(model, field) || isReconstructableTree(field.type, modelMap, ctx, keeps, seen);
+}
+
+/**
+ * Whether the serializer of `model` keeps the wire value of `field`, with no
+ * format conversion. It does so for a big integer that the existing SDK
+ * declares with another type (`buildSkipFormatFields`). A serializer test must
+ * make the same decision, or it expects a value that the serializer does not
+ * return.
+ */
+type KeepsWireFormat = (model: Model, field: Field) => boolean;
+
+/** The domain value of a remapped enum, read from the wire value at `access`. */
+function remappedEnumExpr(access: string, remap: Record<string, string>): string {
+  // `String(...)` on the comparison subject because the wire field is typed
+  // as the mapped domain enum (single domain type), so comparing it directly
+  // to a raw wire literal like `'linked'` would trip TS2367 (no overlap).
+  return Object.entries(remap).reduceRight(
+    (els, [w, d]) => `String(${access}) === ${tsStringLiteral(w)} ? ${tsStringLiteral(d)} : ${els}`,
+    access,
+  );
+}
+
+/**
+ * The value that the deserializer makes from the value at `access` in a map,
+ * as an expression that the generated test evaluates on its fixture (see
+ * `convertElements` in field-plan.ts). In a map, a timestamp and a big
+ * integer stay wire values, and a remapped enum becomes its domain value.
+ *
+ * Returns null when the test cannot predict the value: a model that holds a
+ * variant dispatcher becomes the variant that its discriminator selects.
+ */
+function mapValueDomainExpr(type: TypeRef, access: string, ctx: EmitterContext): string | null {
+  switch (type.kind) {
+    case 'primitive':
+    case 'literal':
+      return access;
+    case 'enum': {
+      const remap = enumValueRemap(ctx, type.name);
+      return remap ? `(${remappedEnumExpr(access, remap)})` : access;
+    }
+    case 'nullable': {
+      const inner = mapValueDomainExpr(type.inner, access, ctx);
+      return inner === null || inner === access ? inner : `(${access} != null ? ${inner} : null)`;
+    }
+    case 'array': {
+      const item = mapValueDomainExpr(type.items, 'item', ctx);
+      if (item === null) return null;
+      return item === 'item' ? access : `(${access} as any[]).map((item) => ${item})`;
+    }
+    case 'map': {
+      const value = mapValueDomainExpr(type.valueType, 'value', ctx);
+      if (value === null) return null;
+      if (value === 'value') return access;
+      return `Object.fromEntries(Object.entries(${access}).map(([key, value]) => [key, ${value}] as const))`;
+    }
+    default:
+      return null;
+  }
 }
 
 /**
  * Assertion that a deserialized domain field equals its wire-fixture source,
  * undoing the wire→domain conversion (`Date` compared via `toISOString()`,
  * `int64` via `BigInt(...)`). Only meaningful for reconstructable fields.
+ *
+ * `keepsWireFormat` is the decision of the serializer for a big integer (see
+ * `KeepsWireFormat`). Returns null when the test cannot predict the value of
+ * a map that the deserializer converts (see `mapValueDomainExpr`).
  */
-function deserializeFieldAssertion(field: Field, ctx: EmitterContext | undefined): string {
+function deserializeFieldAssertion(
+  field: Field,
+  ctx: EmitterContext | undefined,
+  keepsWireFormat: boolean,
+): string | null {
   const camel = domainFieldName(field);
   const wire = wireFieldName(field.name);
   // A nullable/optional field can deserialize to null/undefined when the wire
@@ -1868,13 +1966,7 @@ function deserializeFieldAssertion(field: Field, ctx: EmitterContext | undefined
   // fixture's wire value to the expected domain value rather than compare raw.
   const enumRemap = ctx && t.kind === 'enum' ? enumValueRemap(ctx, t.name) : undefined;
   if (enumRemap) {
-    // `String(...)` on the comparison subject because the wire field is typed
-    // as the mapped domain enum (single domain type), so comparing it directly
-    // to a raw wire literal like `'linked'` would trip TS2367 (no overlap).
-    const mapped = Object.entries(enumRemap).reduceRight(
-      (els, [w, d]) => `String(fixture.${wire}) === ${tsStringLiteral(w)} ? ${tsStringLiteral(d)} : ${els}`,
-      `fixture.${wire}`,
-    );
+    const mapped = remappedEnumExpr(`fixture.${wire}`, enumRemap);
     return mayBeAbsent
       ? `    expect(deserialized.${camel} ?? null).toEqual((${mapped}) ?? null);`
       : `    expect(deserialized.${camel}).toEqual(${mapped});`;
@@ -1884,7 +1976,16 @@ function deserializeFieldAssertion(field: Field, ctx: EmitterContext | undefined
       ? `    expect(deserialized.${camel}?.toISOString() ?? null).toEqual(fixture.${wire} ?? null);`
       : `    expect(deserialized.${camel}.toISOString()).toEqual(fixture.${wire});`;
   }
-  if (t.kind === 'primitive' && t.format === 'int64') {
+  if (t.kind === 'map' && ctx && needsNullGuard(t, ctx)) {
+    // The deserializer converts each value of this map. The expected map has
+    // the same conversion, because the fixture holds the wire values.
+    const expected = mapValueDomainExpr(t, `fixture.${wire}`, ctx);
+    if (expected === null) return null;
+    return mayBeAbsent
+      ? `    expect(deserialized.${camel} ?? null).toEqual(fixture.${wire} != null ? ${expected} : null);`
+      : `    expect(deserialized.${camel}).toEqual(${expected});`;
+  }
+  if (t.kind === 'primitive' && t.format === 'int64' && !keepsWireFormat) {
     return mayBeAbsent
       ? `    expect(deserialized.${camel} ?? null).toEqual(fixture.${wire} != null ? BigInt(fixture.${wire}) : null);`
       : `    expect(deserialized.${camel}).toEqual(BigInt(fixture.${wire}));`;
@@ -1945,24 +2046,32 @@ function generateSerializerTests(
     activeDirs.add(dir);
   }
 
-  // A protected declaration can have an existing test in the generated
-  // suite. Keep that coverage, but avoid guessing a new test for a custom
-  // serializer or an SDK generic whose type arguments the spec cannot supply.
-  const priorSuites = new Map<string, Set<string>>();
-  const hasSerializerTest = (dir: string, name: string): boolean => {
+  // A protected declaration can have a suite in the existing file. The spec
+  // cannot supply a custom serializer or the type arguments of an SDK generic,
+  // so the generator writes no suite for such a type. It keeps the suite that
+  // the file has, with the imports that the suite uses.
+  const priorFiles = new Map<string, PriorSerializerSuites | undefined>();
+  const priorFile = (dir: string): PriorSerializerSuites | undefined => {
     const root = ctx.outputDir ?? ctx.targetDir;
-    if (!root) return false;
-    let suites = priorSuites.get(dir);
-    if (!suites) {
-      suites = new Set();
-      priorSuites.set(dir, suites);
-      const file = path.join(root, 'src', dir, 'serializers.spec.ts');
-      if (fs.existsSync(file)) {
-        const content = fs.readFileSync(file, 'utf8');
-        for (const match of content.matchAll(/^describe\(['"]([\w$]+)Serializer['"],/gm)) suites.add(match[1]);
-      }
+    if (!root) return undefined;
+    if (!priorFiles.has(dir)) {
+      priorFiles.set(dir, readPriorSerializerSuites(path.join(root, 'src', dir, 'serializers.spec.ts')));
     }
-    return suites.has(name);
+    return priorFiles.get(dir);
+  };
+  const keptSuite = (m: Model, dir: string): string[] | undefined =>
+    isHandOwnedModel(ctx, m.name) ? priorFile(dir)?.suites.get(resolveInterfaceName(m.name, ctx)) : undefined;
+
+  // The serializer keeps the wire value of a big integer that the existing
+  // SDK declares with another type. Each test follows the same decision.
+  const keptFormats = new Map<string, Set<string>>();
+  const keepsWireFormat: KeepsWireFormat = (model, field) => {
+    let kept = keptFormats.get(model.name);
+    if (!kept) {
+      kept = buildSkipFormatFields(model, ctx.apiSurface?.interfaces?.[resolveInterfaceName(model.name, ctx)]);
+      keptFormats.set(model.name, kept);
+    }
+    return kept.has(field.name);
   };
 
   // Within a rewritten dir, cover EVERY testable model whose serializer file
@@ -1977,7 +2086,8 @@ function generateSerializerTests(
     if (!baseEligible(m)) return false;
     const dir = resolveDir(modelToService.get(m.name));
     if (!activeDirs.has(dir)) return false;
-    if (isHandOwnedType(ctx, m.name) && !hasSerializerTest(dir, resolveInterfaceName(m.name, ctx))) return false;
+    // A protected type has the suite that the file holds, or no suite.
+    if (isHandOwnedModel(ctx, m.name)) return keptSuite(m, dir) !== undefined;
     if (isRegenerated(m)) return true;
     // Unchanged this run: retain only if its serializer file is still on disk,
     // so the `(de)serialize<X>` import the test emits resolves.
@@ -2000,7 +2110,8 @@ function generateSerializerTests(
     const service = modelToService.get(model.name);
     const dirName = resolveDir(service);
     const fixturePath = `src/${dirName}/fixtures/${fileName(model.name)}.json`;
-    if (!hasFixture(fixturePath)) continue;
+    // A kept suite has its own imports, and it can have no fixture file.
+    if (!keptSuite(model, dirName) && !hasFixture(fixturePath)) continue;
     if (!modelsByDir.has(dirName)) {
       modelsByDir.set(dirName, []);
     }
@@ -2011,14 +2122,19 @@ function generateSerializerTests(
     const testPath = `src/${dirName}/serializers.spec.ts`;
     const lines: string[] = [];
 
-    // Collect imports
-    const serializerImports: string[] = [];
-    const interfaceImports: string[] = [];
-    const fixtureImports: string[] = [];
+    // Collect imports. Each model has one entry, so that the imports of a
+    // kept suite stay at the position of its model.
+    const imports = new Map<string, { serializer: string[]; interface: string[]; fixture: string[] }>();
+    const declaredImports = new Set<string>();
     const deserializeOnlyModels = new Set<string>();
     const serializeOnlyModels = new Set<string>();
 
     for (const model of models) {
+      const serializerImports: string[] = [];
+      const interfaceImports: string[] = [];
+      const fixtureImports: string[] = [];
+      imports.set(model.name, { serializer: serializerImports, interface: interfaceImports, fixture: fixtureImports });
+      if (keptSuite(model, dirName)) continue;
       const domainName = resolveInterfaceName(model.name, ctx);
       const service = modelToService.get(model.name);
       const modelDir = resolveDir(service);
@@ -2041,35 +2157,48 @@ function generateSerializerTests(
       if (deserializeOnly) deserializeOnlyModels.add(model.name);
       if (serializeOnly) serializeOnlyModels.add(model.name);
 
-      if (deserializeOnly) {
-        serializerImports.push(
-          `import { deserialize${domainName} } from '${relativeImport(testPath, serializerPath)}';`,
-        );
-      } else if (serializeOnly) {
-        serializerImports.push(`import { serialize${domainName} } from '${relativeImport(testPath, serializerPath)}';`);
-      } else {
-        serializerImports.push(
-          `import { deserialize${domainName}, serialize${domainName} } from '${relativeImport(testPath, serializerPath)}';`,
-        );
-      }
+      const serializerFns = [
+        ...(serializeOnly ? [] : [`deserialize${domainName}`]),
+        ...(deserializeOnly ? [] : [`serialize${domainName}`]),
+      ];
+      serializerImports.push(
+        `import { ${serializerFns.join(', ')} } from '${relativeImport(testPath, serializerPath)}';`,
+      );
       const wireName = wireInterfaceName(domainName);
       interfaceImports.push(`import type { ${wireName} } from '${relativeImport(testPath, interfacePath)}';`);
       const camelName = toCamelCase(domainName);
       fixtureImports.push(`import ${camelName}Fixture from '${relativeImport(testPath, fixturePath)}';`);
+      for (const name of [...serializerFns, wireName, `${camelName}Fixture`]) declaredImports.add(name);
     }
 
-    for (const imp of serializerImports) {
-      lines.push(imp);
+    // A kept suite brings the imports that it uses from the existing file. A
+    // name that a generated import declares has one import only.
+    const prior = priorFile(dirName);
+    for (const model of models) {
+      const suite = keptSuite(model, dirName);
+      if (!suite || !prior) continue;
+      const entry = imports.get(model.name)!;
+      for (const statement of importsForSuite(suite, prior, declaredImports)) {
+        const group = statement.source.includes('/interfaces/')
+          ? entry.interface
+          : statement.source.includes('/fixtures/')
+            ? entry.fixture
+            : entry.serializer;
+        group.push(statement.text);
+      }
     }
-    for (const imp of interfaceImports) {
-      lines.push(imp);
-    }
-    for (const imp of fixtureImports) {
-      lines.push(imp);
+
+    for (const group of ['serializer', 'interface', 'fixture'] as const) {
+      for (const entry of imports.values()) lines.push(...entry[group]);
     }
     lines.push('');
 
     for (const model of models) {
+      const suite = keptSuite(model, dirName);
+      if (suite) {
+        lines.push(...suite, '');
+        continue;
+      }
       const domainName = resolveInterfaceName(model.name, ctx);
       const fixtureName = `${toCamelCase(domainName)}Fixture`;
       const wireName = wireInterfaceName(domainName);
@@ -2081,13 +2210,16 @@ function generateSerializerTests(
         // Assert the wire→domain mapping on every reconstructable required field
         // (snake_case → camelCase, `Date`/`BigInt` conversions) rather than a
         // bare `toBeDefined()`, which passes even when the mapping is wrong.
-        const assertableFields = model.fields.filter((f) => f.required && isReconstructableFromWire(f.type));
+        const assertions = model.fields
+          .filter((f) => f.required && isReconstructableFromWire(f.type))
+          .map((f) => deserializeFieldAssertion(f, ctx, keepsWireFormat(model, f)))
+          .filter((assertion) => assertion !== null);
         lines.push(`describe('${domainName}Serializer', () => {`);
         lines.push("  it('deserializes correctly', () => {");
         lines.push(`    const fixture = ${fixtureName} as ${wireName};`);
         lines.push(`    const deserialized = deserialize${domainName}(fixture);`);
-        if (assertableFields.length > 0) {
-          for (const field of assertableFields) lines.push(deserializeFieldAssertion(field, ctx));
+        if (assertions.length > 0) {
+          lines.push(...assertions);
         } else {
           lines.push('    expect(deserialized).toBeDefined();');
         }
@@ -2105,7 +2237,8 @@ function generateSerializerTests(
         // recursively, through nested models and arrays — and assert the exact
         // serialized wire output when the shape round-trips losslessly.
         const fullyReconstructable =
-          model.fields.length > 0 && model.fields.every((f) => isReconstructableTree(f.type, modelMap, ctx));
+          model.fields.length > 0 &&
+          model.fields.every((f) => isReconstructableField(model, f, modelMap, ctx, keepsWireFormat));
         const seen = new Set<string>();
         lines.push(`describe('${domainName}Serializer', () => {`);
         lines.push("  it('serializes correctly', () => {");
@@ -2115,7 +2248,7 @@ function generateSerializerTests(
           const camel = domainFieldName(field);
           if (seen.has(camel)) continue;
           seen.add(camel);
-          lines.push(`      ${camel}: ${domainValueFromWire(field, 'fixture', modelMap)},`);
+          lines.push(`      ${camel}: ${domainValueFromWire(model, field, 'fixture', keepsWireFormat, modelMap)},`);
         }
         lines.push('    };');
         lines.push(`    const serialized = serialize${domainName}(model as any);`);
