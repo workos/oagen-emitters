@@ -1,6 +1,6 @@
 import type { Model, Field, TypeRef, Enum, EmitterContext } from '@workos/oagen';
 import { wireFieldName, fileName, resolveServiceDir, getDiscriminatedFixtureBranches } from './naming.js';
-import { conformExample, type ExampleConformer } from '../shared/fixture-examples.js';
+import { conformExample, isPlainObject, type ExampleConformer } from '../shared/fixture-examples.js';
 import { resolveResourceClassName, resolveResourceDir } from './resources.js';
 import {
   createServiceDirResolver,
@@ -315,10 +315,16 @@ function generateFieldValue(
  *  fields through `Date`, so a generated test asserting
  *  `deserialized.x.toISOString()` against the raw wire value only matches when
  *  the fixture is canonical ISO. Coerce date-time string examples accordingly,
- *  also each item of an array of timestamps (the serializer converts the
- *  items too); leave everything else untouched. */
+ *  also each item of an array of timestamps and each value of a map of them
+ *  (the serializer converts those too); leave everything else untouched. */
 function normalizeExample(example: unknown, type: TypeRef): unknown {
   if (type.kind === 'nullable') return normalizeExample(example, type.inner);
+  if (type.kind === 'map') {
+    if (!isPlainObject(example)) return example;
+    return Object.fromEntries(
+      Object.entries(example).map(([key, value]) => [key, normalizeExample(value, type.valueType)]),
+    );
+  }
   if (type.kind === 'array') {
     return Array.isArray(example) ? example.map((item) => normalizeExample(item, type.items)) : example;
   }

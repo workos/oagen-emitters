@@ -1349,7 +1349,7 @@ function buildFieldAssertions(
         // that the deserializer converts needs its domain form instead.
         let literal: string | null = JSON.stringify(example);
         if (needsNullGuard(field.type, ctx)) {
-          literal = convertedExampleLiteral(field.type, example, ctx, false, kept);
+          literal = convertedExampleLiteral(field.type, example, ctx, kept);
           // No assertion is better than a wrong one: the test cannot predict
           // a model inside `held`, or a value whose format does not agree
           // with its example. A top-level example keeps the raw comparison.
@@ -1412,8 +1412,8 @@ function buildFieldAssertions(
 /**
  * The domain value that the deserializer makes from the wire value `example`,
  * as a JS expression. It covers the values that the serializer converts item
- * by item (see `convertElements` in field-plan.ts): an array of timestamps or
- * remapped enums, and a map of remapped enums.
+ * by item (see `convertElements` in field-plan.ts): an array or a map of
+ * timestamps, big integers or remapped enums.
  *
  * `kept` is true when the field keeps the wire value of a big integer (see
  * `KeepsWireFormat`).
@@ -1425,29 +1425,27 @@ function convertedExampleLiteral(
   type: TypeRef,
   example: unknown,
   ctx: EmitterContext | undefined,
-  inMap = false,
   kept = false,
 ): string | null {
   switch (type.kind) {
     case 'nullable':
-      return example === null ? 'null' : convertedExampleLiteral(type.inner, example, ctx, inMap, kept);
+      return example === null ? 'null' : convertedExampleLiteral(type.inner, example, ctx, kept);
     case 'array': {
       if (!Array.isArray(example)) return null;
-      const items = example.map((item) => convertedExampleLiteral(type.items, item, ctx, inMap, kept));
+      const items = example.map((item) => convertedExampleLiteral(type.items, item, ctx, kept));
       return items.some((item) => item === null) ? null : `[${items.join(', ')}]`;
     }
     case 'map': {
       if (!isPlainObject(example)) return null;
       const entries = Object.entries(example).map(([key, value]) => {
-        const literal = convertedExampleLiteral(type.valueType, value, ctx, true, kept);
+        const literal = convertedExampleLiteral(type.valueType, value, ctx, kept);
         return literal === null ? null : `${tsStringLiteral(key)}: ${literal}`;
       });
       if (entries.some((entry) => entry === null)) return null;
       return entries.length > 0 ? `{ ${entries.join(', ')} }` : '{}';
     }
     case 'primitive':
-      // A map keeps its timestamps and big integers as wire values.
-      if (inMap || (type.format !== 'date-time' && type.format !== 'int64')) return JSON.stringify(example);
+      if (type.format !== 'date-time' && type.format !== 'int64') return JSON.stringify(example);
       if (type.format === 'date-time' && typeof example === 'string' && !Number.isNaN(Date.parse(example))) {
         return `new Date(${tsStringLiteral(new Date(example).toISOString())})`;
       }
@@ -1687,8 +1685,17 @@ function buildTestPayload(
   const requiredFields = fields.filter((f) => f.required);
   // Only use fields that we can generate deterministic values for (primitives, enums, and nested models)
   const keeps: KeepsWireFormat = (owner, field) => keepsWireFormat(ctx, owner, field);
-  const valueOf = (field: Field, wire: boolean): string | null =>
-    fixtureValueForType(field.type, field.name, model.name, modelMap, wire, keeps, keeps(model, field));
+  const valueOf = (field: Field, wire: boolean): string | null => {
+    const kept = keeps(model, field);
+    const type = field.type.kind === 'nullable' ? field.type.inner : field.type;
+    if (type.kind !== 'map')
+      return fixtureValueForType(field.type, field.name, model.name, modelMap, wire, keeps, kept);
+    // A map with a format conversion has one entry, as its fixture has. The
+    // serializer converts the value of that entry, so the test checks it.
+    if (!hasFormatConversion(type)) return null;
+    const value = fixtureValueForType(type.valueType, 'value', model.name, modelMap, wire, keeps, kept);
+    return value === null ? null : `{ key: ${value} }`;
+  };
   const usableRequired = requiredFields.filter((f) => valueOf(f, false) !== null);
 
   let chosenFields: typeof model.fields;
@@ -1809,10 +1816,11 @@ function domainValueFromWire(
   field: Field,
   fixtureVar: string,
   keeps: KeepsWireFormat,
+  ctx: EmitterContext | undefined,
   modelMap?: Map<string, Model>,
 ): string {
   const access = `${fixtureVar}.${wireFieldName(field.name)}`;
-  const expr = keeps(model, field) ? access : domainValueExpr(field.type, access, modelMap, new Set(), keeps);
+  const expr = keeps(model, field) ? access : domainValueExpr(field.type, access, modelMap, new Set(), keeps, ctx);
   if (expr === access) return access;
   // An optional field may be absent on the wire; guard so the inversion doesn't
   // run on `undefined` (the nullable case below guards explicit nulls).
@@ -1826,15 +1834,22 @@ function domainValueExpr(
   modelMap: Map<string, Model> | undefined,
   seen: Set<string>,
   keeps: KeepsWireFormat,
+  ctx: EmitterContext | undefined,
 ): string {
   if (type.kind === 'nullable') {
-    const inner = domainValueExpr(type.inner, access, modelMap, seen, keeps);
+    const inner = domainValueExpr(type.inner, access, modelMap, seen, keeps, ctx);
     return inner === access ? access : `${access} != null ? ${inner} : ${access}`;
+  }
+  if (type.kind === 'map') {
+    // The serializer converts each value of such a map, so the model needs
+    // the domain values. A map of another kind passes through.
+    if (!ctx || !needsNullGuard(type, ctx)) return access;
+    return mapValueDomainExpr(type, access, ctx) ?? access;
   }
   if (type.kind === 'primitive' && type.format === 'date-time') return `new Date(${access} as string)`;
   if (type.kind === 'primitive' && type.format === 'int64') return `BigInt(${access} as string | number)`;
   if (type.kind === 'array') {
-    const itemExpr = domainValueExpr(type.items, 'item', modelMap, seen, keeps);
+    const itemExpr = domainValueExpr(type.items, 'item', modelMap, seen, keeps, ctx);
     // Parenthesize the arrow body so an object-literal item (`{ ... }`) isn't
     // parsed as a block statement.
     return itemExpr === 'item' ? access : `(${access} as any[]).map((item) => (${itemExpr}))`;
@@ -1853,7 +1868,7 @@ function domainValueExpr(
       if (seenKeys.has(camel)) continue;
       seenKeys.add(camel);
       const fAccess = `${base}.${wireFieldName(f.name)}`;
-      let fExpr = keeps(model, f) ? fAccess : domainValueExpr(f.type, fAccess, modelMap, next, keeps);
+      let fExpr = keeps(model, f) ? fAccess : domainValueExpr(f.type, fAccess, modelMap, next, keeps, ctx);
       if (fExpr !== fAccess && !f.required) fExpr = `${fAccess} !== undefined ? ${fExpr} : undefined`;
       parts.push(`${camel}: ${fExpr}`);
     }
@@ -1870,8 +1885,8 @@ function domainValueExpr(
  * the round-trip inexact — fall back to a `toBeDefined()` smoke check there.
  *
  * A map makes it inexact too, when the serializer converts each value of the
- * map (a remapped enum or a variant dispatcher): the reconstruction passes a
- * map through.
+ * map and the test cannot predict that value (a variant dispatcher): the
+ * reconstruction then passes the map through.
  */
 function isReconstructableTree(
   ref: TypeRef,
@@ -1890,7 +1905,9 @@ function isReconstructableTree(
     const next = new Set(seen).add(ref.name);
     return model.fields.every((f) => isReconstructableField(model, f, modelMap, ctx, keeps, next));
   }
-  if (ref.kind === 'map') return !needsNullGuard(ref, ctx);
+  if (ref.kind === 'map') {
+    return !needsNullGuard(ref, ctx) || (ctx !== undefined && mapValueDomainExpr(ref, 'value', ctx) !== null);
+  }
   return ref.kind === 'primitive' || ref.kind === 'literal';
 }
 
@@ -1973,8 +1990,8 @@ function remappedEnumExpr(access: string, remap: Record<string, string>): string
 /**
  * The value that the deserializer makes from the value at `access` in a map,
  * as an expression that the generated test evaluates on its fixture (see
- * `convertElements` in field-plan.ts). In a map, a timestamp and a big
- * integer stay wire values, and a remapped enum becomes its domain value.
+ * `convertElements` in field-plan.ts). A timestamp becomes a `Date`, a big
+ * integer becomes a `bigint`, and a remapped enum becomes its domain value.
  *
  * Returns null when the test cannot predict the value: a model that holds a
  * variant dispatcher becomes the variant that its discriminator selects.
@@ -1982,6 +1999,9 @@ function remappedEnumExpr(access: string, remap: Record<string, string>): string
 function mapValueDomainExpr(type: TypeRef, access: string, ctx: EmitterContext): string | null {
   switch (type.kind) {
     case 'primitive':
+      if (type.format === 'date-time') return `new Date(${access})`;
+      if (type.format === 'int64') return `BigInt(${access})`;
+      return access;
     case 'literal':
       return access;
     case 'enum': {
@@ -2049,7 +2069,7 @@ function deserializeFieldAssertion(
       ? `    expect(deserialized.${camel}?.toISOString() ?? null).toEqual(fixture.${wire} ?? null);`
       : `    expect(deserialized.${camel}.toISOString()).toEqual(fixture.${wire});`;
   }
-  if (t.kind === 'map' && ctx && needsNullGuard(t, ctx)) {
+  if (t.kind === 'map' && ctx && needsNullGuard(t, ctx) && !keepsWireFormat) {
     // The deserializer converts each value of this map. The expected map has
     // the same conversion, because the fixture holds the wire values.
     const expected = mapValueDomainExpr(t, `fixture.${wire}`, ctx);
@@ -2313,7 +2333,7 @@ function generateSerializerTests(
           const camel = domainFieldName(field);
           if (seen.has(camel)) continue;
           seen.add(camel);
-          lines.push(`      ${camel}: ${domainValueFromWire(model, field, 'fixture', keeps, modelMap)},`);
+          lines.push(`      ${camel}: ${domainValueFromWire(model, field, 'fixture', keeps, ctx, modelMap)},`);
         }
         lines.push('    };');
         lines.push(`    const serialized = serialize${domainName}(model as any);`);
