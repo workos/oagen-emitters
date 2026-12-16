@@ -447,7 +447,7 @@ function pathParamTestValue(param: { type: TypeRef; name?: string } | undefined,
  *  (e.g. providerQueryParams) don't coerce to the literal text `[object Object]`.
  */
 function renderExampleLiteral(value: unknown): string {
-  if (typeof value === 'string') return `'${value}'`;
+  if (typeof value === 'string') return tsStringLiteral(value);
   if (Array.isArray(value)) {
     return `[${value.map(renderExampleLiteral).join(', ')}]`;
   }
@@ -562,12 +562,12 @@ function queryParamTestValue(
   if (enumValues?.length) {
     const valid =
       typeof param.example === 'string' && enumValues.includes(param.example) ? param.example : enumValues[0];
-    return typeof valid === 'string' ? `'${valid}'` : String(valid);
+    return typeof valid === 'string' ? tsStringLiteral(valid) : String(valid);
   }
   if (param.example !== undefined) {
     const isDateTime = param.type.kind === 'primitive' && param.type.format === 'date-time';
     if (isDateTime && optionFieldType !== 'string' && typeof param.example === 'string') {
-      return `new Date('${param.example}')`;
+      return `new Date(${tsStringLiteral(param.example)})`;
     }
     return renderExampleLiteral(param.example);
   }
@@ -586,7 +586,7 @@ function buildTestPathArgs(op: Operation): string {
   for (const v of templateVars) {
     if (!declaredNames.has(v)) allVars.push(v);
   }
-  return allVars.map((varName) => `'${pathParamTestValue(paramByName.get(varName), varName)}'`).join(', ');
+  return allVars.map((varName) => tsStringLiteral(pathParamTestValue(paramByName.get(varName), varName))).join(', ');
 }
 
 function renderPaginatedTest(
@@ -626,7 +626,7 @@ function renderPaginatedTest(
   lines.push("      expect(fetchMethod()).toBe('GET');");
   // Fix #12: Full URL path assertion instead of toContain()
   const expectedPath = buildExpectedPath(op);
-  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe('${expectedPath}');`);
+  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe(${tsStringLiteral(expectedPath)});`);
   if (op.queryParams.some((p) => p.name === 'order')) {
     lines.push("      expect(fetchSearchParams()).toHaveProperty('order');");
   } else {
@@ -683,7 +683,7 @@ function renderDeleteTest(
   lines.push("      expect(fetchMethod()).toBe('DELETE');");
   // Fix #12: Full URL path assertion instead of toContain()
   const expectedPathDel = buildExpectedPath(op);
-  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe('${expectedPathDel}');`);
+  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe(${tsStringLiteral(expectedPathDel)});`);
   if (plan.hasBody) {
     if (payload) {
       lines.push(`      expect(fetchBody()).toEqual(expect.objectContaining(${payload.snakeCaseObj}));`);
@@ -736,7 +736,7 @@ function renderBodyTest(
 
   // Fix #12: Full URL path assertion instead of toContain()
   const expectedPath = buildExpectedPath(op);
-  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe('${expectedPath}');`);
+  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe(${tsStringLiteral(expectedPath)});`);
 
   // Fix #10: Assert serialized wire format of request body
   if (payload) {
@@ -807,7 +807,7 @@ function renderGetTest(
   lines.push(`      expect(fetchMethod()).toBe('${op.httpMethod.toUpperCase()}');`);
   // Fix #12: Full URL path assertion instead of toContain()
   const expectedPathGet = buildExpectedPath(op);
-  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe('${expectedPathGet}');`);
+  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe(${tsStringLiteral(expectedPathGet)});`);
   if (isArrayResponse) {
     lines.push('      expect(Array.isArray(result)).toBe(true);');
   }
@@ -873,7 +873,7 @@ function renderVoidTest(
   lines.push(`      expect(fetchMethod()).toBe('${op.httpMethod.toUpperCase()}');`);
   // Fix #12: Full URL path assertion instead of toContain()
   const expectedPathVoid = buildExpectedPath(op);
-  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe('${expectedPathVoid}');`);
+  lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe(${tsStringLiteral(expectedPathVoid)});`);
   if (plan.hasBody && payload) {
     lines.push(`      expect(fetchBody()).toEqual(expect.objectContaining(${payload.snakeCaseObj}));`);
   }
@@ -1021,11 +1021,11 @@ function renderUnionBranchTests(
     const fixture = buildBranchFixture(model, branch, modelMap, enumMap);
     const valueLiteral =
       typeof branch.discriminatorValue === 'string'
-        ? `'${branch.discriminatorValue}'`
+        ? tsStringLiteral(branch.discriminatorValue)
         : String(branch.discriminatorValue);
     lines.push('');
     lines.push(
-      `    it('returns the ${branch.discriminatorDomain}=${branch.discriminatorValue} response variant', async () => {`,
+      `    it(${tsStringLiteral(`returns the ${branch.discriminatorDomain}=${branch.discriminatorValue} response variant`)}, async () => {`,
     );
     lines.push(`      fetchOnce(${JSON.stringify(fixture)});`);
     lines.push('');
@@ -1347,11 +1347,13 @@ function buildFieldAssertions(
         }
         assertions.push(`expect(${accessor}.${domainField}).toEqual(${literal});`);
       } else {
+        // A spec string can hold a quote, a backslash or a newline, so each
+        // one goes through `tsStringLiteral`.
         const exampleLiteral =
           isDateTime && typeof example === 'string'
-            ? `'${new Date(example).toISOString()}'`
+            ? tsStringLiteral(new Date(example).toISOString())
             : typeof example === 'string'
-              ? `'${toDomain(example)}'`
+              ? tsStringLiteral(toDomain(example))
               : String(example);
         assertions.push(`expect(${fieldAccessor}).toBe(${exampleLiteral});`);
       }
@@ -1361,7 +1363,8 @@ function buildFieldAssertions(
     if (value === null) continue;
     // Remap the wire enum literal (e.g. `'linked'`) to its domain value when
     // the field has no example and falls back to a generated fixture value.
-    const remapped = enumRemap ? value.replace(/^'(.+)'$/, (_m, v) => `'${toDomain(v)}'`) : value;
+    const first = field.type.kind === 'enum' ? field.type.values?.[0] : undefined;
+    const remapped = enumRemap && typeof first === 'string' ? tsStringLiteral(toDomain(first)) : value;
     assertions.push(`expect(${fieldAccessor}).toBe(${remapped});`);
   }
 
@@ -1516,12 +1519,12 @@ function fixtureValueForType(
     case 'primitive':
       return fixtureValueForPrimitive(ref.type, ref.format, name, modelName, wire);
     case 'literal':
-      return typeof ref.value === 'string' ? `'${ref.value}'` : String(ref.value);
+      return typeof ref.value === 'string' ? tsStringLiteral(ref.value) : String(ref.value);
     case 'enum':
       // Use the first enum value as a realistic fixture value
       if (ref.values?.length) {
         const first = ref.values[0];
-        return typeof first === 'string' ? `'${first}'` : String(first);
+        return typeof first === 'string' ? tsStringLiteral(first) : String(first);
       }
       return null;
     case 'array': {
@@ -1565,13 +1568,13 @@ function fixtureValueForPrimitive(
       if (format === 'uuid') return "'00000000-0000-0000-0000-000000000000'";
       if (name === 'id') {
         const prefix = ID_PREFIXES[modelName] ?? '';
-        return `'${prefix}01234'`;
+        return tsStringLiteral(`${prefix}01234`);
       }
-      if (name.includes('id')) return `'${wireFieldName(name)}_01234'`;
+      if (name.includes('id')) return tsStringLiteral(`${wireFieldName(name)}_01234`);
       if (name.includes('email')) return "'test@example.com'";
       if (name.includes('url') || name.includes('uri')) return "'https://example.com'";
       if (name.includes('name')) return "'Test'";
-      return `'test_${wireFieldName(name)}'`;
+      return tsStringLiteral(`test_${wireFieldName(name)}`);
     case 'integer':
       return '1';
     case 'number':
@@ -1873,7 +1876,7 @@ function deserializeFieldAssertion(field: Field, ctx: EmitterContext | undefined
     // as the mapped domain enum (single domain type), so comparing it directly
     // to a raw wire literal like `'linked'` would trip TS2367 (no overlap).
     const mapped = Object.entries(enumRemap).reduceRight(
-      (els, [w, d]) => `String(fixture.${wire}) === '${w}' ? '${d}' : ${els}`,
+      (els, [w, d]) => `String(fixture.${wire}) === ${tsStringLiteral(w)} ? ${tsStringLiteral(d)} : ${els}`,
       `fixture.${wire}`,
     );
     return mayBeAbsent

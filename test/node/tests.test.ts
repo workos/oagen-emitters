@@ -528,6 +528,77 @@ describe('node test generation ownership', () => {
     }
   });
 
+  it('escapes each spec string that it writes into the test file', () => {
+    // A quote, a backslash or a newline in a spec value must not end the
+    // string literal or change the value that the test expects.
+    const string = { kind: 'primitive' as const, type: 'string' as const };
+    const hard = 'O\'Reilly \\ "x"\nnext';
+    const authorModel: Model = {
+      name: 'Author',
+      fields: [
+        { name: 'name', type: string, required: true, example: hard },
+        { name: 'publisher', type: { kind: 'model', name: 'Publisher' }, required: true, example: { label: hard } },
+        { name: 'kind', type: { kind: 'literal', value: "writer's" }, required: true },
+        { name: 'genre', type: { kind: 'enum', name: 'Genre', values: ["children's"] }, required: true },
+      ],
+    };
+    const publisherModel: Model = { name: 'Publisher', fields: [{ name: 'label', type: string, required: true }] };
+    const authorSpec: ApiSpec = {
+      ...spec,
+      models: [authorModel, publisherModel],
+      enums: [{ name: 'Genre', values: [{ name: 'CHILDRENS', value: "children's" }] }],
+      services: [
+        {
+          name: 'Authors',
+          operations: [
+            {
+              name: 'showAuthor',
+              httpMethod: 'get',
+              path: '/authors/{id}',
+              pathParams: [{ name: 'id', type: string, required: true }],
+              queryParams: [{ name: 'alias', type: string, required: true, example: hard }],
+              headerParams: [],
+              response: { kind: 'model', name: 'Author' },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+          ],
+        },
+      ],
+    };
+    const tmpRoot = createTrackedSdkRoot();
+    try {
+      fs.mkdirSync(path.join(tmpRoot, 'src', 'authors', 'fixtures'), { recursive: true });
+      gitQuiet(tmpRoot, 'add', 'src');
+
+      const result = nodeEmitter.generateTests!(authorSpec, {
+        ...ctx,
+        spec: authorSpec,
+        outputDir: tmpRoot,
+        emitterOptions: { ownedServices: ['Authors'], regenerateOwnedTests: true },
+      } as EmitterContext);
+      const fixture = JSON.parse(result.find((f) => f.path === 'src/authors/fixtures/author.json')!.content);
+      const content = result.find((f) => f.path === 'src/authors/authors.spec.ts')!.content;
+
+      // Each expected literal is valid source, and it has the value that the fixture holds.
+      const expected = (accessor: string): unknown => {
+        const line = content.split('\n').find((candidate) => candidate.includes(`expect(${accessor}).toBe(`));
+        expect(line, accessor).toBeDefined();
+        const literal = line!.trim().slice(`expect(${accessor}).toBe(`.length, -');'.length);
+        return new Function(`return ${literal};`)();
+      };
+      expect(expected('result.name')).toBe(hard);
+      expect(expected('result.name')).toBe(fixture.name);
+      expect(expected('result.publisher.label')).toBe(fixture.publisher.label);
+      expect(expected('result.kind')).toBe(fixture.kind);
+      expect(expected('result.genre')).toBe(fixture.genre);
+      // The request side: the example of the query parameter.
+      expect(content).toContain(String.raw`alias: 'O\'Reilly \\ "x"\nnext'`);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it('emits Idempotency-Key header coverage for idempotent POSTs', () => {
     // The happy-path body test never inspects request headers, so a regression
     // that stopped forwarding/auto-generating the key would go unnoticed. An
