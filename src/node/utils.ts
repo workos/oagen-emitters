@@ -222,9 +222,16 @@ export function createServiceDirResolver(
   // Override modelToService for any IR model that has a baseline sourceFile.
   // We invent a synthetic IR-service key that maps directly to the baseline
   // directory via serviceNameMap so resolveDir returns the correct dir.
-  for (const [modelName] of modelToService) {
+  for (const [modelName, service] of modelToService) {
     const dir = baselineDirByModel.get(modelName);
     if (!dir) continue;
+    // Independently migrated services can both supply the same model.
+    // The extractor sees one declaration, which can change between builds.
+    // Prefer an explicit placement hint when its file already exists.
+    if (ctx.modelHints?.[modelName] === service) {
+      const hintedDir = resolveServiceDir(serviceNameMap.get(service) ?? service);
+      if (liveSurfaceHasFile(`src/${hintedDir}/interfaces/${fileName(modelName)}.interface.ts`)) continue;
+    }
     const synthetic = `__baseline_dir__:${dir}`;
     modelToService.set(modelName, synthetic);
     if (!serviceNameMap.has(synthetic)) {

@@ -93,7 +93,7 @@ import {
   ENCODE_PATH_PARAMETER_SOURCE,
 } from './path-expression.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
-import { isNodeOwnedService, operationOverrideFor, planOperationFor } from './options.js';
+import { isNodeOwnedService, nodeOptions, operationOverrideFor, planOperationFor } from './options.js';
 import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 
 /**
@@ -613,18 +613,36 @@ function generateOptionsInterfaces(service: Service, ctx: EmitterContext, specEn
     method: resolveMethodName(op, service, ctx),
   }));
 
+  const ignored = ignoredResourceMethodNames(
+    ctx,
+    `src/${serviceDir}/${fileName(resolveResourceClassName(service, ctx))}.ts`,
+  );
   for (const { op, plan, method } of plans) {
+    if (ignored.has(method)) continue;
     const resolvedOp = lookupResolved(op, resolvedLookup);
     const baselineMethod = baselineMethodFor(service, method, ctx);
     const optionInfo = optionsObjectInfo(service, method, op, plan, ctx, baselineMethod, resolvedOp);
-    if (!optionInfo?.generated) continue;
+    if (!optionInfo) continue;
+    // Generated list filters can gain query parameters after the first run.
+    // Keep hand-written and shared option types authoritative.
+    const optionsPath = `src/${serviceDir}/interfaces/${fileName(optionInfo.type)}.interface.ts`;
+    const refreshFilters =
+      plan.isPaginated &&
+      !plan.hasBody &&
+      op.pathParams.length === 0 &&
+      baselineTypeSourceFile(ctx, optionInfo.type) === optionsPath &&
+      liveSurfaceHasAutogenFile(optionsPath) &&
+      visibleQueryParamsForOptions(op, plan, resolvedOp).some(
+        (param) => !ctx.apiSurface?.interfaces?.[optionInfo.type]?.fields?.[fieldName(param.name)],
+      );
+    if (!optionInfo.generated && !refreshFilters) continue;
     // A baseline type of the same name normally means "hand-owned / preserved —
     // do not regenerate" (guards the alias-feedback loop). But when the op has
     // path params, the modernized resource folds them INTO the options object
     // (`const { organizationId, ...payload } = options`), so a body-only
     // baseline interface (from a legacy `(pathParam, options)` signature) is
     // definitionally incompatible. Regenerate it to include the path params.
-    if (op.pathParams.length === 0 && baselineTypeSourceFile(ctx, optionInfo.type)) continue;
+    if (!refreshFilters && op.pathParams.length === 0 && baselineTypeSourceFile(ctx, optionInfo.type)) continue;
 
     const optionsName = optionInfo.type;
     const optionFileStem = `${fileName(optionsName)}.interface`;
@@ -1371,7 +1389,11 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
           for (const param of extraParams) {
             const camel = fieldName(param.name);
             const snake = wireFieldName(param.name);
-            lines.push(`  if (options.${camel} !== undefined) wire.${snake} = options.${camel};`);
+            const value =
+              param.type.kind === 'array' && param.explode === false
+                ? `options.${camel}.join(',')`
+                : `options.${camel}`;
+            lines.push(`  if (options.${camel} !== undefined) wire.${snake} = ${value};`);
           }
           lines.push('  return wire as PaginationOptions;');
           lines.push('};');
@@ -1744,6 +1766,7 @@ function renderMethod(
     // matches the actual TypeScript signature (the overlay may use a
     // different model name than the OpenAPI schema).
     const documentedReturnType =
+      operationOverrideFor(ctx, op)?.returnType ??
       preferredBaselineReturnType(ctx, baselineClassMethod?.returnType) ??
       preferredBaselineReturnType(ctx, overlayMethod?.returnType);
     if (documentedReturnType) {
@@ -1763,7 +1786,8 @@ function renderMethod(
       docParts.push(`@returns {Promise<AutoPaginatable<${itemTypeName}>>}`);
     } else if (responseModel) {
       const returnTypeDoc = plan.isArrayResponse ? `${responseModel}[]` : responseModel;
-      docParts.push(`@returns {Promise<${returnTypeDoc}>}`);
+      const nullable = plan.hasBody && op.successResponses?.some((r) => r.statusCode === 204);
+      docParts.push(`@returns {Promise<${returnTypeDoc}${nullable ? ' | null' : ''}>}`);
     } else {
       docParts.push('@returns {Promise<void>}');
     }
@@ -1875,7 +1899,9 @@ function renderMethod(
 
 /** Whether the resolved SDK behavior asks for auto-generated idempotency keys on POSTs. */
 function autoGeneratesIdempotencyKey(ctx: EmitterContext): boolean {
-  return ctx.spec.sdk?.idempotency?.autoGenerateForPost ?? false;
+  return (
+    !nodeOptions(ctx).transportGeneratesIdempotencyKeys && (ctx.spec.sdk?.idempotency?.autoGenerateForPost ?? false)
+  );
 }
 
 /**
@@ -1975,7 +2001,10 @@ function renderOptionsObjectMethod(
     lines.push(`        this.workos,`);
     lines.push(`        ${pathStr},`);
     lines.push(`        deserialize${itemType},`);
+    // The HTTP helper otherwise adds order=desc even to cursor-only lists.
+    const omitOrder = !op.queryParams.some((p) => p.name === 'order');
     lines.push(`        ${listOptionsExpr},`);
+    if (omitOrder) lines.push(`        { query: ${listOptionsExpr} },`);
     lines.push(`      ),`);
     lines.push(`      (params) =>`);
     lines.push(`        fetchAndDeserialize<${wireType}, ${itemType}>(`);
@@ -1983,6 +2012,7 @@ function renderOptionsObjectMethod(
     lines.push(`          ${pathStr},`);
     lines.push(`          deserialize${itemType},`);
     lines.push(`          params,`);
+    if (omitOrder) lines.push(`          { query: params },`);
     lines.push(`        ),`);
     lines.push(`      ${listOptionsExpr},`);
     lines.push(`    );`);
@@ -2044,7 +2074,8 @@ function renderOptionsObjectMethod(
     }
 
     const returnType = plan.isArrayResponse ? `${responseModel}[]` : responseModel;
-    const methodReturnType = override?.returnType ?? `Promise<${returnType}>`;
+    const canBeEmpty = op.successResponses?.some((r) => r.statusCode === 204);
+    const methodReturnType = override?.returnType ?? `Promise<${returnType}${canBeEmpty ? ' | null' : ''}>`;
     const wireType = plan.isArrayResponse ? `${wireInterfaceName(responseModel)}[]` : wireInterfaceName(responseModel);
     const returnExpr = plan.isArrayResponse
       ? `data.map(deserialize${responseModel})`
@@ -2059,6 +2090,7 @@ function renderOptionsObjectMethod(
     lines.push(`      ${pathStr},`);
     lines.push(`      ${bodyExpr}${queryOptionsArg},`);
     lines.push('    );');
+    if (canBeEmpty) lines.push('    if (data == null) return null;');
     if (override?.returnExpression) {
       lines.push(`    const result = ${returnExpr};`);
       lines.push(`    return ${override.returnExpression};`);

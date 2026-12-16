@@ -65,6 +65,41 @@ function createTrackedSdkRoot(withHandTests = false): string {
 }
 
 describe('node test generation ownership', () => {
+  it('keeps array filters as arrays when the SDK exposes their enum type', () => {
+    const root = createTrackedSdkRoot();
+    try {
+      const groupSpec = structuredClone(spec);
+      groupSpec.services[0].operations[0].queryParams = [
+        {
+          name: 'registration_types',
+          required: false,
+          explode: false,
+          type: {
+            kind: 'array',
+            items: { kind: 'enum', name: 'RegistrationType', values: ['dynamic', 'authenticated'] },
+          },
+          example: ['authenticated'],
+        },
+      ];
+      const files = nodeEmitter.generateTests!(groupSpec, {
+        ...ctx,
+        spec: groupSpec,
+        outputDir: root,
+        apiSurface: {
+          interfaces: {
+            GetGroupOptions: { fields: { registrationTypes: { type: 'RegistrationType[]', optional: true } } },
+          },
+        },
+        emitterOptions: { ownedServices: ['Groups'], regenerateOwnedTests: true },
+      } as unknown as EmitterContext);
+      expect(files.find((f) => f.path.endsWith('/groups.spec.ts'))!.content).toContain(
+        "registrationTypes: ['authenticated']",
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('regenerates tests and fixtures for owned services', () => {
     const tmpRoot = createTrackedSdkRoot();
     try {
@@ -416,6 +451,19 @@ describe('node test generation ownership', () => {
       );
       // defaultSdkBehavior enables autoGenerateForPost, so the auto-gen path is asserted too.
       expect(content).toContain('expect.stringMatching(/^workos-node-/)');
+      const transportTests = nodeEmitter.generateTests!(createSpec, {
+        ...ctx,
+        spec: createSpec,
+        outputDir: tmpRoot,
+        emitterOptions: {
+          ownedServices: ['Groups'],
+          regenerateOwnedTests: true,
+          transportGeneratesIdempotencyKeys: true,
+        },
+      } as EmitterContext);
+      expect(transportTests.find((f) => f.path === 'src/groups/groups.spec.ts')!.content).toContain(
+        'expect.stringMatching(/^retry-/)',
+      );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -446,6 +494,11 @@ describe('serializer.spec assertions are meaningful (not toBeDefined smoke tests
     name: 'CreateThing',
     fields: [
       { name: 'name', type: { kind: 'primitive', type: 'string' }, required: true },
+      {
+        name: 'expires_at',
+        type: { kind: 'nullable', inner: { kind: 'primitive', type: 'string', format: 'date-time' } },
+        required: false,
+      },
       { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: true },
     ],
   };
@@ -485,7 +538,7 @@ describe('serializer.spec assertions are meaningful (not toBeDefined smoke tests
     // Hand-owned fixtures on disk drive serializer-test generation.
     fs.writeFileSync(
       path.join(tmpRoot, 'src', 'things', 'fixtures', 'create-thing.json'),
-      JSON.stringify({ name: 'Acme', organization_id: 'org_123' }, null, 2),
+      JSON.stringify({ name: 'Acme', organization_id: 'org_123', expires_at: null }, null, 2),
     );
     fs.writeFileSync(
       path.join(tmpRoot, 'src', 'things', 'fixtures', 'thing.json'),
@@ -519,6 +572,9 @@ describe('serializer.spec assertions are meaningful (not toBeDefined smoke tests
     try {
       // Builds the domain model from the wire fixture (snake → camel)…
       expect(content).toContain('organizationId: fixture.organization_id');
+      expect(content).toContain(
+        'fixture.expires_at !== undefined ? fixture.expires_at != null ? new Date(fixture.expires_at as string) : fixture.expires_at : undefined',
+      );
       // …and asserts the serialized output matches the wire fixture.
       expect(content).toContain('expect(serialized).toEqual(expect.objectContaining(fixture));');
       // The old bug: snake_case wire fixture passed straight in + a vacuous assertion.

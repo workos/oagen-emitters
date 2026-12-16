@@ -576,7 +576,8 @@ const RELATIVE_FROM_STMT_RE =
 
 const EXPORTED_DECL_RE =
   /^export\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:interface|class|enum|function|const|let|var|type)\s+([A-Za-z_$][\w$]*)/gm;
-const EXPORTED_CLAUSE_RE = /^export\s+(?:type\s+)?\{([^}]*)\}/gm;
+// A re-export is not the declaration to relocate an unresolved import to.
+const EXPORTED_CLAUSE_RE = /^export\s+(?:type\s+)?\{([^}]*)\}(?!\s+from\b)/gm;
 
 /** Repo-relative paths a relative import specifier may resolve to. */
 function importTargetCandidates(fromPath: string, spec: string): string[] {
@@ -666,7 +667,23 @@ export function enforceEmittedImportInvariant(
       outLines.push(...repaired.lines);
       if (repaired.warning) warnings.push(repaired.warning);
     }
-    if (changed) f.content = outLines.join('\n');
+    if (changed) {
+      // Several legacy names can be declared in the same file. Once their
+      // missing re-exports have been relocated, export that module only once.
+      const stars = new Set(outLines.filter((line) => line.startsWith('export * from ')));
+      const seen = new Set<string>();
+      f.content = outLines
+        .filter((line) => {
+          if (stars.has(line)) {
+            if (seen.has(line)) return false;
+            seen.add(line);
+            return true;
+          }
+          const named = line.match(/^export (?:type )?\{[^}]+\} (from .+;)$/);
+          return !named || line.includes(' as ') || !stars.has(`export * ${named[1]}`);
+        })
+        .join('\n');
+    }
   }
 
   for (const w of warnings) console.warn(w);
@@ -827,57 +844,6 @@ function enrichModelsForNode(models: Model[], lossy: LossyDiscriminatedBases): M
   return markVariantDispatchers(flattenDiscriminatedUnionFields(restored), lossy);
 }
 
-/**
- * Add each discriminated-union serializer's `export *` line to the matching
- * `src/<dir>/serializers/index.ts` barrel. The barrel is built inside
- * `generateModelsAndSerializers` before `generateDiscriminatedFiles` runs, and
- * its on-disk rescan deliberately skips auto-generated files in owned dirs, so
- * the union serializer (e.g. `deserializeDataIntegrationAccessTokenResponse`)
- * would otherwise never be re-exported from the barrel. Mutates `standardFiles`.
- */
-function mergeDiscriminatedSerializersIntoBarrels(standardFiles: GeneratedFile[], discFiles: GeneratedFile[]): void {
-  const serializerRe = /^src\/([^/]+)\/serializers\/(.+)\.serializer\.ts$/;
-  const stemsByDir = new Map<string, Set<string>>();
-  for (const f of discFiles) {
-    const m = f.path.match(serializerRe);
-    if (!m) continue;
-    const [, dir, stem] = m;
-    (stemsByDir.get(dir) ?? stemsByDir.set(dir, new Set()).get(dir)!).add(stem);
-  }
-  if (stemsByDir.size === 0) return;
-
-  const barrelByDir = new Map<string, GeneratedFile>();
-  for (const f of standardFiles) {
-    const m = f.path.match(/^src\/([^/]+)\/serializers\/index\.ts$/);
-    if (m) barrelByDir.set(m[1], f);
-  }
-
-  const stemRe = /^export \* from '\.\/(.+)\.serializer';$/;
-  for (const [dir, discStems] of stemsByDir) {
-    const existing = barrelByDir.get(dir);
-    // Merge by stem and sort by stem, matching the barrel builder in
-    // `generateSerializers` (models.ts), so adding a discriminated serializer
-    // doesn't reorder the rest and regeneration stays idempotent.
-    const stems = new Set<string>(discStems);
-    if (existing) {
-      for (const line of existing.content.split('\n')) {
-        const m = line.match(stemRe);
-        if (m) stems.add(m[1]);
-      }
-    }
-    const content =
-      [...stems]
-        .sort()
-        .map((stem) => `export * from './${stem}.serializer';`)
-        .join('\n') + '\n';
-    if (existing) {
-      existing.content = content;
-    } else {
-      standardFiles.push({ path: `src/${dir}/serializers/index.ts`, content, overwriteExisting: true });
-    }
-  }
-}
-
 export const nodeEmitter: Emitter = {
   language: 'node',
 
@@ -897,6 +863,9 @@ export const nodeEmitter: Emitter = {
     // has variant interfaces of its own, which do not reach the models that
     // only a variant refers to. Thus it gets no plan for a lossy base.
     for (const name of lossy.keys()) discPlans.delete(name);
+    // The standard pipeline honors handOwnedTypes. Discriminated models
+    // need the same policy so their companion serializers survive as well.
+    for (const name of nodeOptions(nodeCtx).handOwnedTypes ?? []) discPlans.delete(name);
     const discriminatedNames = new Set(discPlans.keys());
     (nodeCtx as { _discriminatedModelNames?: Set<string> })._discriminatedModelNames = discriminatedNames;
     // A variant dispatcher keeps its IR name too: the structural matcher must
@@ -909,12 +878,10 @@ export const nodeEmitter: Emitter = {
     // The test pass needs every branch (not just the first) to emit a test per
     // union arm; share it via the same module-global channel.
     setDiscriminatedTestBranches(discriminatedTestBranches(discPlans));
-    const standardFiles = generateModelsAndSerializers(enriched, nodeCtx);
     const discFiles = generateDiscriminatedFiles(discPlans, nodeCtx);
-    // `generateModelsAndSerializers` builds the per-directory `serializers`
-    // barrel from the files IT produced, so the separately-generated
-    // discriminated-union serializers are missing from it. Splice them in.
-    mergeDiscriminatedSerializersIntoBarrels(standardFiles, discFiles);
+    // Build barrels once so even directories with only union serializers
+    // retain their hand-owned exports.
+    const standardFiles = generateModelsAndSerializers(enriched, nodeCtx, discFiles);
     return applyLiveSurface([...standardFiles, ...discFiles], nodeCtx, surface);
   },
 

@@ -1,7 +1,12 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { EmitterContext, ApiSpec, Model, GeneratedFile } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
-import { planDeserializeField } from '../../src/node/field-plan.js';
+import {
+  deserializeExpression,
+  serializeExpression,
+  needsNullGuard,
+  planDeserializeField,
+} from '../../src/node/field-plan.js';
 import { generateModels, generateSerializers } from '../../src/node/models.js';
 import { nodeEmitter, enforceEmittedImportInvariant } from '../../src/node/index.js';
 import { buildLiveSurface, emptyLiveSurface, setActiveLiveSurface } from '../../src/node/live-surface.js';
@@ -27,6 +32,25 @@ const ctx: EmitterContext = {
   namespacePascal: 'WorkOS',
   spec: emptySpec,
 };
+
+describe('arrays of formatted primitives', () => {
+  const dates = { kind: 'array', items: { kind: 'primitive', type: 'string', format: 'date-time' } } as const;
+
+  it('converts every rotation timestamp in both directions', () => {
+    expect(deserializeExpression(dates, 'wire', ctx)).toBe('wire.map((item) => new Date(item))');
+    expect(serializeExpression(dates, 'value', ctx)).toBe('value.map((item) => item.toISOString())');
+    expect(needsNullGuard(dates, ctx)).toBe(true);
+    expect(deserializeExpression({ kind: 'nullable', inner: dates }, 'wire', ctx)).toBe(
+      'wire != null ? wire.map((item) => new Date(item)) : null',
+    );
+  });
+
+  it('leaves arrays of unformatted strings alone', () => {
+    const strings = { kind: 'array', items: { kind: 'primitive', type: 'string' } } as const;
+    expect(needsNullGuard(strings, ctx)).toBe(false);
+    expect(deserializeExpression(strings, 'wire', ctx)).toBe('wire');
+  });
+});
 
 function makeSpec(models: Model[], services?: any[]): ApiSpec {
   return {
@@ -984,6 +1008,28 @@ describe('generateSerializers', () => {
     }
   });
 
+  it('retains SDK serializers alongside union-only output in an owned directory', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-union-barrel-'));
+    try {
+      const dir = path.join(root, 'src', 'pipes', 'serializers');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'legacy.serializer.ts'), 'export const deserializeLegacy = () => ({});');
+      const localCtx = {
+        ...ctx,
+        outputDir: root,
+        emitterOptions: { ownedServices: ['Pipes'], handOwnedTypes: ['Legacy'] },
+      };
+      const files = generateSerializers([{ name: 'Other', fields: [] }], localCtx, undefined, [
+        { path: 'src/pipes/serializers/token.serializer.ts', content: '' },
+      ]);
+      const barrel = files.find((f) => f.path === 'src/pipes/serializers/index.ts')!;
+      expect(barrel.content).toContain("export * from './legacy.serializer';");
+      expect(barrel.content).toContain("export * from './token.serializer';");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('emits a serializers/index.ts barrel listing every emitted serializer', () => {
     const models: Model[] = [
       {
@@ -1317,6 +1363,27 @@ describe('enforceEmittedImportInvariant', () => {
     expect(barrel.content).toContain("export * from '../../common/interfaces/generate-link-intent.interface';");
   });
 
+  it('merges relocated exports without dropping aliases', () => {
+    const surface = emptyLiveSurface();
+    const filePath = 'src/agents/interfaces/agent.interface.ts';
+    surface.files.add(filePath);
+    surface.interfaces.set('Registration', { filePath, fields: new Set() });
+    const barrel: GeneratedFile = {
+      path: 'src/agents/interfaces/index.ts',
+      content: [
+        "export * from './agent.interface';",
+        "export * from './registration.interface';",
+        "export type { Registration } from './agent.interface';",
+        "export type { Registration as LegacyRegistration } from './agent.interface';",
+      ].join('\n'),
+    };
+    expect(enforceEmittedImportInvariant([barrel], new Set([barrel.path]), surface)).toEqual([]);
+    expect(barrel.content.split('\n')).toEqual([
+      "export * from './agent.interface';",
+      "export type { Registration as LegacyRegistration } from './agent.interface';",
+    ]);
+  });
+
   it('drops barrel exports whose target exists nowhere, with a warning', () => {
     // Real instance: the MultiFactorAuth barrel exported
     // `./authentication-challenge.interface` — never emitted, not on disk.
@@ -1574,6 +1641,26 @@ describe('remapped enum wire companion', () => {
     expect(iface!.content).toContain(
       "import type { DirectoryState, DirectoryStateResponse } from './directory-state.interface';",
     );
+  });
+
+  it('converts remapped enums in request fields, arrays and maps', () => {
+    const state = directoryModel.fields[1].type;
+    const states = { kind: 'array', items: state } as const;
+    const lookup = { kind: 'map', valueType: state } as const;
+    expect(serializeExpression(state, 'state', remapCtx)).toBe('serializeDirectoryState(state)');
+    expect(deserializeExpression(states, 'wire', remapCtx)).toContain('deserializeDirectoryState(item)');
+    expect(serializeExpression(states, 'states', remapCtx)).toContain('serializeDirectoryState(item)');
+    expect(deserializeExpression(lookup, 'wire', remapCtx)).toContain('deserializeDirectoryState(value)');
+    expect(serializeExpression(lookup, 'states', remapCtx)).toContain('serializeDirectoryState(value)');
+    const requestSpec = structuredClone(directorySpec);
+    const op = requestSpec.services[0].operations[0];
+    op.httpMethod = 'post';
+    op.requestBody = { kind: 'model', name: 'Directory' };
+    const result = withRemapNames(() => generateSerializers([directoryModel], { ...remapCtx, spec: requestSpec }));
+    const serializer = result.find((f) => f.path.endsWith('/directory.serializer.ts'))!.content;
+    expect(serializer).toContain('const serializeDirectoryState = (value: DirectoryState): DirectoryStateResponse');
+    expect(serializer).toContain("if (value === 'active') {");
+    expect(serializer).toContain("return 'linked';");
   });
 
   it('types the serializer mapper param as the wire companion and imports it', () => {

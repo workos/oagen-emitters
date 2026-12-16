@@ -260,6 +260,11 @@ function generateServiceBarrels(spec: ApiSpec, ctx: EmitterContext): GeneratedFi
   // generation so every barrel entry has a corresponding generated file.
   const barrelReachable =
     generatedResourceInterfaceModelNames(spec.models, ctx) ?? computeNonEventReachable(spec.services, spec.models);
+  // A public domain model (e.g. CredentialsResponse) takes precedence
+  // over the generated wire companion of a different model (Credentials).
+  const domainNames = new Set(
+    spec.models.filter((m) => barrelReachable.has(m.name)).map((m) => resolveInterfaceName(m.name, ctx)),
+  );
   for (const model of spec.models) {
     if (isListMetadataModel(model) || isListWrapperModel(model)) continue;
     if (!barrelReachable.has(model.name)) continue;
@@ -286,6 +291,11 @@ function generateServiceBarrels(spec: ApiSpec, ctx: EmitterContext): GeneratedFi
     }
 
     symbols.add(domainName);
+    if (wireName !== domainName && domainNames.has(wireName)) {
+      globalExistingSymbols.add(domainName);
+      dirExports.get(dirName)!.push(`export type { ${domainName} } from './${fileName(model.name)}.interface';`);
+      continue;
+    }
     symbols.add(wireName);
     // Also track in the global set so subsequent models in other directories
     // don't re-export the same symbol (intra-generation cross-directory dedup).
@@ -508,6 +518,19 @@ function generateServiceBarrels(spec: ApiSpec, ctx: EmitterContext): GeneratedFi
           const exported: Array<{ name: string; isType: boolean }> = [];
           for (const m of content.matchAll(/export\s+(interface|type|enum|class|const|function)\s+(\w+)/g)) {
             exported.push({ name: m[2], isType: m[1] === 'interface' || m[1] === 'type' });
+          }
+          // Some protected files only re-export an existing type under
+          // its previous public name. Keep those names in the service barrel.
+          if (content.includes('@oagen-ignore-file')) {
+            for (const block of content.matchAll(/export\s+type\s*\{([^}]+)\}\s*from/g)) {
+              for (const item of block[1].split(',')) {
+                const name = item
+                  .trim()
+                  .split(/\s+as\s+/)
+                  .pop();
+                if (name) exported.push({ name, isType: true });
+              }
+            }
           }
           const fresh = exported.filter((e) => !globalExistingSymbols.has(e.name));
           // Fully redundant — every symbol is already exported elsewhere.

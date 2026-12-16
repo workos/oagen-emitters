@@ -137,6 +137,29 @@ describe('createServiceDirResolver owned-service dependency reassignment', () =>
     }
   });
 
+  it('uses a pinned model when two service checkouts include the same interface', () => {
+    const surface = emptyLiveSurface();
+    surface.files.add('src/workos.ts');
+    surface.files.add('src/organizations/interfaces/audit-logs-retention.interface.ts');
+    surface.files.add('src/audit-logs/interfaces/audit-logs-retention.interface.ts');
+    setActiveLiveSurface(surface);
+    try {
+      const testCtx = {
+        ...makeCtx(),
+        modelHints: { AuditLogsRetention: 'AuditLogs' },
+        apiSurface: {
+          interfaces: {
+            AuditLogsRetention: { sourceFile: 'src/organizations/interfaces/audit-logs-retention.interface.ts' },
+          },
+        },
+      } as unknown as EmitterContext;
+      const { modelToService, resolveDir } = createServiceDirResolver([retentionModel], services, testCtx);
+      expect(resolveDir(modelToService.get('AuditLogsRetention'))).toBe('audit-logs');
+    } finally {
+      setActiveLiveSurface(emptyLiveSurface());
+    }
+  });
+
   it('leaves the assignment alone when the interface already exists on disk', () => {
     const surface = emptyLiveSurface();
     surface.files.add('src/workos.ts');

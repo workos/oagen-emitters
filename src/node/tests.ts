@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { liveSurfaceHasFunction } from './live-surface.js';
 import type {
   ApiSpec,
   Service,
@@ -531,6 +532,17 @@ function queryParamTestValue(
   ctx?: EmitterContext,
   optionFieldType?: string,
 ): string {
+  // Resolving an enum by its baseline field type strips the [] suffix.
+  // Construct the array first so a second generation still passes a list.
+  if (param.type.kind === 'array') {
+    const itemType = param.type.items;
+    const fieldType = optionFieldType?.replace(/\[\](?=\s*(?:\||$))/, '');
+    const examples = Array.isArray(param.example) ? param.example : [param.example];
+    const items = examples.map((example) =>
+      queryParamTestValue({ ...param, type: itemType, example }, modelMap, ctx, fieldType),
+    );
+    return `[${items.join(', ')}]`;
+  }
   // Fields typed with a real TS enum need a member reference, not a string
   // literal (string enums are nominal). Pick the member whose value matches the
   // example, else the first member — `enumImportsToInject` later adds the import.
@@ -704,13 +716,21 @@ function renderBodyTest(
   const isArrayResponse = !!plan.isArrayResponse;
   const fixtureExpr = isArrayResponse ? `[${fixture}]` : fixture;
   const accessor = isArrayResponse ? 'result[0]' : 'result';
-
+  const canBeEmpty = op.successResponses?.some((r) => r.statusCode === 204);
+  if (canBeEmpty) {
+    lines.push("    it('returns null for 204 No Content', async () => {");
+    lines.push("      fetchOnce(undefined, { status: 204, headers: { 'content-type': '' } });");
+    lines.push(`      await expect(workos.${serviceProp}.${method}(${allArgs})).resolves.toBeNull();`);
+    lines.push('    });');
+  }
   lines.push("    it('sends the correct request and returns result', async () => {");
   lines.push(`      fetchOnce(${fixtureExpr});`);
   lines.push('');
   lines.push(`      const result = await workos.${serviceProp}.${method}(${allArgs});`);
   lines.push('');
   lines.push(`      expect(fetchMethod()).toBe('${op.httpMethod.toUpperCase()}');`);
+
+  if (canBeEmpty) lines.push("      if (result == null) throw new Error('Expected a response body');");
 
   // Fix #12: Full URL path assertion instead of toContain()
   const expectedPath = buildExpectedPath(op);
@@ -929,7 +949,7 @@ function renderIdempotencyTest(
   lines.push(`      expect(${headerExpr}).toBe('test-idempotency-key');`);
   lines.push('    });');
 
-  // With no caller key, the SDK auto-generates a `workos-node-` prefixed one so
+  // With no caller key, the resource or transport supplies a single key so
   // retries reuse a stable key instead of duplicating the write.
   if (autoGeneratesIdempotencyKey(ctx)) {
     lines.push('');
@@ -938,7 +958,8 @@ function renderIdempotencyTest(
     lines.push('');
     lines.push(`      await workos.${serviceProp}.${method}(${baseArgs});`);
     lines.push('');
-    lines.push(`      expect(${headerExpr}).toEqual(expect.stringMatching(/^workos-node-/));`);
+    const prefix = ctx && nodeOptions(ctx).transportGeneratesIdempotencyKeys ? 'retry-' : 'workos-node-';
+    lines.push(`      expect(${headerExpr}).toEqual(expect.stringMatching(/^${prefix}/));`);
     lines.push('    });');
   }
 }
@@ -1288,6 +1309,16 @@ function buildFieldAssertions(
       if (field.example === null) {
         assertions.push(`expect(${accessor}.${domainField}).toBeNull();`);
         continue;
+      }
+      if (typeof field.example === 'object' && modelMap) {
+        // A nested model has already been deserialized. Assert its domain
+        // fields instead of comparing it to the raw snake_case example.
+        const inner = field.type.kind === 'nullable' ? field.type.inner : field.type;
+        const nested = inner.kind === 'model' ? modelMap.get(inner.name) : undefined;
+        if (nested) {
+          assertions.push(...buildFieldAssertions(nested, fieldAccessor, ctx));
+          continue;
+        }
       }
       if (typeof field.example === 'object') {
         // Objects and arrays need toEqual with JSON serialization
@@ -1657,7 +1688,7 @@ function domainValueFromWire(field: Field, fixtureVar: string, modelMap?: Map<st
   if (expr === access) return access;
   // An optional field may be absent on the wire; guard so the inversion doesn't
   // run on `undefined` (the nullable case below guards explicit nulls).
-  return field.required ? expr : `${access} != null ? ${expr} : undefined`;
+  return field.required ? expr : `${access} !== undefined ? ${expr} : undefined`;
 }
 
 /** Recursively invert wire→domain conversions for `type`, reading from `access`. */
@@ -1669,7 +1700,7 @@ function domainValueExpr(
 ): string {
   if (type.kind === 'nullable') {
     const inner = domainValueExpr(type.inner, access, modelMap, seen);
-    return inner === access ? access : `${access} != null ? ${inner} : undefined`;
+    return inner === access ? access : `${access} != null ? ${inner} : ${access}`;
   }
   if (type.kind === 'primitive' && type.format === 'date-time') return `new Date(${access} as string)`;
   if (type.kind === 'primitive' && type.format === 'int64') return `BigInt(${access} as string | number)`;
@@ -1694,7 +1725,7 @@ function domainValueExpr(
       seenKeys.add(camel);
       const fAccess = `${base}.${wireFieldName(f.name)}`;
       let fExpr = domainValueExpr(f.type, fAccess, modelMap, next);
-      if (fExpr !== fAccess && !f.required) fExpr = `${fAccess} != null ? ${fExpr} : undefined`;
+      if (fExpr !== fAccess && !f.required) fExpr = `${fAccess} !== undefined ? ${fExpr} : undefined`;
       parts.push(`${camel}: ${fExpr}`);
     }
     return `{ ${parts.join(', ')} }`;
@@ -1880,7 +1911,11 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
       // This check has to come first: a hand-owned fixture would otherwise
       // route through the deserialize-only branch, which then imports a
       // function that doesn't exist.
-      const isRequestOnly = responseReachableModels !== undefined && !responseReachableModels.has(model.name);
+      // A retained serializer can belong to an ignored method. Use its
+      // actual exports instead of inferring its direction from this run.
+      const isRequestOnly = isRegenerated(model)
+        ? responseReachableModels !== undefined && !responseReachableModels.has(model.name)
+        : !liveSurfaceHasFunction(`deserialize${domainName}`) && liveSurfaceHasFunction(`serialize${domainName}`);
       const deserializeOnly =
         !isRequestOnly && (serializeSkipped.has(model.name) || fixtureIsHandOwned(fixturePath, ctx));
       const serializeOnly = isRequestOnly;

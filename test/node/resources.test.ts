@@ -63,6 +63,39 @@ describe('generateResources', () => {
     expect(generateResources([], ctx)).toEqual([]);
   });
 
+  it('returns null before deserializing an empty alternate success response', () => {
+    const receipt = { kind: 'model', name: 'Receipt' } as const;
+    const service: Service = {
+      name: 'Radar',
+      operations: [
+        {
+          ...connectService.operations[0],
+          name: 'addListEntry',
+          httpMethod: 'post',
+          path: '/radar/lists',
+          requestBody: { kind: 'model', name: 'Entry' },
+          response: receipt,
+          successResponses: [
+            { statusCode: 200, type: receipt },
+            { statusCode: 204, type: { kind: 'primitive', type: 'unknown' } },
+          ],
+        },
+      ],
+    };
+    const spec: ApiSpec = {
+      ...emptySpec,
+      services: [service],
+      models: [
+        { name: 'Entry', fields: [{ name: 'email', type: { kind: 'primitive', type: 'string' }, required: true }] },
+        { name: 'Receipt', fields: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }] },
+      ],
+    };
+    const resource = generateResources([service], { ...ctx, spec }).find((f) => f.path.endsWith('/radar.ts'))!;
+    expect(resource.content).toContain('Promise<Receipt | null>');
+    expect(resource.content).toContain('if (data == null) return null;');
+    expect(resource.content).toContain('return deserializeReceipt(data);');
+  });
+
   it('generates a resource class with GET method', () => {
     const orgModel: Model = {
       name: 'Organization',
@@ -819,6 +852,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
       '        `/audit_logs/actions/${encodePathParameter(actionName)}/schemas`,',
       '        deserializeAuditLogSchema,',
       '        paginationOptions,',
+      '        { query: paginationOptions },',
       '      ),',
       '      (params) =>',
       '        fetchAndDeserialize<AuditLogSchemaResponse, AuditLogSchema>(',
@@ -826,6 +860,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
       '          `/audit_logs/actions/${encodePathParameter(actionName)}/schemas`,',
       '          deserializeAuditLogSchema,',
       '          params,',
+      '          { query: params },',
       '        ),',
       '      paginationOptions,',
       '    );',
@@ -863,7 +898,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
     const resourceFile = result.find((f) => f.path.includes('audit-logs.ts'));
     expect(resourceFile).toBeDefined();
 
-    // Byte-identical to the pre-fix output: no Omit, no path destructure.
+    // Cursor-only lists must omit the default order on every page.
     const expectedMethod = [
       '  async listActions(options?: ListActionsOptions): Promise<AutoPaginatable<AuditLogSchema, ListActionsOptions>> {',
       '    const paginationOptions = options;',
@@ -873,6 +908,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
       "        '/audit_logs/actions',",
       '        deserializeAuditLogSchema,',
       '        paginationOptions,',
+      '        { query: paginationOptions },',
       '      ),',
       '      (params) =>',
       '        fetchAndDeserialize<AuditLogSchemaResponse, AuditLogSchema>(',
@@ -880,6 +916,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
       "          '/audit_logs/actions',",
       '          deserializeAuditLogSchema,',
       '          params,',
+      '          { query: params },',
       '        ),',
       '      paginationOptions,',
       '    );',

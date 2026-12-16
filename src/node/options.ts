@@ -39,6 +39,8 @@ export interface NodeEmitterOptions {
    * services are absent from the SDK are adopted from the spec.
    */
   adoptMissingServices?: boolean;
+  /** The SDK transport supplies a stable retry key when the caller omits one. */
+  transportGeneratesIdempotencyKeys?: boolean;
   /**
    * Existing tracked service directories to move under oagen ownership.
    *

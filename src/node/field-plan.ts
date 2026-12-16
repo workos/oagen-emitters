@@ -35,20 +35,21 @@ function collectRemappedEnumDeps(model: Model, ctx: EmitterContext): string[] {
   return [...used].filter((name) => isRemappedEnum(ctx, name)).sort();
 }
 
-/**
- * Render the file-local wire→domain mapper for a remapped enum, e.g.
- * `const deserializeDirectoryState = (value: DirectoryStateResponse): DirectoryState => {...}`.
- * The param is the raw-wire companion type (`<Enum>Response`), so the `value ===
- * 'linked'` guards are type-reachable; the `as` on the fall-through narrows the
- * unmapped values, which are valid in both the wire and domain unions.
- */
-function renderEnumDeserializeMapper(enumName: string, ctx: EmitterContext): string[] {
-  const remap = enumValueRemap(ctx, enumName) ?? {};
-  const lines = [`const deserialize${enumName} = (value: ${wireEnumName(enumName)}): ${enumName} => {`];
-  for (const [wire, domain] of Object.entries(remap)) {
-    lines.push(`  if (value === '${wire}') {`, `    return '${domain}';`, `  }`);
+// Emit a local mapper for each direction used by this file. The wire
+// companion and public enum can have different literal unions.
+function renderEnumMapper(enumName: string, ctx: EmitterContext, direction: 'serialize' | 'deserialize'): string[] {
+  const wireName = wireEnumName(enumName);
+  const reverse = direction === 'serialize';
+  const [from, to] = reverse ? [enumName, wireName] : [wireName, enumName];
+  const lines = [`const ${direction}${enumName} = (value: ${from}): ${to} => {`];
+  for (const [wire, domain] of Object.entries(enumValueRemap(ctx, enumName) ?? {})) {
+    lines.push(
+      `  if (value === ${tsStringLiteral(reverse ? domain : wire)}) {`,
+      `    return ${tsStringLiteral(reverse ? wire : domain)};`,
+      '  }',
+    );
   }
-  lines.push(`  return value as ${enumName};`, `};`);
+  lines.push(`  return value as ${to};`, '};');
   return lines;
 }
 
@@ -197,8 +198,9 @@ export function serializeExpression(
   switch (ref.kind) {
     case 'primitive':
       return serializePrimitive(ref, domainExpr);
-    case 'literal':
     case 'enum':
+      return isRemappedEnum(ctx, ref.name) ? `serialize${ref.name}(${domainExpr})` : domainExpr;
+    case 'literal':
       return domainExpr;
     case 'model': {
       const name = resolveInterfaceName(ref.name, ctx);
@@ -244,10 +246,10 @@ export function serializeExpression(
  * Such a value passes through as it is, with two exceptions. If these values
  * passed through, the SDK would give wire data the type of the domain model.
  *
- * - An array whose items hold a model (`Model | null`, `Model[]`). The models
+ * - An array of timestamps, big integers or nested models. The models
  *   that a variant dispatcher reaches have such a field
  *   (`also_matched_lists`), and each item goes through `convert`.
- * - A map whose values hold a variant dispatcher. Each value becomes the
+ * - A map whose values hold a variant dispatcher or a remapped enum. Each value becomes the
  *   variant that its discriminator selects. A map of an ordinary model still
  *   passes through.
  */
@@ -273,21 +275,25 @@ function convertElements(
  * dispatchers are not known, and a map does not convert.
  */
 function convertsElements(ref: Extract<TypeRef, { kind: 'array' | 'map' }>, ctx: EmitterContext | undefined): boolean {
-  const holdsModel = (inner: TypeRef): boolean => {
+  const needsConversion = (inner: TypeRef, inMap = false): boolean => {
     switch (inner.kind) {
+      case 'primitive':
+        return !inMap && hasFormatConversion(inner);
+      case 'enum':
+        return ctx !== undefined && isRemappedEnum(ctx, inner.name);
       case 'model':
-        return true;
+        return !inMap || (ctx !== undefined && holdsVariantDispatcher(inner, ctx));
       case 'nullable':
-        return holdsModel(inner.inner);
+        return needsConversion(inner.inner, inMap);
       case 'array':
-        return holdsModel(inner.items);
+        return needsConversion(inner.items, inMap);
       case 'map':
-        return ctx !== undefined && holdsVariantDispatcher(inner.valueType, ctx);
+        return needsConversion(inner.valueType, true);
       default:
         return false;
     }
   };
-  return holdsModel(ref.kind === 'array' ? ref.items : ref);
+  return needsConversion(ref.kind === 'array' ? ref.items : ref);
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +368,8 @@ export function needsNullGuard(ref: TypeRef, ctx?: EmitterContext): boolean {
   switch (ref.kind) {
     case 'model':
       return true;
+    case 'enum':
+      return ctx !== undefined && isRemappedEnum(ctx, ref.name);
     case 'primitive':
       return hasFormatConversion(ref);
     case 'array':
@@ -629,7 +637,9 @@ export function planDeserializeField(
   }
 
   const isNewField = baselineDomain && !baselineDomain.fields?.[domain];
-  const effectivelyOptional = !field.required || isNewField;
+  // An API can require a collection that older SDK responses still omit.
+  // Guard the conversion using the wire interface we actually emitted.
+  const effectivelyOptional = !field.required || isNewField || baselineResponse?.fields?.[wire]?.optional;
 
   const guard = planDeserializeGuard(
     field,
@@ -1197,7 +1207,7 @@ export function emitSerializerBody(
     // File-local wire→domain mappers for remapped enum fields, emitted before
     // the deserializer that calls them (see deserializeExpression's enum case).
     for (const enumName of collectRemappedEnumDeps(model, ctx)) {
-      lines.push(...renderEnumDeserializeMapper(enumName, ctx), '');
+      lines.push(...renderEnumMapper(enumName, ctx, 'deserialize'), '');
     }
     const seenDeserFields = new Set<string>();
     const deserParamPrefix = model.fields.length === 0 ? '_' : '';
@@ -1220,6 +1230,9 @@ export function emitSerializerBody(
 
   if (!effectiveShouldSkipSerialize) {
     if (!shouldSkipDeserialize) lines.push('');
+    for (const enumName of collectRemappedEnumDeps(model, ctx)) {
+      lines.push(...renderEnumMapper(enumName, ctx, 'serialize'), '');
+    }
     const serParamPrefix = model.fields.length === 0 ? '_' : '';
     lines.push(`export const serialize${domainName} = ${typeParams.decl}(`);
     lines.push(`  ${serParamPrefix}model: ${domainName}${typeParams.usage},`);
