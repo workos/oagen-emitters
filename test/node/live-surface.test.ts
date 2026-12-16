@@ -384,7 +384,7 @@ describe('mergeGeneratedClassMethodsIntoExisting', () => {
     '',
     '  /** Expire an API key. */',
     '  async createApiKeyExpire(id: string): Promise<void> {',
-    '    await this.workos.post(`/api_keys/${encodeURIComponent(id)}/expire`, {});',
+    '    await this.workos.post(`/api_keys/${encodePathParameter(id)}/expire`, {});',
     '  }',
     '}',
     '',
@@ -949,6 +949,42 @@ describe('non-owned autogen resource regeneration', () => {
       makeOp('createApiKeyExpire', 'post', '/api_keys/{id}/expire'),
     ],
   };
+
+  it('only regenerates the selected service in a live SDK', () => {
+    const root = createApiKeysSdkRoot();
+    try {
+      const other = { name: 'Projects', operations: [makeOp('listProjects', 'get', '/projects')] };
+      const spec: ApiSpec = { ...baseSpec, services: [apiKeysService, other] };
+      const ctx = {
+        ...baseCtx,
+        spec,
+        outputDir: root,
+        emitterOptions: { ownedServices: ['Projects', 'ApiKeys'] },
+        resolvedOperations: spec.services.flatMap((service) =>
+          service.operations.map((operation) => ({
+            mountOn: service.name,
+            service,
+            operation,
+            methodName: operation.name,
+            defaults: {},
+            inferFromClient: [],
+            urlBuilder: false,
+          })),
+        ),
+      } as EmitterContext;
+      const scoped = (name: string) =>
+        nodeEmitter
+          .generateResources(spec.services, {
+            ...ctx,
+            scopedServices: new Set([name]),
+          })
+          .map((file) => file.path);
+      expect(scoped('ApiKeys')).toContain('src/api-keys/api-keys.ts');
+      expect(scoped('Projects')).not.toContain('src/api-keys/api-keys.ts');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it('keeps every existing method and appends the new operation', () => {
     const root = createApiKeysSdkRoot();

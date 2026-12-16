@@ -1,4 +1,6 @@
 import type { Operation, Service, EmitterContext } from '@workos/oagen';
+import { isNodeOwnedService } from './options.js';
+import { liveSurfaceHasAutogenFile } from './live-surface.js';
 import { toKebabCase, toSnakeCase } from '@workos/oagen';
 import { buildResolvedLookup, lookupMethodName } from '../shared/resolved-ops.js';
 import { stripUrnPrefix, casingFor } from '../shared/naming-utils.js';
@@ -114,6 +116,55 @@ export function isAdoptedModelName(name: string): boolean {
 let discriminatedModelNames: Set<string> = new Set();
 export function setDiscriminatedModelNames(names: Set<string>): void {
   discriminatedModelNames = names;
+}
+
+/**
+ * Per-discriminated-model info the fixture generator needs to emit a single,
+ * VALID branch instead of merging every variant's fields into one impossible
+ * object. A top-level `oneOf` response (e.g. the token response
+ * `{ active: true; access_token } | { active: false; error }`) reaches the
+ * fixture pass as a flattened all-optional model; without this the fixture
+ * would carry both `access_token` and `error` at once. Keyed by IR model name.
+ */
+export interface DiscriminatedFixtureBranch {
+  /** Discriminator property on the wire (snake_case). */
+  discriminatorWire: string;
+  /** The first variant's discriminator value, correctly typed. */
+  discriminatorValue: string | number | boolean;
+  /** Wire field names belonging to the first branch (base + discriminator + variant). */
+  keepWire: Set<string>;
+}
+let discriminatedFixtureBranches: Map<string, DiscriminatedFixtureBranch> = new Map();
+export function setDiscriminatedFixtureBranches(branches: Map<string, DiscriminatedFixtureBranch>): void {
+  discriminatedFixtureBranches = branches;
+}
+export function getDiscriminatedFixtureBranches(): Map<string, DiscriminatedFixtureBranch> {
+  return discriminatedFixtureBranches;
+}
+
+/**
+ * Every branch of an inline discriminated-union response, so the test pass can
+ * emit one test per branch instead of only the happy-path (first) variant the
+ * fixture pass uses. Carries both the wire discriminator (to build the mocked
+ * response) and the domain discriminator (to assert on the deserialized
+ * result). Keyed by IR model name; only populated for unions with ≥2 variants.
+ */
+export interface DiscriminatedTestBranch {
+  /** Discriminator property on the wire (snake_case) — for the mocked response. */
+  discriminatorWire: string;
+  /** Discriminator property in the domain shape (camelCase) — for `result.<x>`. */
+  discriminatorDomain: string;
+  /** This variant's discriminator value, correctly typed. */
+  discriminatorValue: string | number | boolean;
+  /** Wire field names belonging to THIS branch (base + discriminator + variant). */
+  keepWire: Set<string>;
+}
+let discriminatedTestBranches: Map<string, DiscriminatedTestBranch[]> = new Map();
+export function setDiscriminatedTestBranches(branches: Map<string, DiscriminatedTestBranch[]>): void {
+  discriminatedTestBranches = branches;
+}
+export function getDiscriminatedTestBranches(): Map<string, DiscriminatedTestBranch[]> {
+  return discriminatedTestBranches;
 }
 
 /**
@@ -457,7 +508,15 @@ export function resolveInterfaceName(name: string, ctx: EmitterContext, opts?: {
   }
 
   if (!opts?.skipTypeAlias && ctx.apiSurface?.typeAliases) {
-    const alias = ctx.apiSurface.typeAliases[name] as { value?: string } | undefined;
+    const alias = ctx.apiSurface.typeAliases[name] as { value?: string; sourceFile?: string } | undefined;
+    // Generated aliases already export a public name and a serializer of
+    // their own. Resolving to the target would declare the target twice.
+    if (
+      alias?.sourceFile &&
+      isNodeOwnedService(ctx, alias.sourceFile.split('/')[1]) &&
+      liveSurfaceHasAutogenFile(alias.sourceFile)
+    )
+      return name;
     if (alias?.value && ctx.apiSurface.interfaces?.[alias.value]) {
       return alias.value;
     }

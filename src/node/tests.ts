@@ -5,8 +5,10 @@ import type {
   Service,
   Operation,
   Model,
+  Field,
   TypeRef,
   Parameter,
+  Enum,
   EmitterContext,
   GeneratedFile,
 } from '@workos/oagen';
@@ -15,6 +17,7 @@ import { tsPropertyName, tsStringLiteral } from './strings.js';
 import {
   fieldName,
   wireFieldName,
+  domainFieldName,
   fileName,
   resolveServiceDir,
   servicePropertyName,
@@ -22,10 +25,11 @@ import {
   resolveInterfaceName,
   resolveServiceName,
   wireInterfaceName,
+  getDiscriminatedTestBranches,
   toCamelCase,
   toPascalCase,
 } from './naming.js';
-import { catchAllSample, generateFixtures } from './fixtures.js';
+import { catchAllSample, generateFixtures, buildBranchFixture } from './fixtures.js';
 import {
   assertDeleteResponseIsSupported,
   resolveResourceClassName,
@@ -44,7 +48,7 @@ import {
   unwrapListModel,
 } from './utils.js';
 import { groupByMount, buildResolvedLookup, lookupResolved, isMountInScope } from '../shared/resolved-ops.js';
-import { isNodeOwnedService, nodeOptions, planOperationFor } from './options.js';
+import { isHandOwnedType, isNodeOwnedService, nodeOptions, planOperationFor, enumValueRemap } from './options.js';
 import { isDeleteWithoutResponse } from '../shared/delete-response.js';
 import { variantDispatchOf } from './variant-dispatch.js';
 
@@ -280,7 +284,7 @@ function generateServiceTest(
   // Compute model-to-service mapping so fixture imports use the correct cross-service path.
   // A test for service A may reference a response model owned by service B — the fixture
   // lives in service B's fixtures directory, not service A's.
-  const { modelToService, resolveDir } = createServiceDirResolver(spec.models, spec.services, ctx);
+  const { modelToService, resolveDir } = createServiceDirResolver(spec.models, ctx.spec.services, ctx);
 
   const lines: string[] = [];
 
@@ -289,9 +293,11 @@ function generateServiceTest(
   // Conditionally import test utilities based on what test types exist
   const hasPaginated = plans.some((p) => p.plan.isPaginated);
   const hasBody = plans.some((p) => p.plan.hasBody);
+  const hasIdempotentPost = plans.some((p) => p.plan.isIdempotentPost);
   const testUtils = ['fetchOnce', 'fetchURL', 'fetchMethod'];
   if (hasPaginated) testUtils.push('fetchSearchParams');
   if (hasBody) testUtils.push('fetchBody');
+  if (hasIdempotentPost) testUtils.push('fetchHeaders');
   lines.push('import {');
   for (const util of testUtils) {
     lines.push(`  ${util},`);
@@ -323,7 +329,9 @@ function generateServiceTest(
       }
     } else if (plan.responseModelName) {
       const respService = modelToService.get(plan.responseModelName);
-      const respDir = resolveDir(respService);
+      // An override can point at a hand-written response absent from the IR.
+      const localFixture = `src/${serviceDir}/fixtures/${fileName(plan.responseModelName)}.json`;
+      const respDir = !respService && outputFileExists(localFixture, ctx) ? serviceDir : resolveDir(respService);
       const fixturePath =
         respDir === serviceDir
           ? `./fixtures/${fileName(plan.responseModelName)}.json`
@@ -384,6 +392,10 @@ function generateServiceTest(
     } else {
       renderVoidTest(lines, op, plan, method, serviceProp, modelMap, ctx, existingMethod);
     }
+
+    renderIdempotencyTest(lines, op, plan, method, serviceProp, modelMap, ctx, existingMethod);
+    renderUnionBranchTests(lines, op, plan, method, serviceProp, modelMap, ctx, existingMethod);
+    renderErrorPathTest(lines, op, plan, method, serviceProp, modelMap, ctx, existingMethod);
 
     lines.push('  });');
   }
@@ -538,7 +550,7 @@ function queryParamTestValue(
   }
   if (param.example !== undefined) {
     const isDateTime = param.type.kind === 'primitive' && param.type.format === 'date-time';
-    if (isDateTime && typeof param.example === 'string') {
+    if (isDateTime && optionFieldType !== 'string' && typeof param.example === 'string') {
       return `new Date('${param.example}')`;
     }
     return renderExampleLiteral(param.example);
@@ -599,7 +611,11 @@ function renderPaginatedTest(
   // Fix #12: Full URL path assertion instead of toContain()
   const expectedPath = buildExpectedPath(op);
   lines.push(`      expect(new URL(String(fetchURL())).pathname).toBe('${expectedPath}');`);
-  lines.push("      expect(fetchSearchParams()).toHaveProperty('order');");
+  if (op.queryParams.some((p) => p.name === 'order')) {
+    lines.push("      expect(fetchSearchParams()).toHaveProperty('order');");
+  } else {
+    lines.push("      expect(fetchSearchParams()).not.toHaveProperty('order');");
+  }
   lines.push('      expect(Array.isArray(data)).toBe(true);');
   lines.push('      expect(listMetadata).toBeDefined();');
 
@@ -613,7 +629,7 @@ function renderPaginatedTest(
   } else {
     const itemModel = modelMap.get(itemModelName);
     if (itemModel) {
-      const assertions = buildFieldAssertions(itemModel, 'data[0]', modelMap);
+      const assertions = buildFieldAssertions(itemModel, 'data[0]', ctx, modelMap);
       if (assertions.length > 0) {
         lines.push('      expect(data.length).toBeGreaterThan(0);');
         for (const assertion of assertions) {
@@ -638,7 +654,7 @@ function renderDeleteTest(
 ): void {
   const pathArgs = buildTestPathArgs(op);
   // Build realistic payload for body-bearing delete operations
-  const payload = plan.hasBody ? buildTestPayload(op, modelMap) : null;
+  const payload = plan.hasBody ? buildTestPayload(op, modelMap, ctx) : null;
   const bodyArg = plan.hasBody ? (payload ? payload.camelCaseObj : fallbackBodyArg(op, modelMap)) : '';
   const optionsArg = buildOptionsObjectTestArg(op, plan, baselineMethod, modelMap, ctx);
   const args = optionsArg ?? (plan.hasBody ? (pathArgs ? `${pathArgs}, ${bodyArg}` : bodyArg) : pathArgs);
@@ -678,7 +694,7 @@ function renderBodyTest(
   const pathArgs = buildTestPathArgs(op);
 
   // Build realistic payload from request body model fields
-  const payload = buildTestPayload(op, modelMap);
+  const payload = buildTestPayload(op, modelMap, ctx);
   const payloadArg = payload ? payload.camelCaseObj : fallbackBodyArg(op, modelMap);
   const optionsArg = buildOptionsObjectTestArg(op, plan, baselineMethod, modelMap, ctx);
   const allArgs = optionsArg ?? (pathArgs ? `${pathArgs}, ${payloadArg}` : payloadArg);
@@ -723,7 +739,7 @@ function renderBodyTest(
   } else {
     const responseModel = modelMap.get(responseModelName);
     if (responseModel) {
-      const assertions = buildFieldAssertions(responseModel, accessor, modelMap);
+      const assertions = buildFieldAssertions(responseModel, accessor, ctx, modelMap);
       if (assertions.length > 0) {
         for (const assertion of assertions) {
           lines.push(`      ${assertion}`);
@@ -792,7 +808,7 @@ function renderGetTest(
   } else {
     const responseModel = modelMap.get(responseModelName);
     if (responseModel) {
-      const assertions = buildFieldAssertions(responseModel, accessor, modelMap);
+      const assertions = buildFieldAssertions(responseModel, accessor, ctx, modelMap);
       if (assertions.length > 0) {
         for (const assertion of assertions) {
           lines.push(`      ${assertion}`);
@@ -820,7 +836,7 @@ function renderVoidTest(
 ): void {
   const pathArgs = buildTestPathArgs(op);
   // Build realistic payload for body-bearing void operations
-  const payload = plan.hasBody ? buildTestPayload(op, modelMap) : null;
+  const payload = plan.hasBody ? buildTestPayload(op, modelMap, ctx) : null;
   const bodyArg = plan.hasBody ? (payload ? payload.camelCaseObj : fallbackBodyArg(op, modelMap)) : '';
   const optionsArg = buildOptionsObjectTestArg(op, plan, baselineMethod, modelMap, ctx);
   const args = optionsArg ?? (plan.hasBody ? (pathArgs ? `${pathArgs}, ${bodyArg}` : bodyArg) : pathArgs);
@@ -838,6 +854,169 @@ function renderVoidTest(
     lines.push(`      expect(fetchBody()).toEqual(expect.objectContaining(${payload.snakeCaseObj}));`);
   }
   lines.push('    });');
+}
+
+/** Reconstruct the argument expression used to invoke a method in tests.
+ *  Mirrors the per-kind arg logic in the happy-path renderers (paginated /
+ *  delete / body / get / void) so the error-path test calls the method
+ *  identically. The five renderers all reduce to the same precedence:
+ *  an options object wins; otherwise a body-bearing op passes
+ *  `[pathArgs, ]body` and everything else passes just the path args. */
+function buildCallArgs(
+  op: Operation,
+  plan: any,
+  modelMap: Map<string, Model>,
+  ctx?: EmitterContext,
+  baselineMethod?: BaselineMethod,
+): string {
+  const optionsArg = buildOptionsObjectTestArg(op, plan, baselineMethod, modelMap, ctx);
+  if (optionsArg) return optionsArg;
+
+  const pathArgs = buildTestPathArgs(op);
+  if (plan.hasBody) {
+    const payload = buildTestPayload(op, modelMap, ctx);
+    const bodyArg = payload ? payload.camelCaseObj : fallbackBodyArg(op, modelMap);
+    return pathArgs ? `${pathArgs}, ${bodyArg}` : bodyArg;
+  }
+  return pathArgs;
+}
+
+/** Whether the resolved SDK behavior asks for auto-generated idempotency keys on
+ *  POSTs. Mirrors the same-named helper in resources.ts so the generated tests
+ *  assert exactly what the generated method does. */
+function autoGeneratesIdempotencyKey(ctx?: EmitterContext): boolean {
+  return ctx?.spec.sdk?.idempotency?.autoGenerateForPost ?? false;
+}
+
+/** Emit idempotency-key coverage for POSTs that inject an `Idempotency-Key`.
+ *  The happy-path test asserts the body and URL but never inspects request
+ *  headers, so a regression that stopped forwarding `requestOptions.idempotencyKey`
+ *  — or stopped auto-generating one — would pass unnoticed. When the SDK
+ *  auto-generates keys, a 5xx retry that lost its key silently duplicates a
+ *  write, so both the caller-supplied and auto-generated paths are guarded. */
+function renderIdempotencyTest(
+  lines: string[],
+  op: Operation,
+  plan: any,
+  method: string,
+  serviceProp: string,
+  modelMap: Map<string, Model>,
+  ctx?: EmitterContext,
+  baselineMethod?: BaselineMethod,
+): void {
+  if (!plan.isIdempotentPost) return;
+
+  const baseArgs = buildCallArgs(op, plan, modelMap, ctx, baselineMethod);
+  const withReqOpts = (reqOpts: string) => (baseArgs ? `${baseArgs}, ${reqOpts}` : reqOpts);
+  const fixtureExpr = plan.responseModelName
+    ? plan.isArrayResponse
+      ? `[${toCamelCase(plan.responseModelName)}Fixture]`
+      : `${toCamelCase(plan.responseModelName)}Fixture`
+    : '{}';
+  const headerExpr = "(fetchHeaders() as Record<string, string>)['Idempotency-Key']";
+
+  // A caller-supplied key is forwarded verbatim as the Idempotency-Key header.
+  lines.push('');
+  lines.push("    it('forwards a caller-supplied idempotency key', async () => {");
+  lines.push(`      fetchOnce(${fixtureExpr});`);
+  lines.push('');
+  lines.push(
+    `      await workos.${serviceProp}.${method}(${withReqOpts("{ idempotencyKey: 'test-idempotency-key' }")});`,
+  );
+  lines.push('');
+  lines.push(`      expect(${headerExpr}).toBe('test-idempotency-key');`);
+  lines.push('    });');
+
+  // With no caller key, the SDK auto-generates a `workos-node-` prefixed one so
+  // retries reuse a stable key instead of duplicating the write.
+  if (autoGeneratesIdempotencyKey(ctx)) {
+    lines.push('');
+    lines.push("    it('auto-generates an idempotency key when none is supplied', async () => {");
+    lines.push(`      fetchOnce(${fixtureExpr});`);
+    lines.push('');
+    lines.push(`      await workos.${serviceProp}.${method}(${baseArgs});`);
+    lines.push('');
+    lines.push(`      expect(${headerExpr}).toEqual(expect.stringMatching(/^workos-node-/));`);
+    lines.push('    });');
+  }
+}
+
+/** Emit a server-error test for every method. The WorkOS client throws on any
+ *  non-2xx response, so an error fixture + `rejects.toThrow()` is valid for every
+ *  operation regardless of shape — and it restores the error-path coverage that
+ *  a single generated happy-path test otherwise drops (e.g. the inactive
+ *  branches of a discriminated-union response are never reached on a throw).
+ *
+ *  Uses a 400 rather than a 500: retryable paths (`/vault/`, `/audit_logs`)
+ *  retry the 5xx/408 codes, so a single mocked 500 would be retried and the
+ *  retry would fall through to the default mock and resolve — a `void` method
+ *  would then never reject. A 400 is never retried, so the client throws on the
+ *  first response for every method and path (and the test stays fast, with no
+ *  retry backoff). */
+function renderErrorPathTest(
+  lines: string[],
+  op: Operation,
+  plan: any,
+  method: string,
+  serviceProp: string,
+  modelMap: Map<string, Model>,
+  ctx?: EmitterContext,
+  baselineMethod?: BaselineMethod,
+): void {
+  const args = buildCallArgs(op, plan, modelMap, ctx, baselineMethod);
+  lines.push('');
+  lines.push("    it('throws when the API responds with an error', async () => {");
+  lines.push("      fetchOnce({ message: 'Bad Request' }, { status: 400 });");
+  lines.push('');
+  lines.push(`      await expect(workos.${serviceProp}.${method}(${args})).rejects.toThrow();`);
+  lines.push('    });');
+}
+
+/** Emit one test per non-happy-path branch of a discriminated-union response.
+ *  The generated happy-path test already exercises the first variant; this adds
+ *  the remaining arms (e.g. the `active: false` failure branches of the token
+ *  response) so a regression in the branch's deserializer is caught instead of
+ *  going undetected. Scoped to inline unions returned directly (not paginated /
+ *  array), with the per-branch fixture and discriminator value supplied by the
+ *  model pass via `getDiscriminatedTestBranches`. */
+function renderUnionBranchTests(
+  lines: string[],
+  op: Operation,
+  plan: any,
+  method: string,
+  serviceProp: string,
+  modelMap: Map<string, Model>,
+  ctx?: EmitterContext,
+  baselineMethod?: BaselineMethod,
+): void {
+  if (!ctx || !plan.responseModelName) return;
+  if (plan.isPaginated || plan.isArrayResponse) return;
+  const branches = getDiscriminatedTestBranches().get(plan.responseModelName);
+  if (!branches || branches.length < 2) return;
+  const model = modelMap.get(plan.responseModelName);
+  if (!model) return;
+
+  const enumMap = new Map<string, Enum>(ctx.spec.enums.map((e) => [e.name, e]));
+  const args = buildCallArgs(op, plan, modelMap, ctx, baselineMethod);
+
+  // branches[0] is the variant the generated happy-path test already covers.
+  for (const branch of branches.slice(1)) {
+    const fixture = buildBranchFixture(model, branch, modelMap, enumMap);
+    const valueLiteral =
+      typeof branch.discriminatorValue === 'string'
+        ? `'${branch.discriminatorValue}'`
+        : String(branch.discriminatorValue);
+    lines.push('');
+    lines.push(
+      `    it('returns the ${branch.discriminatorDomain}=${branch.discriminatorValue} response variant', async () => {`,
+    );
+    lines.push(`      fetchOnce(${JSON.stringify(fixture)});`);
+    lines.push('');
+    lines.push(`      const result = await workos.${serviceProp}.${method}(${args});`);
+    lines.push('');
+    lines.push(`      expect(result.${branch.discriminatorDomain}).toBe(${valueLiteral});`);
+    lines.push('    });');
+  }
 }
 
 function buildOptionsObjectTestArg(
@@ -858,7 +1037,7 @@ function buildOptionsObjectTestArg(
     entries.push(`${optionField}: ${JSON.stringify(pathParamTestValue(param, localName))}`);
   }
 
-  if (plan.isPaginated) {
+  if (plan.isPaginated && op.queryParams.some((p) => p.name === 'order')) {
     entries.push("order: 'desc'");
   }
   const queryParams = (
@@ -874,7 +1053,7 @@ function buildOptionsObjectTestArg(
   }
 
   if (plan.hasBody) {
-    const payload = buildTestPayload(op, modelMap);
+    const payload = buildTestPayload(op, modelMap, ctx);
     if (payload) {
       const bodyFieldMap = ctx ? operationOverrideFor(ctx, op)?.bodyFieldMap : undefined;
       entries.push(...mapBodyOptionEntries(objectLiteralEntries(payload.camelCaseObj), bodyFieldMap));
@@ -1041,7 +1220,7 @@ function generateEntityHelpers(
     if (count < 2) continue;
     const model = modelMap.get(modelName);
     if (!model) continue;
-    const assertions = buildFieldAssertions(model, 'result', modelMap);
+    const assertions = buildFieldAssertions(model, 'result', ctx, modelMap);
     if (assertions.length === 0) continue;
 
     const domainName = resolveInterfaceName(modelName, ctx);
@@ -1076,17 +1255,29 @@ function isDateTimeFieldType(type: TypeRef): boolean {
   return false;
 }
 
-function buildFieldAssertions(model: Model, accessor: string, modelMap?: Map<string, Model>): string[] {
+function buildFieldAssertions(
+  model: Model,
+  accessor: string,
+  ctx: EmitterContext | undefined,
+  modelMap?: Map<string, Model>,
+): string[] {
   const assertions: string[] = [];
 
   for (const field of model.fields) {
     if (!field.required) continue;
     const domainField = fieldName(field.domainName ?? field.name);
+    // A remapped enum field deserializes to its DOMAIN value (e.g. wire
+    // `linked` → `active`), so the assertion must expect the mapped value.
+    const enumRemap = ctx && field.type.kind === 'enum' ? enumValueRemap(ctx, field.type.name) : undefined;
+    const toDomain = (wire: string): string => enumRemap?.[wire] ?? wire;
     // `string` + `format: 'date-time'` is deserialized to `Date` by the
     // serializer (see `mapPrimitive` in type-map.ts). Asserting against a
     // string literal would fail Object.is — compare via `.toISOString()`.
     const isDateTime = isDateTimeFieldType(field.type);
-    const fieldAccessor = isDateTime ? `${accessor}.${domainField}.toISOString()` : `${accessor}.${domainField}`;
+    const optional = field.type.kind === 'nullable' ? '?' : '';
+    const fieldAccessor = isDateTime
+      ? `${accessor}.${domainField}${optional}.toISOString()`
+      : `${accessor}.${domainField}`;
     // When a field has an example value, use it as the expected assertion value
     if (field.example !== undefined) {
       // A null example on a nullable field must assert `toBeNull()` on the
@@ -1104,7 +1295,7 @@ function buildFieldAssertions(model: Model, accessor: string, modelMap?: Map<str
           isDateTime && typeof field.example === 'string'
             ? `'${new Date(field.example).toISOString()}'`
             : typeof field.example === 'string'
-              ? `'${field.example}'`
+              ? `'${toDomain(field.example)}'`
               : String(field.example);
         assertions.push(`expect(${fieldAccessor}).toBe(${exampleLiteral});`);
       }
@@ -1112,7 +1303,10 @@ function buildFieldAssertions(model: Model, accessor: string, modelMap?: Map<str
     }
     const value = fixtureValueForType(field.type, field.name, model.name);
     if (value === null) continue;
-    assertions.push(`expect(${fieldAccessor}).toBe(${value});`);
+    // Remap the wire enum literal (e.g. `'linked'`) to its domain value when
+    // the field has no example and falls back to a generated fixture value.
+    const remapped = enumRemap ? value.replace(/^'(.+)'$/, (_m, v) => `'${toDomain(v)}'`) : value;
+    assertions.push(`expect(${fieldAccessor}).toBe(${remapped});`);
   }
 
   // When no primitive assertions were found (e.g. wrapper types like
@@ -1126,14 +1320,14 @@ function buildFieldAssertions(model: Model, accessor: string, modelMap?: Map<str
         if (nestedModel) {
           const nestedAccessor = `${accessor}.${fieldName(field.name)}`;
           // Recurse without modelMap to limit depth to one level
-          const nested = buildFieldAssertions(nestedModel, nestedAccessor);
+          const nested = buildFieldAssertions(nestedModel, nestedAccessor, ctx);
           assertions.push(...nested);
         }
       }
     }
   }
 
-  assertions.push(...buildCatchAllAssertions(model, accessor, modelMap));
+  assertions.push(...buildCatchAllAssertions(model, accessor, ctx, modelMap));
 
   return assertions;
 }
@@ -1145,7 +1339,12 @@ function buildFieldAssertions(model: Model, accessor: string, modelMap?: Map<str
  * value it applies the field assertions of that model, one level deep. They
  * also prove that the entry went through the deserializer of the model.
  */
-function buildCatchAllAssertions(model: Model, accessor: string, modelMap?: Map<string, Model>): string[] {
+function buildCatchAllAssertions(
+  model: Model,
+  accessor: string,
+  ctx: EmitterContext | undefined,
+  modelMap?: Map<string, Model>,
+): string[] {
   const catchAll = catchAllSample(model);
   if (!catchAll) return [];
   const map = `${accessor}.${fieldName(catchAll.field.domainName ?? catchAll.field.name)}`;
@@ -1156,7 +1355,7 @@ function buildCatchAllAssertions(model: Model, accessor: string, modelMap?: Map<
   const valueType = catchAll.valueType.kind === 'nullable' ? catchAll.valueType.inner : catchAll.valueType;
   const valueModel = valueType.kind === 'model' ? modelMap?.get(valueType.name) : undefined;
   // Recurse without modelMap to limit depth to one level
-  if (valueModel) assertions.push(...buildFieldAssertions(valueModel, `${map}?.${catchAll.key}`));
+  if (valueModel) assertions.push(...buildFieldAssertions(valueModel, `${map}?.${catchAll.key}`, ctx));
   return assertions;
 }
 
@@ -1297,6 +1496,7 @@ function buildExpectedPath(op: Operation): string {
 function buildTestPayload(
   op: Operation,
   modelMap: Map<string, Model>,
+  ctx?: EmitterContext,
 ): { camelCaseObj: string; snakeCaseObj: string } | null {
   if (!op.requestBody) return null;
 
@@ -1313,9 +1513,21 @@ function buildTestPayload(
   } else if (op.requestBody.kind === 'model') {
     model = modelMap.get(op.requestBody.name);
   }
+  if (!model && op.requestBody.kind === 'model') {
+    const requestName = op.requestBody.name;
+    model = ctx?.spec.models.find((m) => m.name === requestName);
+  }
   if (!model) return null;
 
-  const requiredFields = model.fields.filter((f) => f.required);
+  // A named enum carries its choices on the declaration, while inline
+  // enums put them on the reference. Both can supply a required body field.
+  const fields = model.fields.map((field) => {
+    const type = field.type;
+    if (type.kind !== 'enum' || type.values?.length) return field;
+    const values = ctx?.spec.enums.find((e) => e.name === type.name)?.values.map((v) => v.value);
+    return values?.length ? { ...field, type: { ...type, values } } : field;
+  });
+  const requiredFields = fields.filter((f) => f.required);
   // Only use fields that we can generate deterministic values for (primitives, enums, and nested models)
   const usableRequired = requiredFields.filter(
     (f) => fixtureValueForType(f.type, f.name, model.name, modelMap) !== null,
@@ -1331,7 +1543,7 @@ function buildTestPayload(
     // All-optional model (e.g. PATCH `Update<X>` bodies). Pick the first few
     // optional fields with available fixture values so the test asserts the
     // wire format instead of falling back to `expect(fetchBody()).toBeDefined()`.
-    const usableOptional = model.fields.filter(
+    const usableOptional = fields.filter(
       (f) => !f.required && fixtureValueForType(f.type, f.name, model.name, modelMap) !== null,
     );
     if (usableOptional.length === 0) return null;
@@ -1406,9 +1618,154 @@ function unknownVariantTestLines(model: Model, domainName: string, fixtureName: 
 }
 
 function fixtureIsHandOwned(fixturePath: string, ctx: EmitterContext): boolean {
+  return outputFileExists(fixturePath, ctx);
+}
+
+/** True when `relPath` already exists in the target/output dir (prior run's output). */
+function outputFileExists(relPath: string, ctx: EmitterContext): boolean {
   const root = ctx.outputDir ?? ctx.targetDir;
   if (!root) return false;
-  return fs.existsSync(path.join(root, fixturePath));
+  return fs.existsSync(path.join(root, relPath));
+}
+
+/**
+ * A field whose value can be reconstructed from (or asserted directly against)
+ * the wire fixture without calling a nested `(de)serialize<X>` helper: scalars,
+ * enums, literals, and maps. Arrays and nested models are excluded so the
+ * strong assertions below never trip over a value that would need a nested
+ * helper the test file doesn't import.
+ */
+function isReconstructableFromWire(ref: TypeRef): boolean {
+  if (ref.kind === 'nullable') return isReconstructableFromWire(ref.inner);
+  return ref.kind === 'primitive' || ref.kind === 'enum' || ref.kind === 'literal' || ref.kind === 'map';
+}
+
+/**
+ * Build the camelCase domain value for `field`, read from a wire-fixture
+ * variable, inverting the wire→domain conversions the serializer applies
+ * (`date-time` ⇒ `new Date(...)`, `int64` ⇒ `BigInt(...)`, snake_case ⇒
+ * camelCase, recursively through nested models and arrays). This is what lets a
+ * serialize-only test feed the serializer the domain shape it actually expects
+ * instead of the snake_case wire object — passing the raw fixture would
+ * dereference `undefined` (e.g. `model.occurredAt.toISOString()`) and throw.
+ */
+function domainValueFromWire(field: Field, fixtureVar: string, modelMap?: Map<string, Model>): string {
+  const access = `${fixtureVar}.${wireFieldName(field.name)}`;
+  const expr = domainValueExpr(field.type, access, modelMap, new Set());
+  if (expr === access) return access;
+  // An optional field may be absent on the wire; guard so the inversion doesn't
+  // run on `undefined` (the nullable case below guards explicit nulls).
+  return field.required ? expr : `${access} != null ? ${expr} : undefined`;
+}
+
+/** Recursively invert wire→domain conversions for `type`, reading from `access`. */
+function domainValueExpr(
+  type: TypeRef,
+  access: string,
+  modelMap: Map<string, Model> | undefined,
+  seen: Set<string>,
+): string {
+  if (type.kind === 'nullable') {
+    const inner = domainValueExpr(type.inner, access, modelMap, seen);
+    return inner === access ? access : `${access} != null ? ${inner} : undefined`;
+  }
+  if (type.kind === 'primitive' && type.format === 'date-time') return `new Date(${access} as string)`;
+  if (type.kind === 'primitive' && type.format === 'int64') return `BigInt(${access} as string | number)`;
+  if (type.kind === 'array') {
+    const itemExpr = domainValueExpr(type.items, 'item', modelMap, seen);
+    // Parenthesize the arrow body so an object-literal item (`{ ... }`) isn't
+    // parsed as a block statement.
+    return itemExpr === 'item' ? access : `(${access} as any[]).map((item) => (${itemExpr}))`;
+  }
+  if (type.kind === 'model' && modelMap) {
+    const model = modelMap.get(type.name);
+    // Bail to passthrough on unknown or self-referential models (a cycle would
+    // recurse forever building the object literal).
+    if (!model || seen.has(type.name)) return access;
+    const next = new Set(seen).add(type.name);
+    const base = `(${access} as any)`;
+    const seenKeys = new Set<string>();
+    const parts: string[] = [];
+    for (const f of model.fields) {
+      const camel = domainFieldName(f);
+      if (seenKeys.has(camel)) continue;
+      seenKeys.add(camel);
+      const fAccess = `${base}.${wireFieldName(f.name)}`;
+      let fExpr = domainValueExpr(f.type, fAccess, modelMap, next);
+      if (fExpr !== fAccess && !f.required) fExpr = `${fAccess} != null ? ${fExpr} : undefined`;
+      parts.push(`${camel}: ${fExpr}`);
+    }
+    return `{ ${parts.join(', ')} }`;
+  }
+  return access;
+}
+
+/**
+ * Whether every field of `type` can be soundly reconstructed from the wire
+ * fixture (recursively), so a serialize-only test can assert the exact wire
+ * output. Unions can't be reconstructed (variant ambiguity) and remapped enums
+ * need a wire→domain mapping the reconstruction doesn't apply, so either makes
+ * the round-trip inexact — fall back to a `toBeDefined()` smoke check there.
+ */
+function isReconstructableTree(
+  ref: TypeRef,
+  modelMap: Map<string, Model>,
+  ctx: EmitterContext | undefined,
+  seen: Set<string> = new Set(),
+): boolean {
+  if (ref.kind === 'nullable') return isReconstructableTree(ref.inner, modelMap, ctx, seen);
+  if (ref.kind === 'array') return isReconstructableTree(ref.items, modelMap, ctx, seen);
+  if (ref.kind === 'enum') return !(ctx && enumValueRemap(ctx, ref.name));
+  if (ref.kind === 'model') {
+    const model = modelMap.get(ref.name);
+    if (!model) return false;
+    if (seen.has(ref.name)) return true;
+    const next = new Set(seen).add(ref.name);
+    return model.fields.every((f) => isReconstructableTree(f.type, modelMap, ctx, next));
+  }
+  return ref.kind === 'primitive' || ref.kind === 'literal' || ref.kind === 'map';
+}
+
+/**
+ * Assertion that a deserialized domain field equals its wire-fixture source,
+ * undoing the wire→domain conversion (`Date` compared via `toISOString()`,
+ * `int64` via `BigInt(...)`). Only meaningful for reconstructable fields.
+ */
+function deserializeFieldAssertion(field: Field, ctx: EmitterContext | undefined): string {
+  const camel = domainFieldName(field);
+  const wire = wireFieldName(field.name);
+  // A nullable/optional field can deserialize to null/undefined when the wire
+  // value is null, so the conversion (`.toISOString()`, `BigInt(...)`) must be
+  // guarded — otherwise the generated assertion throws on a null fixture value.
+  const mayBeAbsent = field.type.kind === 'nullable' || !field.required;
+  let t = field.type;
+  if (t.kind === 'nullable') t = t.inner;
+  // A remapped enum deserializes wire→domain, so the round-trip must map the
+  // fixture's wire value to the expected domain value rather than compare raw.
+  const enumRemap = ctx && t.kind === 'enum' ? enumValueRemap(ctx, t.name) : undefined;
+  if (enumRemap) {
+    // `String(...)` on the comparison subject because the wire field is typed
+    // as the mapped domain enum (single domain type), so comparing it directly
+    // to a raw wire literal like `'linked'` would trip TS2367 (no overlap).
+    const mapped = Object.entries(enumRemap).reduceRight(
+      (els, [w, d]) => `String(fixture.${wire}) === '${w}' ? '${d}' : ${els}`,
+      `fixture.${wire}`,
+    );
+    return mayBeAbsent
+      ? `    expect(deserialized.${camel} ?? null).toEqual((${mapped}) ?? null);`
+      : `    expect(deserialized.${camel}).toEqual(${mapped});`;
+  }
+  if (t.kind === 'primitive' && t.format === 'date-time') {
+    return mayBeAbsent
+      ? `    expect(deserialized.${camel}?.toISOString() ?? null).toEqual(fixture.${wire} ?? null);`
+      : `    expect(deserialized.${camel}.toISOString()).toEqual(fixture.${wire});`;
+  }
+  if (t.kind === 'primitive' && t.format === 'int64') {
+    return mayBeAbsent
+      ? `    expect(deserialized.${camel} ?? null).toEqual(fixture.${wire} != null ? BigInt(fixture.${wire}) : null);`
+      : `    expect(deserialized.${camel}).toEqual(BigInt(fixture.${wire}));`;
+  }
+  return `    expect(deserialized.${camel}).toEqual(fixture.${wire});`;
 }
 
 /**
@@ -1417,6 +1774,7 @@ function fixtureIsHandOwned(fixturePath: string, ctx: EmitterContext): boolean {
  */
 function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
   const files: GeneratedFile[] = [];
+  const modelMap = new Map(spec.models.map((m) => [m.name, m]));
   const modelToService = assignModelsToServices(spec.models, spec.services, ctx.modelHints);
   const serviceNameMap = new Map<string, string>();
   for (const service of spec.services) {
@@ -1431,15 +1789,47 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
   // Skip models unreachable from non-event services (no model/serializer files generated).
   const nonEventReachable = computeNonEventReachable(spec.services, spec.models);
   const generatedSerializerModels = (ctx as any)._generatedSerializerModels as Set<string> | undefined;
+
+  // Base eligibility: a model that can carry a serializer round-trip test at all.
+  const baseEligible = (m: Model) =>
+    nonEventReachable.has(m.name) && modelNeedsRoundTripTest(m) && !isListMetadataModel(m) && !isListWrapperModel(m);
+
+  // Regenerated THIS run: owned services + models whose baseline gained fields
+  // (and, with no baseline at all, everything — standalone/smoke runs). These
+  // are the models whose serializer FILES this run (re)writes, and thus the ones
+  // that make a dir's `serializers.spec.ts` get rewritten.
+  const isRegenerated = (m: Model) =>
+    generatedSerializerModels?.has(m.name) ??
+    (modelHasNewFields(m, ctx) || isNodeOwnedService(ctx, modelToService.get(m.name)));
+
+  // Dirs whose `serializers.spec.ts` will be rewritten this run: those with a
+  // regenerated, testable model whose fixture is already on disk (mirrors the
+  // per-model fixture gate below). Dirs with none are never touched, so their
+  // on-disk test file is left byte-for-byte intact.
+  const activeDirs = new Set<string>();
+  for (const m of spec.models) {
+    if (!baseEligible(m) || !isRegenerated(m)) continue;
+    const dir = resolveDir(modelToService.get(m.name));
+    if (!fixtureIsHandOwned(`src/${dir}/fixtures/${fileName(m.name)}.json`, ctx)) continue;
+    activeDirs.add(dir);
+  }
+
+  // Within a rewritten dir, cover EVERY testable model whose serializer file
+  // exists on disk after this run — regenerated now, OR unchanged this run but
+  // still present on disk. Node's ownership ratchet only skips RE-EMITTING an
+  // unchanged model's serializer; it does not remove the file. Overwriting the
+  // dir's aggregate spec with just the regenerated subset would silently delete
+  // the unchanged models' round-trip coverage on every partial regen — the same
+  // scoped-drop fixed in the Ruby/Python emitters. The per-model fixture gate
+  // below still applies, so a retained model with no on-disk fixture is skipped.
   const eligibleModels = spec.models.filter((m) => {
-    const service = modelToService.get(m.name);
-    return (
-      nonEventReachable.has(m.name) &&
-      modelNeedsRoundTripTest(m) &&
-      !isListMetadataModel(m) &&
-      !isListWrapperModel(m) &&
-      (generatedSerializerModels?.has(m.name) ?? (modelHasNewFields(m, ctx) || isNodeOwnedService(ctx, service)))
-    );
+    if (!baseEligible(m) || isHandOwnedType(ctx, m.name)) return false;
+    const dir = resolveDir(modelToService.get(m.name));
+    if (!activeDirs.has(dir)) return false;
+    if (isRegenerated(m)) return true;
+    // Unchanged this run: retain only if its serializer file is still on disk,
+    // so the `(de)serialize<X>` import the test emits resolves.
+    return outputFileExists(`src/${dir}/serializers/${fileName(m.name)}.serializer.ts`, ctx);
   });
 
   if (eligibleModels.length === 0) return files;
@@ -1532,22 +1922,52 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
 
       if (deserializeOnlyModels.has(model.name)) {
         // Deserialize-only test for hand-owned fixtures or models without a serializer.
+        // Assert the wire→domain mapping on every reconstructable required field
+        // (snake_case → camelCase, `Date`/`BigInt` conversions) rather than a
+        // bare `toBeDefined()`, which passes even when the mapping is wrong.
+        const assertableFields = model.fields.filter((f) => f.required && isReconstructableFromWire(f.type));
         lines.push(`describe('${domainName}Serializer', () => {`);
         lines.push("  it('deserializes correctly', () => {");
         lines.push(`    const fixture = ${fixtureName} as ${wireName};`);
         lines.push(`    const deserialized = deserialize${domainName}(fixture);`);
-        lines.push('    expect(deserialized).toBeDefined();');
+        if (assertableFields.length > 0) {
+          for (const field of assertableFields) lines.push(deserializeFieldAssertion(field, ctx));
+        } else {
+          lines.push('    expect(deserialized).toBeDefined();');
+        }
         if (catchAllAssertion) lines.push(`    ${catchAllAssertion}`);
         lines.push('  });');
         lines.push(...unknownVariantTestLines(model, domainName, fixtureName, wireName));
         lines.push('});');
       } else if (serializeOnlyModels.has(model.name)) {
         // Serialize-only test for request-body-only models without a deserializer.
+        // Feeding the snake_case wire fixture straight into the serializer is
+        // unsound: mismatched keys map to `undefined` (silently passing a bare
+        // `toBeDefined()`) and converted fields crash it outright
+        // (`model.occurredAt.toISOString()` on an absent `occurredAt`).
+        // Reconstruct the camelCase domain model from the fixture instead —
+        // recursively, through nested models and arrays — and assert the exact
+        // serialized wire output when the shape round-trips losslessly.
+        const fullyReconstructable =
+          model.fields.length > 0 && model.fields.every((f) => isReconstructableTree(f.type, modelMap, ctx));
+        const seen = new Set<string>();
         lines.push(`describe('${domainName}Serializer', () => {`);
         lines.push("  it('serializes correctly', () => {");
         lines.push(`    const fixture = ${fixtureName} as ${wireName};`);
-        lines.push(`    const serialized = serialize${domainName}(fixture as any);`);
-        lines.push('    expect(serialized).toBeDefined();');
+        lines.push('    const model = {');
+        for (const field of model.fields) {
+          const camel = domainFieldName(field);
+          if (seen.has(camel)) continue;
+          seen.add(camel);
+          lines.push(`      ${camel}: ${domainValueFromWire(field, 'fixture', modelMap)},`);
+        }
+        lines.push('    };');
+        lines.push(`    const serialized = serialize${domainName}(model as any);`);
+        if (fullyReconstructable) {
+          lines.push('    expect(serialized).toEqual(expect.objectContaining(fixture));');
+        } else {
+          lines.push('    expect(serialized).toBeDefined();');
+        }
         lines.push('  });');
         lines.push('});');
       } else {

@@ -87,7 +87,11 @@ import {
 } from '../shared/resolved-ops.js';
 import { generateWrapperMethods, collectWrapperResponseModels } from './wrappers.js';
 import { mountTargetDescription } from '../shared/mount-docs.js';
-import { buildNodePathExpression } from './path-expression.js';
+import {
+  buildNodePathExpression,
+  ENCODE_PATH_PARAMETER_PATH,
+  ENCODE_PATH_PARAMETER_SOURCE,
+} from './path-expression.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { isNodeOwnedService, operationOverrideFor, planOperationFor } from './options.js';
 import { isDeleteWithoutResponse } from '../shared/delete-response.js';
@@ -439,6 +443,9 @@ function preferredBaselineTypeName(ctx: EmitterContext, typeName: string | undef
       }
     | undefined;
   const sourceFile = baselineTypeSourceFile(ctx, typeName);
+  // An SDK method can use an internal type omitted from the public barrel.
+  // Fall back to the IR for both the import and the signature in that case.
+  if (!sourceFile && !surface?.interfaces?.[typeName] && !surface?.typeAliases?.[typeName]) return undefined;
   for (const [alias, info] of Object.entries(surface?.typeAliases ?? {})) {
     if (info.value !== typeName) continue;
     if (sourceFile && info.sourceFile !== sourceFile) continue;
@@ -830,6 +837,15 @@ export function generateResources(services: Service[], ctx: EmitterContext): Gen
     files.push(...generateOptionsInterfaces(service, ctx, topLevelEnumNames));
   }
 
+  // Any resource method that interpolates a path param calls the shared
+  // encodePathParameter helper. Emit the helper alongside the resources so a
+  // fresh SDK (or a fixture SDK in tests) is self-contained; when the target
+  // SDK already carries a hand-written copy, the live-surface filter drops
+  // this emission and the SDK's copy stays authoritative.
+  if (files.some((f) => f.content.includes('${encodePathParameter('))) {
+    files.push({ path: ENCODE_PATH_PARAMETER_PATH, content: ENCODE_PATH_PARAMETER_SOURCE });
+  }
+
   return files;
 }
 
@@ -986,7 +1002,7 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
     // compile errors. Redundant imports are harmless (eslint --fix prunes
     // them post-generation via `formatCommand`).
 
-    const baselinePaginatedItemType = existingOptions
+    const baselinePaginatedItemType = plan.isPaginated
       ? preferredBaselineTypeName(ctx, autoPaginatableItemType(baselineMethod?.returnType))
       : undefined;
     if (plan.isPaginated && baselinePaginatedItemType) {
@@ -1414,7 +1430,7 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
     lines.push(...docComment(service.description));
   }
   lines.push(`export class ${serviceClass} {`);
-  lines.push('  constructor(private readonly workos: WorkOS) {}');
+  if (!ignoredMethodNames.has('constructor')) lines.push('  constructor(private readonly workos: WorkOS) {}');
 
   for (const { op, plan, method } of plans) {
     lines.push('');
@@ -1433,6 +1449,14 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
   }
 
   lines.push('}');
+
+  // Path expressions (methods and wrappers alike) wrap every interpolated
+  // path param in the SDK's shared encodePathParameter helper; import it only
+  // when at least one rendered body actually uses it — the check runs on the
+  // assembled content because wrapper methods can introduce the only usage.
+  if (lines.some((line) => line.includes('${encodePathParameter('))) {
+    lines.splice(1, 0, "import { encodePathParameter } from '../common/utils/encode-path-parameter';");
+  }
 
   return { path: resourcePath, content: lines.join('\n'), skipIfExists: true };
 }
@@ -1667,7 +1691,14 @@ function renderMethod(
           // When the body is folded into an options-style param (not 'payload'),
           // expand individual fields so IDEs surface per-field documentation.
           if (bodyParamName !== 'payload' && bodyModel) {
+            // A baseline-preserved (curated) options type drops deprecated fields
+            // — the emitter is not regenerating the interface, so documenting a
+            // deprecated spec field would reference one the public type omits
+            // (e.g. AuditLogExportOptions has no `actors`). Mirror the curated
+            // baseline by skipping deprecated fields in that case.
+            const optionTypeIsCurated = optionInfo?.generated === false;
             for (const bField of bodyModel.fields) {
+              if (optionTypeIsCurated && bField.deprecated) continue;
               const fName = `${bodyParamName}.${fieldName(bField.name)}`;
               const deprecatedPrefix = bField.deprecated ? '(deprecated) ' : '';
               if (bField.description) {
@@ -1842,6 +1873,26 @@ function renderMethod(
   return lines;
 }
 
+/** Whether the resolved SDK behavior asks for auto-generated idempotency keys on POSTs. */
+function autoGeneratesIdempotencyKey(ctx: EmitterContext): boolean {
+  return ctx.spec.sdk?.idempotency?.autoGenerateForPost ?? false;
+}
+
+/**
+ * Fields to spread into an idempotent POST's trailing `RequestOptions` object,
+ * or `[]` when the operation is not an idempotent POST. Always forwards the
+ * caller-supplied `requestOptions`; when the SDK behavior opts in, it also
+ * auto-generates an `Idempotency-Key` so retries on 5xx don't duplicate writes.
+ */
+function idempotencyOptionFields(plan: OperationPlan, ctx: EmitterContext): string[] {
+  if (!plan.isIdempotentPost) return [];
+  const fields = ['...requestOptions'];
+  if (autoGeneratesIdempotencyKey(ctx)) {
+    fields.push('idempotencyKey: requestOptions.idempotencyKey ?? `workos-node-${globalThis.crypto.randomUUID()}`');
+  }
+  return fields;
+}
+
 function renderOptionsObjectMethod(
   lines: string[],
   op: Operation,
@@ -1869,7 +1920,15 @@ function renderOptionsObjectMethod(
     Object.keys(getOpDefaults(resolvedOp)).length > 0 ||
     getOpInferFromClient(resolvedOp).length > 0;
   const queryExpr = hasQuery ? renderQueryExprWithOptions(visibleQueryParams, optionParam.optional, resolvedOp) : null;
-  const queryOptionsArg = queryExpr ? `, { query: ${queryExpr} }` : '';
+  // Idempotent POSTs accept a trailing `requestOptions: PostOptions` param and
+  // forward it (merged with any query) so callers can supply — and the client
+  // can auto-generate — an Idempotency-Key. Mirrors renderBodyMethod's payload
+  // path. For non-idempotent ops `idempotencyFields` is empty, so this collapses
+  // to the original `{ query: ... }` (or nothing).
+  const idempotencyFields = idempotencyOptionFields(plan, ctx);
+  const requestOptionsParam = idempotencyFields.length ? ', requestOptions: PostOptions = {}' : '';
+  const trailingOptionParts = [...idempotencyFields, ...(queryExpr ? [`query: ${queryExpr}`] : [])];
+  const queryOptionsArg = trailingOptionParts.length ? `, { ${trailingOptionParts.join(', ')} }` : '';
   // `WorkOS.delete(path, query)` and `WorkOS.deleteWithResponse(path, query)`
   // take the query record itself. Each other verb takes an options object
   // that holds the record under `query`.
@@ -1973,7 +2032,7 @@ function renderOptionsObjectMethod(
     }
 
     if (!responseModel) {
-      lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): Promise<void> {`);
+      lines.push(`  async ${method}(${renderOptionsParam(optionParam)}${requestOptionsParam}): Promise<void> {`);
       renderOptionsObjectDestructure(lines, [...pathBindings, ...queryBindings], 'payload');
       const bodyParam = renderOptionsObjectBodyFieldMap(lines, bodyFieldMap);
       bodyExpr = bodyArgExprWithParam(bodyExpr, bodyParam);
@@ -1992,7 +2051,7 @@ function renderOptionsObjectMethod(
       : `deserialize${responseModel}(data)`;
     const finalReturnExpr = override?.returnDataProperty ? `${returnExpr}.${override.returnDataProperty}` : returnExpr;
 
-    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): ${methodReturnType} {`);
+    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}${requestOptionsParam}): ${methodReturnType} {`);
     renderOptionsObjectDestructure(lines, [...pathBindings, ...queryBindings], 'payload');
     const bodyParam = renderOptionsObjectBodyFieldMap(lines, bodyFieldMap);
     bodyExpr = bodyArgExprWithParam(bodyExpr, bodyParam);
@@ -2019,7 +2078,7 @@ function renderOptionsObjectMethod(
       : `deserialize${responseModel}(data)`;
     const finalReturnExpr = override?.returnDataProperty ? `${returnExpr}.${override.returnDataProperty}` : returnExpr;
 
-    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): ${methodReturnType} {`);
+    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}${requestOptionsParam}): ${methodReturnType} {`);
     renderOptionsObjectDestructure(lines, pathBindings);
     // POST/PUT/PATCH require the entity argument even without a request body —
     // the client signature is `post(path, entity, options?)`, so a body-less
@@ -2044,7 +2103,7 @@ function renderOptionsObjectMethod(
   // fall through to the positional renderVoidMethod, which is inconsistent with
   // the options-object surface the rest of an owned service uses.
   {
-    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): Promise<void> {`);
+    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}${requestOptionsParam}): Promise<void> {`);
     renderOptionsObjectDestructure(lines, pathBindings);
     const emptyBodyArg = httpMethodNeedsBody(op.httpMethod) ? ', {}' : '';
     lines.push(`    await this.workos.${op.httpMethod}(${pathStr}${emptyBodyArg}${queryOptionsArg});`);
@@ -2290,19 +2349,17 @@ function renderBodyMethod(
 
   lines.push(`  async ${method}(${paramsStr}): Promise<${returnType}> {`);
   if (plan.isIdempotentPost) {
-    if (hasCustomEncoding) {
-      lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}, ${entityType}>(`);
-      lines.push(`      ${pathStr},`);
-      lines.push(`      ${bodyExpr},`);
-      lines.push(`      { ...requestOptions${encodingOption} },`);
-      lines.push('    );');
-    } else {
-      lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}, ${entityType}>(`);
-      lines.push(`      ${pathStr},`);
-      lines.push(`      ${bodyExpr},`);
-      lines.push('      requestOptions,');
-      lines.push('    );');
-    }
+    // Forward requestOptions (auto-generating an Idempotency-Key when the SDK
+    // behavior opts in), merged with any non-json encoding option.
+    const optionFields = [
+      ...idempotencyOptionFields(plan, ctx),
+      ...(hasCustomEncoding ? [encodingOption.slice(2)] : []),
+    ];
+    lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}, ${entityType}>(`);
+    lines.push(`      ${pathStr},`);
+    lines.push(`      ${bodyExpr},`);
+    lines.push(`      { ${optionFields.join(', ')} },`);
+    lines.push('    );');
   } else {
     if (hasCustomEncoding) {
       lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}, ${entityType}>(`);

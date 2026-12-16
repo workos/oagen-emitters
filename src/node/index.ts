@@ -18,7 +18,12 @@ import { generateClient } from './client.js';
 import { generateTests as generateTestFiles } from './tests.js';
 import { enrichModelsFromSpec, getSyntheticEnums } from '../shared/model-utils.js';
 import { flattenDiscriminatedUnionFields } from '../shared/union-flatten.js';
-import { planDiscriminatedModels, generateDiscriminatedFiles } from './discriminated-models.js';
+import {
+  planDiscriminatedModels,
+  generateDiscriminatedFiles,
+  discriminatedFixtureBranches,
+  discriminatedTestBranches,
+} from './discriminated-models.js';
 import {
   buildLiveSurface,
   emptyLiveSurface,
@@ -32,6 +37,8 @@ import {
   setBaselineDeclaredNames,
   setAdoptedModelNames,
   setDiscriminatedModelNames,
+  setDiscriminatedFixtureBranches,
+  setDiscriminatedTestBranches,
   setStructurallyRenamedDomainNames,
   resolveInterfaceName,
   toPascalCase,
@@ -39,9 +46,9 @@ import {
 import { withNodeOperationOverrides } from './node-overrides.js';
 import { markVariantDispatchers } from './variant-dispatch.js';
 import { lossyBaseViewOf, type LossyDiscriminatedBases } from '../shared/discriminated-base.js';
-import { isNodeOwnedService, nodeOptions } from './options.js';
-import { setInlineEnumUnions, setDomainNameResolver } from './type-map.js';
-import { groupByMount } from '../shared/resolved-ops.js';
+import { isNodeOwnedService, nodeOptions, remappedEnumNames } from './options.js';
+import { setInlineEnumUnions, setDomainNameResolver, setRemappedEnumNames } from './type-map.js';
+import { groupByMount, isMountInScope } from '../shared/resolved-ops.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
 import { assignModelsToServices, createServiceDirResolver, relativeImport } from './utils.js';
 import { fileName } from './naming.js';
@@ -151,6 +158,10 @@ function getSurface(ctx: EmitterContext): LiveSurface {
   // test files dangling — see admin-portal.spec.ts referencing `.SSO`.
   // Pass an empty map; type-map will fall back to emitting the symbol name.
   setInlineEnumUnions(new Map());
+  // Tell `mapWireTypeRef` which enums have a wire companion (`<Enum>Response`)
+  // so `*Response` interface fields reference the raw-wire type, not the
+  // remapped domain type. See NodeEmitterOptions.enumValueRemaps.
+  setRemappedEnumNames(remappedEnumNames(ctx));
   setAdoptedModelNames(computeAdoptedModelNames(ctx, surface));
 
   // Pre-compute which domain names the resolver reaches via structural
@@ -275,6 +286,13 @@ function buildLiveSurfacePolicy(ctx: EmitterContext, surface: LiveSurface): Live
     ? computeAdoptedServiceDirs(ctx, surface)
     : new Set<string>();
   const ownedServiceDirs = computeOwnedServiceDirs(ctx);
+  const scopedDirs = ctx.scopedServices?.size ? computeOwnedServiceDirs(ctx, true) : undefined;
+  const oagenOwnedDirs = topLevelDirs(surface.autogenFiles);
+  if (scopedDirs) {
+    for (const dir of oagenOwnedDirs) {
+      if (!scopedDirs.has(dir)) oagenOwnedDirs.delete(dir);
+    }
+  }
   for (const dir of ownedServiceDirs) {
     for (const relPath of surface.files) {
       if (topLevelDir(relPath) === dir) managedPaths.add(relPath);
@@ -286,14 +304,14 @@ function buildLiveSurfacePolicy(ctx: EmitterContext, surface: LiveSurface): Live
     hasExistingSdk,
     adoptedServiceDirs,
     ownedServiceDirs,
-    oagenOwnedDirs: topLevelDirs(surface.autogenFiles),
+    oagenOwnedDirs,
     regenerateOwnedTests: nodeOptions(ctx).regenerateOwnedTests === true,
   };
 }
 
-function computeOwnedServiceDirs(ctx: EmitterContext): Set<string> {
+function computeOwnedServiceDirs(ctx: EmitterContext, includeUnowned = false): Set<string> {
   const dirs = new Set<string>();
-  if ((nodeOptions(ctx).ownedServices ?? []).length === 0) return dirs;
+  if (!includeUnowned && (nodeOptions(ctx).ownedServices ?? []).length === 0) return dirs;
 
   const mountGroups = groupByMount(ctx);
   const services =
@@ -307,7 +325,8 @@ function computeOwnedServiceDirs(ctx: EmitterContext): Set<string> {
 
   for (const service of services) {
     const resourceName = resolveResourceClassName(service, ctx);
-    if (!isNodeOwnedService(ctx, service.name, resourceName)) continue;
+    if (!isMountInScope(service.name, ctx) || (!includeUnowned && !isNodeOwnedService(ctx, service.name, resourceName)))
+      continue;
     dirs.add(resolveResourceDir(service, ctx));
     dirs.add(resolveDir(service.name));
   }
@@ -328,7 +347,7 @@ function computeAdoptedServiceDirs(ctx: EmitterContext, surface: LiveSurface): S
   const { resolveDir } = createServiceDirResolver(ctx.spec.models, ctx.spec.services, ctx);
 
   for (const service of services) {
-    if (service.operations.length === 0) continue;
+    if (!isMountInScope(service.name, ctx) || service.operations.length === 0) continue;
 
     const resourceName = resolveResourceClassName(service, ctx);
     if (surface.classes.has(resourceName) || ctx.apiSurface?.classes?.[resourceName]) continue;
@@ -400,7 +419,8 @@ function extractRelativeImportPaths(content: string, fromPath: string): string[]
   const re = /from\s+['"](\.[^'"]+)['"]/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(content)) !== null) {
-    paths.push(path.normalize(path.join(dir, match[1])) + '.ts');
+    const target = path.normalize(path.join(dir, match[1]));
+    paths.push(target.endsWith('.json') ? target : target + '.ts');
   }
   return paths;
 }
@@ -445,6 +465,20 @@ function applyLiveSurface(files: GeneratedFile[], ctx: EmitterContext, surface: 
 
   for (const f of files) {
     const ownedPath = isOwnedPath(f.path, policy);
+    // A scoped migration must leave the other services' files alone, even
+    // when the config allows adopting them on a full run. Keep new shared
+    // dependencies referenced by the selected service.
+    const dir = topLevelDir(f.path);
+    if (
+      ctx.scopedServices?.size &&
+      policy.hasExistingSdk &&
+      dir &&
+      !ownedPath &&
+      !policy.adoptedServiceDirs.has(dir) &&
+      !policy.oagenOwnedDirs.has(dir) &&
+      (surface.files.has(f.path) || !dependencyAllowedPaths.has(f.path))
+    )
+      continue;
     if (f.integrateTarget === false) continue;
     if (surface.protectedFiles.has(f.path)) continue;
     if (
@@ -479,7 +513,7 @@ function applyLiveSurface(files: GeneratedFile[], ctx: EmitterContext, surface: 
       const isManagedDir = ownedPath || isAdoptedDir;
       if (surface.files.has(f.path) && !surface.autogenFiles.has(f.path) && !(ownedPath && policy.regenerateOwnedTests))
         continue;
-      if (!isManagedDir && !surface.autogenFiles.has(f.path)) continue;
+      if (!isManagedDir && !surface.autogenFiles.has(f.path) && !dependencyAllowedPaths.has(f.path)) continue;
       if (isManagedDir && !policy.regenerateOwnedTests) continue;
     }
 
@@ -731,6 +765,9 @@ function repairUnresolvableStatement(
  *    ownership in-place; the next prune cycle will clear the manifest entry).
  */
 function carryForwardManagedFiles(ctx: EmitterContext, surface: LiveSurface): GeneratedFile[] {
+  // The engine merges scoped manifest records. Re-emitting skipped files
+  // here would also give the writer a chance to change their headers.
+  if (ctx.scopedServices?.size) return [];
   const priorPaths = ctx.priorTargetManifestPaths;
   if (!priorPaths || priorPaths.size === 0) return [];
 
@@ -790,6 +827,57 @@ function enrichModelsForNode(models: Model[], lossy: LossyDiscriminatedBases): M
   return markVariantDispatchers(flattenDiscriminatedUnionFields(restored), lossy);
 }
 
+/**
+ * Add each discriminated-union serializer's `export *` line to the matching
+ * `src/<dir>/serializers/index.ts` barrel. The barrel is built inside
+ * `generateModelsAndSerializers` before `generateDiscriminatedFiles` runs, and
+ * its on-disk rescan deliberately skips auto-generated files in owned dirs, so
+ * the union serializer (e.g. `deserializeDataIntegrationAccessTokenResponse`)
+ * would otherwise never be re-exported from the barrel. Mutates `standardFiles`.
+ */
+function mergeDiscriminatedSerializersIntoBarrels(standardFiles: GeneratedFile[], discFiles: GeneratedFile[]): void {
+  const serializerRe = /^src\/([^/]+)\/serializers\/(.+)\.serializer\.ts$/;
+  const stemsByDir = new Map<string, Set<string>>();
+  for (const f of discFiles) {
+    const m = f.path.match(serializerRe);
+    if (!m) continue;
+    const [, dir, stem] = m;
+    (stemsByDir.get(dir) ?? stemsByDir.set(dir, new Set()).get(dir)!).add(stem);
+  }
+  if (stemsByDir.size === 0) return;
+
+  const barrelByDir = new Map<string, GeneratedFile>();
+  for (const f of standardFiles) {
+    const m = f.path.match(/^src\/([^/]+)\/serializers\/index\.ts$/);
+    if (m) barrelByDir.set(m[1], f);
+  }
+
+  const stemRe = /^export \* from '\.\/(.+)\.serializer';$/;
+  for (const [dir, discStems] of stemsByDir) {
+    const existing = barrelByDir.get(dir);
+    // Merge by stem and sort by stem, matching the barrel builder in
+    // `generateSerializers` (models.ts), so adding a discriminated serializer
+    // doesn't reorder the rest and regeneration stays idempotent.
+    const stems = new Set<string>(discStems);
+    if (existing) {
+      for (const line of existing.content.split('\n')) {
+        const m = line.match(stemRe);
+        if (m) stems.add(m[1]);
+      }
+    }
+    const content =
+      [...stems]
+        .sort()
+        .map((stem) => `export * from './${stem}.serializer';`)
+        .join('\n') + '\n';
+    if (existing) {
+      existing.content = content;
+    } else {
+      standardFiles.push({ path: `src/${dir}/serializers/index.ts`, content, overwriteExisting: true });
+    }
+  }
+}
+
 export const nodeEmitter: Emitter = {
   language: 'node',
 
@@ -814,8 +902,19 @@ export const nodeEmitter: Emitter = {
     // A variant dispatcher keeps its IR name too: the structural matcher must
     // not give it the name of a baseline interface.
     setDiscriminatedModelNames(new Set([...discriminatedNames, ...lossy.keys()]));
+    // The fixture pass (a separate hook) needs each union's first-branch shape
+    // to emit one valid branch instead of merging variants; share it via the
+    // same module-global channel as the discriminated name set.
+    setDiscriminatedFixtureBranches(discriminatedFixtureBranches(discPlans));
+    // The test pass needs every branch (not just the first) to emit a test per
+    // union arm; share it via the same module-global channel.
+    setDiscriminatedTestBranches(discriminatedTestBranches(discPlans));
     const standardFiles = generateModelsAndSerializers(enriched, nodeCtx);
     const discFiles = generateDiscriminatedFiles(discPlans, nodeCtx);
+    // `generateModelsAndSerializers` builds the per-directory `serializers`
+    // barrel from the files IT produced, so the separately-generated
+    // discriminated-union serializers are missing from it. Splice them in.
+    mergeDiscriminatedSerializersIntoBarrels(standardFiles, discFiles);
     return applyLiveSurface([...standardFiles, ...discFiles], nodeCtx, surface);
   },
 

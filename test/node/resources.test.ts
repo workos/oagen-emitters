@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { gitQuiet, initTempRepo } from '../shared/git.js';
-import type { EmitterContext, ApiSpec, Service, Model } from '@workos/oagen';
+import type { EmitterContext, ApiSpec, Service, Model, TypeRef } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 import { nodeEmitter } from '../../src/node/index.js';
 import {
@@ -104,6 +104,54 @@ describe('generateResources', () => {
       'async getOrganization(options: GetOrganizationOptions): Promise<Organization>',
     );
     expect(resourceFile!.content).toContain('deserializeOrganization(data)');
+  });
+
+  it('wraps path params in encodePathParameter and emits the shared helper', () => {
+    const services: Service[] = [
+      {
+        name: 'Organizations',
+        operations: [
+          {
+            name: 'deleteOrganization',
+            httpMethod: 'delete',
+            path: '/organizations/{id}',
+            pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+            queryParams: [],
+            headerParams: [],
+            response: { kind: 'primitive', type: 'unknown' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ];
+
+    const spec: ApiSpec = { ...emptySpec, services };
+    const result = generateResources(services, { ...ctx, spec });
+
+    const resourceFile = result.find((f) => f.path.includes('organizations.ts'));
+    expect(resourceFile).toBeDefined();
+    // Bare encodeURIComponent passes '.'/'..' through and the WHATWG URL
+    // parser collapses them — path params must go through the shared helper.
+    expect(resourceFile!.content).toContain('`/organizations/${encodePathParameter(id)}`');
+    expect(resourceFile!.content).not.toContain('encodeURIComponent(');
+    expect(resourceFile!.content).toContain(
+      "import { encodePathParameter } from '../common/utils/encode-path-parameter';",
+    );
+
+    const helperFile = result.find((f) => f.path === 'src/common/utils/encode-path-parameter.ts');
+    expect(helperFile).toBeDefined();
+    expect(helperFile!.content).toContain('export function encodePathParameter(value: string): string');
+  });
+
+  it('omits the encodePathParameter import and helper when no method has path params', () => {
+    const spec: ApiSpec = { ...emptySpec, services: [connectService] };
+    const result = generateResources([connectService], { ...ctx, spec });
+
+    const resourceFile = result.find((f) => f.path.includes('connect.ts'));
+    expect(resourceFile).toBeDefined();
+    expect(resourceFile!.content).not.toContain('encodePathParameter');
+    expect(result.some((f) => f.path === 'src/common/utils/encode-path-parameter.ts')).toBe(false);
   });
 
   it('generates DELETE method returning void', () => {
@@ -397,9 +445,9 @@ describe('generateResources', () => {
     expect(resourceFile).toBeDefined();
     const content = resourceFile!.content;
     expect(content).toContain('const { organizationId, groupId, organizationMembershipId } = options;');
-    expect(content).toContain('${encodeURIComponent(organizationMembershipId)}');
+    expect(content).toContain('${encodePathParameter(organizationMembershipId)}');
     expect(content).not.toContain('organizationMembershipId: omId');
-    expect(content).not.toContain('encodeURIComponent(omId)');
+    expect(content).not.toContain('encodePathParameter(omId)');
   });
 
   it('drops brand-new service paths in an existing SDK by default', () => {
@@ -768,14 +816,14 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
       '    return new AutoPaginatable(',
       '      await fetchAndDeserialize<AuditLogSchemaResponse, AuditLogSchema>(',
       '        this.workos,',
-      '        `/audit_logs/actions/${encodeURIComponent(actionName)}/schemas`,',
+      '        `/audit_logs/actions/${encodePathParameter(actionName)}/schemas`,',
       '        deserializeAuditLogSchema,',
       '        paginationOptions,',
       '      ),',
       '      (params) =>',
       '        fetchAndDeserialize<AuditLogSchemaResponse, AuditLogSchema>(',
       '          this.workos,',
-      '          `/audit_logs/actions/${encodeURIComponent(actionName)}/schemas`,',
+      '          `/audit_logs/actions/${encodePathParameter(actionName)}/schemas`,',
       '          deserializeAuditLogSchema,',
       '          params,',
       '        ),',
@@ -885,7 +933,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
     );
     expect(content).toContain('const { organizationId, groupId, ...paginationOptions } = options;');
     expect(content).toContain(
-      '`/organizations/${encodeURIComponent(organizationId)}/groups/${encodeURIComponent(groupId)}/members`',
+      '`/organizations/${encodePathParameter(organizationId)}/groups/${encodePathParameter(groupId)}/members`',
     );
     expect(content).not.toContain('AutoPaginatable<GroupMember, ListGroupMembersOptions>');
   });
@@ -1034,6 +1082,69 @@ describe('inline object-literal baseline parameter types', () => {
     expect(content).toContain(`async generateLink(options: ${compoundType})`);
     expect(content).not.toContain('async generateLink(options: GenerateLinkBody)');
     expect(content).not.toContain('import type { {');
+  });
+});
+
+describe('DELETE query parameters', () => {
+  // `WorkOS#delete(path, query?)` takes the query object BARE — unlike
+  // get/post/put, whose trailing argument is an options bag (`{ query: ... }`).
+  // Emitting the wrapped shape typechecks (the runtime param was `any`) but
+  // `URLSearchParams` stringifies the nested object, so the request goes out as
+  // `?query=%5Bobject+Object%5D` and every real param is silently dropped.
+  const deleteWithQuery = (queryParams: { name: string; type: TypeRef; required: boolean }[]): Service[] => [
+    {
+      name: 'Vault',
+      operations: [
+        {
+          name: 'deleteObject',
+          httpMethod: 'delete',
+          path: '/vault/v1/kv/{id}',
+          pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+          queryParams,
+          headerParams: [],
+          response: { kind: 'primitive', type: 'unknown' },
+          errors: [],
+          injectIdempotencyKey: false,
+        },
+      ],
+    },
+  ];
+
+  it('passes the query object bare, not wrapped in `{ query: ... }`', () => {
+    const services = deleteWithQuery([
+      { name: 'version_check', type: { kind: 'primitive', type: 'string' }, required: false },
+    ]);
+    const result = generateResources(services, { ...ctx, spec: { ...emptySpec, services } });
+    const content = result.find((f) => f.path.includes('vault.ts'))!.content;
+
+    expect(content).toContain(
+      'await this.workos.delete(`/vault/v1/kv/${encodePathParameter(id)}`, ' +
+        '{ ...(options.versionCheck !== undefined && { version_check: options.versionCheck }) });',
+    );
+    // The wrapped shape is the `?query=[object Object]` bug.
+    expect(content).not.toContain('this.workos.delete(`/vault/v1/kv/${encodePathParameter(id)}`, { query:');
+  });
+
+  it('keeps a required query param bare', () => {
+    const services = deleteWithQuery([
+      { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: true },
+    ]);
+    const result = generateResources(services, { ...ctx, spec: { ...emptySpec, services } });
+    const content = result.find((f) => f.path.includes('vault.ts'))!.content;
+
+    expect(content).toContain(
+      'await this.workos.delete(`/vault/v1/kv/${encodePathParameter(id)}`, ' +
+        '{ organization_id: options.organizationId });',
+    );
+    expect(content).not.toContain('{ query:');
+  });
+
+  it('emits no trailing argument when the delete has no query params', () => {
+    const services = deleteWithQuery([]);
+    const result = generateResources(services, { ...ctx, spec: { ...emptySpec, services } });
+    const content = result.find((f) => f.path.includes('vault.ts'))!.content;
+
+    expect(content).toContain('await this.workos.delete(`/vault/v1/kv/${encodePathParameter(id)}`);');
   });
 });
 

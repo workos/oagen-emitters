@@ -293,6 +293,18 @@ function extractDeclarations(text: string, relPath: string, surface: LiveSurface
     surface.functions.set(m[1], relPath);
   }
 
+  // Aliased models delegate their conversion to a canonical serializer.
+  // Subsequent runs still need the named re-export as an import target.
+  for (const clause of text.matchAll(/^export\s*\{([^}]+)\}\s*from\s*['"]/gm)) {
+    for (const entry of clause[1].split(',')) {
+      const exported = entry
+        .trim()
+        .split(/\s+as\s+/)
+        .at(-1);
+      if (exported && /^(?:serialize|deserialize)[A-Z]\w*$/.test(exported)) surface.functions.set(exported, relPath);
+    }
+  }
+
   // `export const X = { Member: 'value', ... } as const;` — capture the
   // member-name → literal-value mapping so enum regeneration can preserve
   // existing casing (e.g. `DSync: 'dsync'` instead of `Dsync: 'dsync'`).

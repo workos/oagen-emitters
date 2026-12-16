@@ -1,5 +1,5 @@
 import type { Model, Field, TypeRef, Enum, EmitterContext } from '@workos/oagen';
-import { wireFieldName, fileName, resolveServiceDir } from './naming.js';
+import { wireFieldName, fileName, resolveServiceDir, getDiscriminatedFixtureBranches } from './naming.js';
 import { conformExample, type ExampleConformer } from '../shared/fixture-examples.js';
 import { resolveResourceClassName, resolveResourceDir } from './resources.js';
 import {
@@ -173,6 +173,13 @@ export function generateModelFixture(
   };
 
   const catchAll = catchAllSample(model);
+  // A top-level discriminated union (e.g. the token response) reaches the
+  // fixture pass as a flattened all-optional model. Emitting every field would
+  // produce an impossible instance carrying mutually-exclusive branch fields
+  // (`access_token` AND `error`). When the model is a known union, keep only
+  // the first branch's wire fields and pin the discriminator to its value.
+  const branch = getDiscriminatedFixtureBranches().get(model.name);
+
   for (const field of model.fields) {
     // The catch-all map names no wire key: its one sample entry sits at the
     // top level, under a key no named field claims, as the API writes it.
@@ -181,11 +188,17 @@ export function generateModelFixture(
       continue;
     }
     const wireName = wireFieldName(field.name);
+    if (branch && !branch.keepWire.has(wireName)) continue;
     if (field.example !== undefined) {
-      fixture[wireName] = conformExample(field.type, field.example, conformer);
+      fixture[wireName] = normalizeExample(conformExample(field.type, field.example, conformer), field.type);
     } else {
       fixture[wireName] = generateFieldValue(field.type, field.name, model.name, modelMap, enumMap);
     }
+  }
+
+  if (branch) {
+    fixture[branch.discriminatorWire] = branch.discriminatorValue;
+    return fixture;
   }
 
   if (model.discriminator) {
@@ -198,13 +211,39 @@ export function generateModelFixture(
         if (!(wireName in fixture)) {
           fixture[wireName] =
             field.example !== undefined
-              ? conformExample(field.type, field.example, conformer)
+              ? normalizeExample(conformExample(field.type, field.example, conformer), field.type)
               : generateFieldValue(field.type, field.name, model.name, modelMap, enumMap);
         }
       }
     }
   }
 
+  return fixture;
+}
+
+/**
+ * Build the wire-shape fixture for ONE branch of a discriminated union, used by
+ * the test generator to mock each arm of the response. Mirrors the first-branch
+ * path in {@link generateModelFixture}: keep only this branch's wire fields and
+ * pin the discriminator to its value, so the result is a valid single-branch
+ * instance rather than a merge of mutually-exclusive variants.
+ */
+export function buildBranchFixture(
+  model: Model,
+  branch: { keepWire: Set<string>; discriminatorWire: string; discriminatorValue: string | number | boolean },
+  modelMap: Map<string, Model>,
+  enumMap: Map<string, Enum>,
+): Record<string, any> {
+  const fixture: Record<string, any> = {};
+  for (const field of model.fields) {
+    const wireName = wireFieldName(field.name);
+    if (!branch.keepWire.has(wireName)) continue;
+    fixture[wireName] =
+      field.example !== undefined
+        ? normalizeExample(field.example, field.type)
+        : generateFieldValue(field.type, field.name, model.name, modelMap, enumMap);
+  }
+  fixture[branch.discriminatorWire] = branch.discriminatorValue;
   return fixture;
 }
 
@@ -251,6 +290,27 @@ function generateFieldValue(
         key: generateFieldValue(ref.valueType, 'value', modelName, modelMap, enumMap),
       };
   }
+}
+
+/** True when a type is (or nullable-wraps) a `format: date-time` string. */
+function isDateTimeType(ref: TypeRef): boolean {
+  if (ref.kind === 'nullable') return isDateTimeType(ref.inner);
+  return ref.kind === 'primitive' && ref.type === 'string' && ref.format === 'date-time';
+}
+
+/** Normalize a field's spec `example` before placing it in a fixture.
+ *  `format: date-time` examples in specs are frequently non-canonical (e.g.
+ *  `2024-06-15T10:30:00Z`), but the generated serializer round-trips date-time
+ *  fields through `Date`, so a generated test asserting
+ *  `deserialized.x.toISOString()` against the raw wire value only matches when
+ *  the fixture is canonical ISO. Coerce date-time string examples accordingly;
+ *  leave everything else untouched. */
+function normalizeExample(example: unknown, type: TypeRef): unknown {
+  if (typeof example === 'string' && isDateTimeType(type)) {
+    const ms = Date.parse(example);
+    if (!Number.isNaN(ms)) return new Date(ms).toISOString();
+  }
+  return example;
 }
 
 function generatePrimitiveValue(type: string, format: string | undefined, name: string, modelName: string): any {

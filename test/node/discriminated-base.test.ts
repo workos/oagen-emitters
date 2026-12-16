@@ -575,7 +575,7 @@ describe('node: the fixtures and the tests of a variant dispatcher', () => {
         "  it('deserializes correctly', () => {",
         '    const fixture = evidenceFixture as EvidenceResponse;',
         '    const deserialized = deserializeEvidence(fixture);',
-        '    expect(deserialized).toBeDefined();',
+        '    expect(deserialized.summary).toEqual(fixture.summary);',
         '  });',
         '',
         "  it('keeps a value with an unknown control', () => {",

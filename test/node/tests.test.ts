@@ -336,4 +336,281 @@ describe('node test generation ownership', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('emits Idempotency-Key header coverage for idempotent POSTs', () => {
+    // The happy-path body test never inspects request headers, so a regression
+    // that stopped forwarding/auto-generating the key would go unnoticed. An
+    // idempotent POST should get both a caller-supplied and an auto-generated
+    // key assertion, reading the header via the fetchHeaders util.
+    const createGroupModel: Model = {
+      name: 'CreateGroup',
+      fields: [{ name: 'name', type: { kind: 'primitive', type: 'string' }, required: true }],
+    };
+    const createOp = {
+      name: 'createGroup',
+      httpMethod: 'post' as const,
+      path: '/groups',
+      pathParams: [],
+      queryParams: [],
+      headerParams: [],
+      requestBody: { kind: 'model' as const, name: 'CreateGroup' },
+      response: { kind: 'model' as const, name: 'Group' },
+      errors: [],
+      injectIdempotencyKey: true,
+    };
+    const createService: Service = { name: 'Groups', operations: [createOp] };
+    const createSpec: ApiSpec = {
+      ...spec,
+      models: [groupModel, createGroupModel],
+      services: [createService],
+    };
+    const tmpRoot = createTrackedSdkRoot();
+    try {
+      const result = nodeEmitter.generateTests!(createSpec, {
+        ...ctx,
+        spec: createSpec,
+        outputDir: tmpRoot,
+        emitterOptions: { ownedServices: ['Groups'], regenerateOwnedTests: true },
+      } as EmitterContext);
+
+      const testFile = result.find((f) => f.path === 'src/groups/groups.spec.ts');
+      expect(testFile).toBeDefined();
+      const content = testFile!.content;
+      // fetchHeaders is imported only when an idempotent POST exists.
+      expect(content).toContain('fetchHeaders,');
+      // Caller-supplied key is forwarded verbatim as the Idempotency-Key header.
+      expect(content).toContain(
+        "expect((fetchHeaders() as Record<string, string>)['Idempotency-Key']).toBe('test-idempotency-key');",
+      );
+      // defaultSdkBehavior enables autoGenerateForPost, so the auto-gen path is asserted too.
+      expect(content).toContain('expect.stringMatching(/^workos-node-/)');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('omits idempotency-key coverage for non-idempotent operations', () => {
+    const tmpRoot = createTrackedSdkRoot();
+    try {
+      const result = nodeEmitter.generateTests!(spec, {
+        ...ctx,
+        outputDir: tmpRoot,
+        emitterOptions: { ownedServices: ['Groups'], regenerateOwnedTests: true },
+      } as EmitterContext);
+
+      const testFile = result.find((f) => f.path === 'src/groups/groups.spec.ts');
+      expect(testFile).toBeDefined();
+      expect(testFile!.content).not.toContain('fetchHeaders');
+      expect(testFile!.content).not.toContain('Idempotency-Key');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('serializer.spec assertions are meaningful (not toBeDefined smoke tests)', () => {
+  // Request-only model (POST body): has serialize, no deserialize → serialize-only branch.
+  const createThingModel: Model = {
+    name: 'CreateThing',
+    fields: [
+      { name: 'name', type: { kind: 'primitive', type: 'string' }, required: true },
+      { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: true },
+    ],
+  };
+  // Response model: has deserialize, serialize skipped → deserialize-only branch.
+  const thingModel: Model = {
+    name: 'Thing',
+    fields: [
+      { name: 'object', type: { kind: 'literal', value: 'thing' }, required: true },
+      { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+      { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: true },
+      { name: 'created_at', type: { kind: 'primitive', type: 'string', format: 'date-time' }, required: true },
+    ],
+  };
+  const thingsService: Service = {
+    name: 'Things',
+    operations: [
+      {
+        name: 'createThing',
+        httpMethod: 'post' as const,
+        path: '/things',
+        pathParams: [],
+        queryParams: [],
+        headerParams: [],
+        requestBody: { kind: 'model' as const, name: 'CreateThing' },
+        response: { kind: 'model' as const, name: 'Thing' },
+        errors: [],
+        injectIdempotencyKey: false,
+      },
+    ],
+  };
+  const thingSpec: ApiSpec = { ...spec, models: [createThingModel, thingModel], services: [thingsService] };
+
+  function setup(): { content: string; cleanup: () => void } {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'node-serializer-spec-'));
+    fs.mkdirSync(path.join(tmpRoot, 'src', 'things', 'fixtures'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, 'src', 'workos.ts'), '// @oagen-ignore-file\nexport class WorkOS {}\n');
+    // Hand-owned fixtures on disk drive serializer-test generation.
+    fs.writeFileSync(
+      path.join(tmpRoot, 'src', 'things', 'fixtures', 'create-thing.json'),
+      JSON.stringify({ name: 'Acme', organization_id: 'org_123' }, null, 2),
+    );
+    fs.writeFileSync(
+      path.join(tmpRoot, 'src', 'things', 'fixtures', 'thing.json'),
+      JSON.stringify(
+        { object: 'thing', id: 'thing_1', organization_id: 'org_123', created_at: '2026-01-15T12:00:00.000Z' },
+        null,
+        2,
+      ),
+    );
+    initTempRepo(tmpRoot);
+    gitQuiet(tmpRoot, 'add', 'src');
+
+    const result = nodeEmitter.generateTests!(thingSpec, {
+      ...ctx,
+      spec: thingSpec,
+      outputDir: tmpRoot,
+      emitterOptions: { ownedServices: ['Things'], regenerateOwnedTests: true },
+      // Internal sets normally stashed by the models pass.
+      _responseReachableModels: new Set(['Thing']),
+      _skippedSerializeModels: new Set(['Thing']),
+      _generatedSerializerModels: new Set(['CreateThing', 'Thing']),
+    } as EmitterContext);
+
+    const testFile = result.find((f) => f.path === 'src/things/serializers.spec.ts');
+    expect(testFile).toBeDefined();
+    return { content: testFile!.content, cleanup: () => fs.rmSync(tmpRoot, { recursive: true, force: true }) };
+  }
+
+  it('feeds the serializer a reconstructed camelCase model, not the snake_case wire fixture', () => {
+    const { content, cleanup } = setup();
+    try {
+      // Builds the domain model from the wire fixture (snake → camel)…
+      expect(content).toContain('organizationId: fixture.organization_id');
+      // …and asserts the serialized output matches the wire fixture.
+      expect(content).toContain('expect(serialized).toEqual(expect.objectContaining(fixture));');
+      // The old bug: snake_case wire fixture passed straight in + a vacuous assertion.
+      expect(content).not.toContain('serializeCreateThing(fixture as any)');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('asserts the deserialized field mapping instead of toBeDefined()', () => {
+    const { content, cleanup } = setup();
+    try {
+      expect(content).toContain('expect(deserialized.organizationId).toEqual(fixture.organization_id);');
+      expect(content).toContain('expect(deserialized.createdAt.toISOString()).toEqual(fixture.created_at);');
+      // The Thing deserialize block no longer leans on a bare toBeDefined().
+      const thingBlock = content.slice(content.indexOf("describe('ThingSerializer'"));
+      expect(thingBlock).not.toContain('expect(deserialized).toBeDefined();');
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe('serializer.spec retains unchanged models when a dir is regenerated', () => {
+  // Regression: a dir's serializers.spec.ts is rewritten because ONE of its
+  // models (Thing) is regenerated this run; it must NOT be overwritten with only
+  // that model. The dir's OTHER model (LegacyThing) is unchanged this run — its
+  // serializer + fixture are still on disk (the ownership ratchet skips
+  // re-emitting them, it does not delete them) — so its round-trip coverage must
+  // survive. Without the fix, every partial regen silently drops such tests.
+  const thingModel: Model = {
+    name: 'Thing',
+    fields: [
+      { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+      { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: true },
+    ],
+  };
+  const legacyThingModel: Model = {
+    name: 'LegacyThing',
+    fields: [
+      { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+      { name: 'label', type: { kind: 'primitive', type: 'string' }, required: true },
+    ],
+  };
+  const thingsService: Service = {
+    name: 'Things',
+    operations: [
+      {
+        name: 'getThing',
+        httpMethod: 'get' as const,
+        path: '/things/{id}',
+        pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+        queryParams: [],
+        headerParams: [],
+        response: { kind: 'model' as const, name: 'Thing' },
+        errors: [],
+        injectIdempotencyKey: false,
+      },
+      {
+        name: 'getLegacyThing',
+        httpMethod: 'get' as const,
+        path: '/things/legacy/{id}',
+        pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+        queryParams: [],
+        headerParams: [],
+        response: { kind: 'model' as const, name: 'LegacyThing' },
+        errors: [],
+        injectIdempotencyKey: false,
+      },
+    ],
+  };
+  const twoThingSpec: ApiSpec = { ...spec, models: [thingModel, legacyThingModel], services: [thingsService] };
+
+  function run(): { content: string | undefined; cleanup: () => void } {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'node-serializer-retain-'));
+    fs.mkdirSync(path.join(tmpRoot, 'src', 'things', 'fixtures'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, 'src', 'things', 'serializers'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, 'src', 'things', 'interfaces'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, 'src', 'workos.ts'), '// @oagen-ignore-file\nexport class WorkOS {}\n');
+    // Both models' fixtures + serializers + interfaces are already on disk from
+    // a prior run (Node leaves unchanged files untouched).
+    for (const [file, iface, body] of [
+      ['thing', 'ThingResponse', { id: 'thing_1', organization_id: 'org_123' }],
+      ['legacy-thing', 'LegacyThingResponse', { id: 'lt_1', label: 'old' }],
+    ] as const) {
+      fs.writeFileSync(path.join(tmpRoot, 'src', 'things', 'fixtures', `${file}.json`), JSON.stringify(body, null, 2));
+      fs.writeFileSync(
+        path.join(tmpRoot, 'src', 'things', 'serializers', `${file}.serializer.ts`),
+        `export const deserialize = (x: unknown) => x;\n`,
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'src', 'things', 'interfaces', `${file}.interface.ts`),
+        `export interface ${iface} { [k: string]: unknown }\n`,
+      );
+    }
+    initTempRepo(tmpRoot);
+    gitQuiet(tmpRoot, 'add', 'src');
+
+    const result = nodeEmitter.generateTests!(twoThingSpec, {
+      ...ctx,
+      spec: twoThingSpec,
+      outputDir: tmpRoot,
+      emitterOptions: { ownedServices: ['Things'], regenerateOwnedTests: true },
+      _responseReachableModels: new Set(['Thing', 'LegacyThing']),
+      _skippedSerializeModels: new Set(['Thing', 'LegacyThing']),
+      // Only Thing was regenerated this run; LegacyThing is unchanged and its
+      // serializer/fixture were left on disk by the ownership ratchet.
+      _generatedSerializerModels: new Set(['Thing']),
+    } as EmitterContext);
+
+    const testFile = result.find((f) => f.path === 'src/things/serializers.spec.ts');
+    return { content: testFile?.content, cleanup: () => fs.rmSync(tmpRoot, { recursive: true, force: true }) };
+  }
+
+  it('keeps the unchanged model in the regenerated dir spec file', () => {
+    const { content, cleanup } = run();
+    try {
+      expect(content).toBeDefined();
+      // Regenerated model is covered…
+      expect(content!).toContain("describe('ThingSerializer'");
+      // …and the unchanged, on-disk model's coverage is retained (the regression).
+      expect(content!).toContain("describe('LegacyThingSerializer'");
+    } finally {
+      cleanup();
+    }
+  });
 });
