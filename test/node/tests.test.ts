@@ -404,6 +404,111 @@ describe('node test generation ownership', () => {
     }
   });
 
+  it('expects the values that the fixture holds for a nested model and for an array of timestamps', () => {
+    // The fixture of `owner` is the fixture of `Owner` with the example of the
+    // parent field on top. The test must expect those values, not the examples
+    // and the defaults of `Owner`.
+    const string = { kind: 'primitive' as const, type: 'string' as const };
+    const dateTime = { ...string, format: 'date-time' };
+    const ownerModel: Model = {
+      name: 'Owner',
+      fields: [
+        { name: 'id', type: string, required: true },
+        { name: 'name', type: string, required: true, example: 'Own Name' },
+        { name: 'kind', type: string, required: true },
+        { name: 'rotated_at', type: dateTime, required: true, example: '2020-01-01T00:00:00Z' },
+        { name: 'tags', type: { kind: 'array', items: string }, required: true },
+        { name: 'profile', type: { kind: 'model', name: 'Profile' }, required: true },
+      ],
+    };
+    const profileModel: Model = {
+      name: 'Profile',
+      fields: [{ name: 'display_name', type: string, required: true }],
+    };
+    const secretModel: Model = {
+      name: 'Secret',
+      fields: [
+        {
+          name: 'owner',
+          type: { kind: 'model', name: 'Owner' },
+          required: true,
+          example: { id: 'custom_id', rotated_at: '2024-06-15T10:30:00Z', not_a_field: true },
+        },
+        {
+          name: 'rotations',
+          type: { kind: 'array', items: dateTime },
+          required: true,
+          example: ['2024-06-15T10:30:00Z'],
+        },
+      ],
+    };
+    const secretSpec: ApiSpec = {
+      ...spec,
+      models: [secretModel, ownerModel, profileModel],
+      services: [
+        {
+          name: 'Secrets',
+          operations: [
+            {
+              name: 'showSecret',
+              httpMethod: 'get',
+              path: '/secrets/{id}',
+              pathParams: [{ name: 'id', type: string, required: true }],
+              queryParams: [],
+              headerParams: [],
+              response: { kind: 'model', name: 'Secret' },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+          ],
+        },
+      ],
+    };
+    const tmpRoot = createTrackedSdkRoot();
+    try {
+      fs.mkdirSync(path.join(tmpRoot, 'src', 'secrets', 'fixtures'), { recursive: true });
+      gitQuiet(tmpRoot, 'add', 'src');
+
+      const result = nodeEmitter.generateTests!(secretSpec, {
+        ...ctx,
+        spec: secretSpec,
+        outputDir: tmpRoot,
+        emitterOptions: { ownedServices: ['Secrets'], regenerateOwnedTests: true },
+      } as EmitterContext);
+
+      const fixture = JSON.parse(result.find((f) => f.path === 'src/secrets/fixtures/secret.json')!.content);
+      expect(fixture).toEqual({
+        owner: {
+          id: 'custom_id',
+          name: 'Own Name',
+          kind: 'test_kind',
+          rotated_at: '2024-06-15T10:30:00.000Z',
+          tags: ['test_tags'],
+          profile: { display_name: 'Test' },
+        },
+        rotations: ['2024-06-15T10:30:00.000Z'],
+      });
+
+      const content = result.find((f) => f.path === 'src/secrets/secrets.spec.ts')!.content;
+      const assertions = content.split('\n').filter((line) => line.includes('expect(result.'));
+      expect(assertions.map((line) => line.trim())).toEqual([
+        // From the example of the parent field.
+        "expect(result.owner.id).toBe('custom_id');",
+        // From the fixture of the nested model: its example, then a default.
+        "expect(result.owner.name).toBe('Own Name');",
+        "expect(result.owner.kind).toBe('test_kind');",
+        // The parent example again. It replaces the example of the nested field.
+        "expect(result.owner.rotatedAt.toISOString()).toBe('2024-06-15T10:30:00.000Z');",
+        'expect(result.owner.tags).toEqual(["test_tags"]);',
+        // No line for `profile`: the test does not predict a model at this depth.
+        // The deserializer converts each item, so the test compares dates.
+        "expect(result.rotations).toEqual([new Date('2024-06-15T10:30:00.000Z')]);",
+      ]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it('emits Idempotency-Key header coverage for idempotent POSTs', () => {
     // The happy-path body test never inspects request headers, so a regression
     // that stopped forwarding/auto-generating the key would go unnoticed. An

@@ -387,23 +387,38 @@ export function needsNullGuard(ref: TypeRef, ctx?: EmitterContext): boolean {
   }
 }
 
+/**
+ * Whether the serializer converts `ref` because of its format: a timestamp or
+ * a big integer, or an array of them (`convertElements` converts each item).
+ * A map of such values passes through, so it does not count.
+ *
+ * The interface emitter and `buildSkipFormatFields` use these checks to decide
+ * if a field keeps the type of the existing SDK. They must see each value that
+ * the serializer converts. If they do not, the interface keeps `string[]`
+ * while the deserializer returns `Date[]`.
+ */
 export function hasFormatConversion(ref: TypeRef): boolean {
   switch (ref.kind) {
     case 'primitive':
       return ref.format === 'date-time' || ref.format === 'int64';
     case 'nullable':
       return hasFormatConversion(ref.inner);
+    case 'array':
+      return hasFormatConversion(ref.items);
     default:
       return false;
   }
 }
 
+/** Whether `ref` is a timestamp or an array of timestamps (see `hasFormatConversion`). */
 export function hasDateTimeConversion(ref: TypeRef): boolean {
   switch (ref.kind) {
     case 'primitive':
       return ref.format === 'date-time';
     case 'nullable':
       return hasDateTimeConversion(ref.inner);
+    case 'array':
+      return hasDateTimeConversion(ref.items);
     default:
       return false;
   }

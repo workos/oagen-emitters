@@ -166,11 +166,6 @@ export function generateModelFixture(
   enumMap: Map<string, Enum>,
 ): Record<string, any> {
   const fixture: Record<string, any> = {};
-  const conformer: ExampleConformer = {
-    modelMap,
-    wireKey: wireFieldName,
-    buildModel: (nested) => generateModelFixture(nested, modelMap, enumMap),
-  };
 
   const catchAll = catchAllSample(model);
   // A top-level discriminated union (e.g. the token response) reaches the
@@ -190,7 +185,7 @@ export function generateModelFixture(
     const wireName = wireFieldName(field.name);
     if (branch && !branch.keepWire.has(wireName)) continue;
     if (field.example !== undefined) {
-      fixture[wireName] = normalizeExample(conformExample(field.type, field.example, conformer), field.type);
+      fixture[wireName] = exampleFixtureValue(field, modelMap, enumMap);
     } else {
       fixture[wireName] = generateFieldValue(field.type, field.name, model.name, modelMap, enumMap);
     }
@@ -211,7 +206,7 @@ export function generateModelFixture(
         if (!(wireName in fixture)) {
           fixture[wireName] =
             field.example !== undefined
-              ? normalizeExample(conformExample(field.type, field.example, conformer), field.type)
+              ? exampleFixtureValue(field, modelMap, enumMap)
               : generateFieldValue(field.type, field.name, model.name, modelMap, enumMap);
         }
       }
@@ -219,6 +214,25 @@ export function generateModelFixture(
   }
 
   return fixture;
+}
+
+/**
+ * The wire value that `generateModelFixture` writes for a field with an
+ * `example`. For a model-typed field this is the fixture of the nested model
+ * with the values of the example on top (see `conformExample`).
+ *
+ * The test generator reads the same value to build its assertions on a nested
+ * model. Thus a test expects the value that the fixture holds.
+ */
+export function exampleFixtureValue(field: Field, modelMap: Map<string, Model>, enumMap: Map<string, Enum>): unknown {
+  const conformer: ExampleConformer = {
+    modelMap,
+    wireKey: wireFieldName,
+    buildModel: (nested) => generateModelFixture(nested, modelMap, enumMap),
+    // A timestamp inside the example of a model goes through `Date` too.
+    normalize: (nestedField, value) => normalizeExample(value, nestedField.type),
+  };
+  return normalizeExample(conformExample(field.type, field.example, conformer), field.type);
 }
 
 /**
@@ -292,21 +306,25 @@ function generateFieldValue(
   }
 }
 
-/** True when a type is (or nullable-wraps) a `format: date-time` string. */
-function isDateTimeType(ref: TypeRef): boolean {
-  if (ref.kind === 'nullable') return isDateTimeType(ref.inner);
-  return ref.kind === 'primitive' && ref.type === 'string' && ref.format === 'date-time';
-}
-
 /** Normalize a field's spec `example` before placing it in a fixture.
  *  `format: date-time` examples in specs are frequently non-canonical (e.g.
  *  `2024-06-15T10:30:00Z`), but the generated serializer round-trips date-time
  *  fields through `Date`, so a generated test asserting
  *  `deserialized.x.toISOString()` against the raw wire value only matches when
- *  the fixture is canonical ISO. Coerce date-time string examples accordingly;
- *  leave everything else untouched. */
+ *  the fixture is canonical ISO. Coerce date-time string examples accordingly,
+ *  also each item of an array of timestamps (the serializer converts the
+ *  items too); leave everything else untouched. */
 function normalizeExample(example: unknown, type: TypeRef): unknown {
-  if (typeof example === 'string' && isDateTimeType(type)) {
+  if (type.kind === 'nullable') return normalizeExample(example, type.inner);
+  if (type.kind === 'array') {
+    return Array.isArray(example) ? example.map((item) => normalizeExample(item, type.items)) : example;
+  }
+  if (
+    typeof example === 'string' &&
+    type.kind === 'primitive' &&
+    type.type === 'string' &&
+    type.format === 'date-time'
+  ) {
     const ms = Date.parse(example);
     if (!Number.isNaN(ms)) return new Date(ms).toISOString();
   }

@@ -50,6 +50,106 @@ describe('arrays of formatted primitives', () => {
     expect(needsNullGuard(strings, ctx)).toBe(false);
     expect(deserializeExpression(strings, 'wire', ctx)).toBe('wire');
   });
+
+  // The existing SDK declares both arrays with their wire types. The interface
+  // and the serializer must make the same decision for each of them.
+  describe('when the existing SDK declares the wire type', () => {
+    const keyModel: Model = {
+      name: 'Key',
+      fields: [
+        { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'rotated_at', type: dates, required: true },
+        {
+          name: 'counters',
+          type: { kind: 'array', items: { kind: 'primitive', type: 'integer', format: 'int64' } },
+          required: true,
+        },
+      ],
+    };
+    const keySpec = makeSpec(
+      [keyModel],
+      [
+        {
+          name: 'Keys',
+          operations: [
+            {
+              name: 'updateKey',
+              httpMethod: 'put',
+              path: '/keys/{id}',
+              pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+              queryParams: [],
+              headerParams: [],
+              requestBody: { kind: 'model', name: 'Key' },
+              response: { kind: 'model', name: 'Key' },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+          ],
+        },
+      ],
+    );
+    const sourceFile = 'src/keys/interfaces/key.interface.ts';
+    const keyCtx = {
+      ...ctx,
+      spec: keySpec,
+      emitterOptions: { ownedServices: ['Keys'] },
+      apiSurface: {
+        language: 'node',
+        extractedFrom: '/tmp/sdk',
+        extractedAt: '2026-12-16T00:00:00Z',
+        classes: {},
+        interfaces: {
+          Key: {
+            name: 'Key',
+            fields: {
+              id: { type: 'string', optional: false },
+              rotatedAt: { type: 'string[]', optional: false },
+              counters: { type: 'number[]', optional: false },
+            },
+            extends: [],
+            sourceFile,
+          },
+          KeyResponse: {
+            name: 'KeyResponse',
+            fields: {
+              id: { type: 'string', optional: false },
+              rotated_at: { type: 'string[]', optional: false },
+              counters: { type: 'number[]', optional: false },
+            },
+            extends: [],
+            sourceFile,
+          },
+        },
+        typeAliases: {},
+        enums: {},
+        exports: {},
+      },
+    } as unknown as EmitterContext;
+
+    it('declares the timestamps as dates, because the serializer converts them', () => {
+      const iface = generateModels([keyModel], keyCtx).find((f) => f.path === sourceFile)!.content;
+      expect(iface).toContain('  rotatedAt: Date[];');
+      expect(iface).toContain('  rotated_at: string[];');
+
+      const serializer = generateSerializers([keyModel], keyCtx).find((f) =>
+        f.path.endsWith('/key.serializer.ts'),
+      )!.content;
+      expect(serializer).toContain('  rotatedAt: response.rotated_at.map((item) => new Date(item)),');
+      expect(serializer).toContain('  rotated_at: model.rotatedAt.map((item) => item.toISOString()),');
+    });
+
+    it('keeps the big integers as the SDK declares them, with no conversion', () => {
+      const iface = generateModels([keyModel], keyCtx).find((f) => f.path === sourceFile)!.content;
+      expect(iface.match(/^ {2}counters: number\[\];$/gm)).toHaveLength(2);
+
+      const serializer = generateSerializers([keyModel], keyCtx).find((f) =>
+        f.path.endsWith('/key.serializer.ts'),
+      )!.content;
+      expect(serializer).toContain('  counters: response.counters,');
+      expect(serializer).toContain('  counters: model.counters,');
+      expect(serializer).not.toContain('BigInt');
+    });
+  });
 });
 
 function makeSpec(models: Model[], services?: any[]): ApiSpec {

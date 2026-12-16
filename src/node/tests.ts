@@ -30,7 +30,9 @@ import {
   toCamelCase,
   toPascalCase,
 } from './naming.js';
-import { catchAllSample, generateFixtures, buildBranchFixture } from './fixtures.js';
+import { catchAllSample, generateFixtures, buildBranchFixture, exampleFixtureValue } from './fixtures.js';
+import { isPlainObject } from '../shared/fixture-examples.js';
+import { hasFormatConversion, needsNullGuard } from './field-plan.js';
 import {
   assertDeleteResponseIsSupported,
   resolveResourceClassName,
@@ -1283,12 +1285,28 @@ function buildFieldAssertions(
   accessor: string,
   ctx: EmitterContext | undefined,
   modelMap?: Map<string, Model>,
+  held?: Record<string, unknown>,
 ): string[] {
   const assertions: string[] = [];
+  const enumMap = new Map<string, Enum>((ctx?.spec.enums ?? []).map((e) => [e.name, e]));
+  // The wire object that the fixture holds for a model-typed field with an
+  // example: the fixture of the nested model with the example on top.
+  const heldBy = (field: Field): Record<string, unknown> | undefined => {
+    if (!modelMap || field.example === undefined) return undefined;
+    const value = exampleFixtureValue(field, modelMap, enumMap);
+    return isPlainObject(value) ? value : undefined;
+  };
 
   for (const field of model.fields) {
     if (!field.required) continue;
     const domainField = fieldName(field.domainName ?? field.name);
+    // `held` is the wire object that the fixture holds for this model, when
+    // the model is the value of a parent field with an example. The parent
+    // example overrides the examples of this model there, so each expected
+    // value comes from `held`. A key that it does not have is not in the fixture.
+    const wireKey = wireFieldName(field.name);
+    if (held && !(wireKey in held)) continue;
+    const example = held ? held[wireKey] : field.example;
     // A remapped enum field deserializes to its DOMAIN value (e.g. wire
     // `linked` → `active`), so the assertion must expect the mapped value.
     const enumRemap = ctx && field.type.kind === 'enum' ? enumValueRemap(ctx, field.type.name) : undefined;
@@ -1302,34 +1320,47 @@ function buildFieldAssertions(
       ? `${accessor}.${domainField}${optional}.toISOString()`
       : `${accessor}.${domainField}`;
     // When a field has an example value, use it as the expected assertion value
-    if (field.example !== undefined) {
+    if (example !== undefined) {
       // A null example on a nullable field must assert `toBeNull()` on the
       // raw value — calling `.toISOString()` on null throws at runtime, and
       // `.toBe(null)` against any non-null value never matches.
-      if (field.example === null) {
+      if (example === null) {
         assertions.push(`expect(${accessor}.${domainField}).toBeNull();`);
         continue;
       }
-      if (typeof field.example === 'object' && modelMap) {
+      if (typeof example === 'object' && modelMap) {
         // A nested model has already been deserialized. Assert its domain
-        // fields instead of comparing it to the raw snake_case example.
+        // fields instead of comparing it to the raw snake_case example. The
+        // fixture holds the example on top of the nested model's own fixture,
+        // so the nested assertions read their expected values from that object.
         const inner = field.type.kind === 'nullable' ? field.type.inner : field.type;
         const nested = inner.kind === 'model' ? modelMap.get(inner.name) : undefined;
-        if (nested) {
-          assertions.push(...buildFieldAssertions(nested, fieldAccessor, ctx));
+        const nestedHeld = nested ? heldBy(field) : undefined;
+        if (nested && nestedHeld) {
+          assertions.push(...buildFieldAssertions(nested, fieldAccessor, ctx, undefined, nestedHeld));
           continue;
         }
       }
-      if (typeof field.example === 'object') {
-        // Objects and arrays need toEqual with JSON serialization
-        assertions.push(`expect(${accessor}.${domainField}).toEqual(${JSON.stringify(field.example)});`);
+      if (typeof example === 'object') {
+        // Objects and arrays need toEqual with JSON serialization. A value
+        // that the deserializer converts needs its domain form instead.
+        let literal: string | null = JSON.stringify(example);
+        if (needsNullGuard(field.type, ctx)) {
+          literal = convertedExampleLiteral(field.type, example, ctx);
+          // No assertion is better than a wrong one: the test cannot predict
+          // a model inside `held`, or a big integer (its type can come from
+          // the existing SDK). A top-level example keeps the raw comparison.
+          if (literal === null && (held || hasFormatConversion(field.type))) continue;
+          literal ??= JSON.stringify(example);
+        }
+        assertions.push(`expect(${accessor}.${domainField}).toEqual(${literal});`);
       } else {
         const exampleLiteral =
-          isDateTime && typeof field.example === 'string'
-            ? `'${new Date(field.example).toISOString()}'`
-            : typeof field.example === 'string'
-              ? `'${toDomain(field.example)}'`
-              : String(field.example);
+          isDateTime && typeof example === 'string'
+            ? `'${new Date(example).toISOString()}'`
+            : typeof example === 'string'
+              ? `'${toDomain(example)}'`
+              : String(example);
         assertions.push(`expect(${fieldAccessor}).toBe(${exampleLiteral});`);
       }
       continue;
@@ -1350,10 +1381,13 @@ function buildFieldAssertions(
       if (!field.required) continue;
       if (field.type.kind === 'model') {
         const nestedModel = modelMap.get(field.type.name);
-        if (nestedModel) {
+        // The fixture of a field with an example holds that example. A value
+        // that is not an object (`null`) has no nested field to assert.
+        const nestedHeld = heldBy(field);
+        if (nestedModel && (field.example === undefined || nestedHeld)) {
           const nestedAccessor = `${accessor}.${fieldName(field.name)}`;
           // Recurse without modelMap to limit depth to one level
-          const nested = buildFieldAssertions(nestedModel, nestedAccessor, ctx);
+          const nested = buildFieldAssertions(nestedModel, nestedAccessor, ctx, undefined, nestedHeld);
           assertions.push(...nested);
         }
       }
@@ -1363,6 +1397,57 @@ function buildFieldAssertions(
   assertions.push(...buildCatchAllAssertions(model, accessor, ctx, modelMap));
 
   return assertions;
+}
+
+/**
+ * The domain value that the deserializer makes from the wire value `example`,
+ * as a JS expression. It covers the values that the serializer converts item
+ * by item (see `convertElements` in field-plan.ts): an array of timestamps or
+ * remapped enums, and a map of remapped enums.
+ *
+ * Returns null when the test cannot predict the value: a model or a union has
+ * its own domain shape, and a big integer keeps the type of the existing SDK
+ * when there is one (`buildSkipFormatFields`).
+ */
+function convertedExampleLiteral(
+  type: TypeRef,
+  example: unknown,
+  ctx: EmitterContext | undefined,
+  inMap = false,
+): string | null {
+  switch (type.kind) {
+    case 'nullable':
+      return example === null ? 'null' : convertedExampleLiteral(type.inner, example, ctx, inMap);
+    case 'array': {
+      if (!Array.isArray(example)) return null;
+      const items = example.map((item) => convertedExampleLiteral(type.items, item, ctx, inMap));
+      return items.some((item) => item === null) ? null : `[${items.join(', ')}]`;
+    }
+    case 'map': {
+      if (!isPlainObject(example)) return null;
+      const entries = Object.entries(example).map(([key, value]) => {
+        const literal = convertedExampleLiteral(type.valueType, value, ctx, true);
+        return literal === null ? null : `${tsStringLiteral(key)}: ${literal}`;
+      });
+      if (entries.some((entry) => entry === null)) return null;
+      return entries.length > 0 ? `{ ${entries.join(', ')} }` : '{}';
+    }
+    case 'primitive':
+      // A map keeps its timestamps and big integers as wire values.
+      if (inMap || (type.format !== 'date-time' && type.format !== 'int64')) return JSON.stringify(example);
+      if (type.format === 'date-time' && typeof example === 'string' && !Number.isNaN(Date.parse(example))) {
+        return `new Date(${tsStringLiteral(new Date(example).toISOString())})`;
+      }
+      return null;
+    case 'enum': {
+      const remap = ctx ? enumValueRemap(ctx, type.name) : undefined;
+      return JSON.stringify(typeof example === 'string' ? (remap?.[example] ?? example) : example);
+    }
+    case 'literal':
+      return JSON.stringify(example);
+    default:
+      return null;
+  }
 }
 
 /**
