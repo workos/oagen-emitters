@@ -663,6 +663,10 @@ function planDeserializeGuard(
     const wire = wireFieldName(field.name);
     const responseFieldInfo = baselineResponse?.fields?.[wire];
     const responseFieldOptional = responseFieldInfo?.optional ?? false;
+    // Required maps are collections. Older payloads can omit them, and the
+    // generated response type keeps that optionality on the next run.
+    // Keep the empty map default when the generated SDK becomes the baseline.
+    if (responseFieldOptional && field.type.kind === 'map') return { kind: 'coalesce', fallback: '{}' };
     // Only fabricate a default (e.g. `''`) when the emitted DOMAIN field is
     // required — it must carry a value. When the domain field is optional
     // (preserved from a baseline that declared it optional, even though the IR

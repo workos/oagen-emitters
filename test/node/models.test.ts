@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { EmitterContext, ApiSpec, Model, GeneratedFile } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
+import { planDeserializeField } from '../../src/node/field-plan.js';
 import { generateModels, generateSerializers } from '../../src/node/models.js';
 import { nodeEmitter, enforceEmittedImportInvariant } from '../../src/node/index.js';
 import { buildLiveSurface, emptyLiveSurface, setActiveLiveSurface } from '../../src/node/live-surface.js';
@@ -814,6 +815,18 @@ describe('generateSerializers', () => {
       (f) => f.path.includes('organization.serializer.ts') && !f.path.includes('domain'),
     );
     expect(orgSerializer?.content).toContain('domains: response.domains.map(deserializeOrganizationDomain)');
+  });
+
+  it('keeps the empty map default on a second run with an optional wire field', () => {
+    const baseline = { fields: { metadata: { type: 'Record<string, string>', optional: true } } };
+    const assignment = planDeserializeField(
+      { name: 'metadata', required: true, type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } } },
+      baseline,
+      baseline,
+      new Set(),
+      ctx,
+    );
+    expect(assignment.line).toContain('metadata: response.metadata ?? {}');
   });
 
   it('preserves absent and null optional nested model fields separately', () => {
