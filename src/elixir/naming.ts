@@ -114,10 +114,16 @@ export function varName(name: string): string {
   return functionName(name);
 }
 
-/** Struct field atom name (without the leading colon). */
+/**
+ * Struct field name, as an atom without the leading colon.
+ *
+ * The generated code writes a struct field as an atom (`:after`), as a keyword
+ * key (`after: value`) or after a dot (`struct.after`). Elixir accepts a
+ * reserved word in each of these positions, so the field keeps its name and
+ * gets no reserved-word guard.
+ */
 export function fieldName(name: string): string {
-  const snake = sanitizeSnake(toSnakeCase(name));
-  return ELIXIR_RESERVED_WORDS.has(snake) ? `${snake}_` : snake;
+  return sanitizeSnake(toSnakeCase(name));
 }
 
 /**
@@ -125,9 +131,10 @@ export function fieldName(name: string): string {
  *
  * The runtime sends each key of the map as it is (`to_string/1` in
  * `Client.request/5`), so the key must be the wire name. A reserved word such
- * as `after` is a valid atom and a valid map key. Do not use `varName` or
- * `fieldName` for such a key: their reserved-word guard writes `after_`, and
- * the API ignores a parameter with that name.
+ * as `after` is a valid atom and a valid map key. Do not use `varName` for
+ * such a key: its reserved-word guard writes `after_`, and the API ignores a
+ * parameter with that name. Do not use `fieldName` for such a key: it changes
+ * the name to snake_case.
  */
 export function paramKey(wireName: string): string {
   return /^[a-z_][a-zA-Z0-9_]*$/.test(wireName) ? wireName : `"${escapeString(wireName)}"`;
