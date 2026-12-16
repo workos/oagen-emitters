@@ -216,7 +216,7 @@ export function generateTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile
   }
 
   // Generate serializer round-trip tests
-  const serializerTests = generateSerializerTests(spec, ctx);
+  const serializerTests = generateSerializerTests(spec, ctx, new Set(fixtures.map((f) => f.path)));
   for (const f of serializerTests) {
     files.push(f);
   }
@@ -1745,10 +1745,6 @@ function unknownVariantTestLines(model: Model, domainName: string, fixtureName: 
   ];
 }
 
-function fixtureIsHandOwned(fixturePath: string, ctx: EmitterContext): boolean {
-  return outputFileExists(fixturePath, ctx);
-}
-
 /** True when `relPath` already exists in the target/output dir (prior run's output). */
 function outputFileExists(relPath: string, ctx: EmitterContext): boolean {
   const root = ctx.outputDir ?? ctx.targetDir;
@@ -1900,7 +1896,14 @@ function deserializeFieldAssertion(field: Field, ctx: EmitterContext | undefined
  * Generate serializer round-trip tests for models that have both serialize and
  * deserialize functions and have nested types requiring non-trivial serialization.
  */
-function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedFile[] {
+function generateSerializerTests(
+  spec: ApiSpec,
+  ctx: EmitterContext,
+  fixturePaths: ReadonlySet<string>,
+): GeneratedFile[] {
+  // Fixtures use skipIfExists. Treat a new fixture like the file it will
+  // become so the next run produces the same serializer tests.
+  const hasFixture = (path: string) => fixturePaths.has(path) || outputFileExists(path, ctx);
   const files: GeneratedFile[] = [];
   const modelMap = new Map(spec.models.map((m) => [m.name, m]));
   const modelToService = assignModelsToServices(spec.models, spec.services, ctx.modelHints);
@@ -1931,14 +1934,14 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
     (modelHasNewFields(m, ctx) || isNodeOwnedService(ctx, modelToService.get(m.name)));
 
   // Dirs whose `serializers.spec.ts` will be rewritten this run: those with a
-  // regenerated, testable model whose fixture is already on disk (mirrors the
+  // regenerated, testable model with an available fixture (mirrors the
   // per-model fixture gate below). Dirs with none are never touched, so their
   // on-disk test file is left byte-for-byte intact.
   const activeDirs = new Set<string>();
   for (const m of spec.models) {
     if (!baseEligible(m) || !isRegenerated(m)) continue;
     const dir = resolveDir(modelToService.get(m.name));
-    if (!fixtureIsHandOwned(`src/${dir}/fixtures/${fileName(m.name)}.json`, ctx)) continue;
+    if (!hasFixture(`src/${dir}/fixtures/${fileName(m.name)}.json`)) continue;
     activeDirs.add(dir);
   }
 
@@ -1949,7 +1952,7 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
   // dir's aggregate spec with just the regenerated subset would silently delete
   // the unchanged models' round-trip coverage on every partial regen — the same
   // scoped-drop fixed in the Ruby/Python emitters. The per-model fixture gate
-  // below still applies, so a retained model with no on-disk fixture is skipped.
+  // below still applies, so a retained model with no fixture is skipped.
   const eligibleModels = spec.models.filter((m) => {
     if (!baseEligible(m) || isHandOwnedType(ctx, m.name)) return false;
     const dir = resolveDir(modelToService.get(m.name));
@@ -1976,7 +1979,7 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
     const service = modelToService.get(model.name);
     const dirName = resolveDir(service);
     const fixturePath = `src/${dirName}/fixtures/${fileName(model.name)}.json`;
-    if (!fixtureIsHandOwned(fixturePath, ctx)) continue;
+    if (!hasFixture(fixturePath)) continue;
     if (!modelsByDir.has(dirName)) {
       modelsByDir.set(dirName, []);
     }
@@ -2012,8 +2015,7 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
         isRegenerated(model) && !serializeSkipped.has(model.name)
           ? responseReachableModels !== undefined && !responseReachableModels.has(model.name)
           : !liveSurfaceHasFunction(`deserialize${domainName}`) && liveSurfaceHasFunction(`serialize${domainName}`);
-      const deserializeOnly =
-        !isRequestOnly && (serializeSkipped.has(model.name) || fixtureIsHandOwned(fixturePath, ctx));
+      const deserializeOnly = !isRequestOnly && (serializeSkipped.has(model.name) || hasFixture(fixturePath));
       const serializeOnly = isRequestOnly;
       if (deserializeOnly) deserializeOnlyModels.add(model.name);
       if (serializeOnly) serializeOnlyModels.add(model.name);

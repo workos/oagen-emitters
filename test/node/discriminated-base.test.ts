@@ -564,7 +564,6 @@ describe('node: the fixtures and the tests of a variant dispatcher', () => {
   });
 
   it('tests that the dispatcher decodes its fixture and keeps an unknown value', () => {
-    // The emitter writes a serializer test only for a fixture that is on disk.
     const files = generate(['evidence', 'repeat-sign-up-details', 'bot-detection']);
     const ts = content(files, 'src/radar/serializers.spec.ts');
     expect(ts).toContain("import { deserializeEvidence } from './serializers/evidence.serializer';");
@@ -587,9 +586,12 @@ describe('node: the fixtures and the tests of a variant dispatcher', () => {
     );
     // A base with no field of its own has a test too.
     expect(ts).toContain("  it('keeps a value with an unknown matched_on', () => {");
+    // Shape's fixture is new in this run. Its dispatcher gets the same coverage.
+    expect(ts).toContain("  it('keeps a value with an unknown kind', () => {");
+    expect(ts).toEqual(content(generate([]), 'src/radar/serializers.spec.ts'));
     // A variant is an ordinary model: it has no such test.
     expect(ts).toContain("describe('BotDetectionSerializer', () => {");
-    expect(ts.match(/keeps a value with an unknown/g)).toHaveLength(2);
+    expect(ts.match(/keeps a value with an unknown/g)).toHaveLength(3);
   });
 });
 

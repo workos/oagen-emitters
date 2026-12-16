@@ -720,23 +720,24 @@ describe('serializer.spec assertions are meaningful (not toBeDefined smoke tests
   };
   const thingSpec: ApiSpec = { ...spec, models: [createThingModel, thingModel], services: [thingsService] };
 
-  function setup(): { content: string; cleanup: () => void } {
+  function setup(withFixtures = true): { content: string; cleanup: () => void } {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'node-serializer-spec-'));
     fs.mkdirSync(path.join(tmpRoot, 'src', 'things', 'fixtures'), { recursive: true });
     fs.writeFileSync(path.join(tmpRoot, 'src', 'workos.ts'), '// @oagen-ignore-file\nexport class WorkOS {}\n');
-    // Hand-owned fixtures on disk drive serializer-test generation.
-    fs.writeFileSync(
-      path.join(tmpRoot, 'src', 'things', 'fixtures', 'create-thing.json'),
-      JSON.stringify({ name: 'Acme', organization_id: 'org_123', expires_at: null }, null, 2),
-    );
-    fs.writeFileSync(
-      path.join(tmpRoot, 'src', 'things', 'fixtures', 'thing.json'),
-      JSON.stringify(
-        { object: 'thing', id: 'thing_1', organization_id: 'org_123', created_at: '2026-01-15T12:00:00.000Z' },
-        null,
-        2,
-      ),
-    );
+    if (withFixtures) {
+      fs.writeFileSync(
+        path.join(tmpRoot, 'src', 'things', 'fixtures', 'create-thing.json'),
+        JSON.stringify({ name: 'Acme', organization_id: 'org_123', expires_at: null }, null, 2),
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'src', 'things', 'fixtures', 'thing.json'),
+        JSON.stringify(
+          { object: 'thing', id: 'thing_1', organization_id: 'org_123', created_at: '2026-01-15T12:00:00.000Z' },
+          null,
+          2,
+        ),
+      );
+    }
     initTempRepo(tmpRoot);
     gitQuiet(tmpRoot, 'add', 'src');
 
@@ -755,6 +756,19 @@ describe('serializer.spec assertions are meaningful (not toBeDefined smoke tests
     expect(testFile).toBeDefined();
     return { content: testFile!.content, cleanup: () => fs.rmSync(tmpRoot, { recursive: true, force: true }) };
   }
+
+  it('covers new fixtures on the first run just as it does on later runs', () => {
+    const first = setup(false);
+    const existing = setup();
+    try {
+      expect(first.content).toContain("describe('CreateThingSerializer'");
+      expect(first.content).toContain("describe('ThingSerializer'");
+      expect(first.content).toEqual(existing.content);
+    } finally {
+      first.cleanup();
+      existing.cleanup();
+    }
+  });
 
   it('feeds the serializer a reconstructed camelCase model, not the snake_case wire fixture', () => {
     const { content, cleanup } = setup();
