@@ -667,9 +667,10 @@ export function baselineFieldCompatible(baselineField: { type: string; optional:
   const baselineHasNull = baselineField.type.includes('null');
   // A previous SDK may have converted an unformatted string to a Date or
   // accepted null for a non-nullable string. Follow the current schema.
-  if (irField.type.kind === 'primitive' && irField.type.type === 'string') {
+  const valueType = irField.type.kind === 'nullable' ? irField.type.inner : irField.type;
+  if (valueType.kind === 'primitive' && valueType.type === 'string') {
     const variants = baselineField.type.split('|').map((type) => type.trim());
-    if (variants.includes('Date') || (baselineHasNull && variants.includes('string'))) return false;
+    if (variants.includes('Date') || (!irNullable && baselineHasNull && variants.includes('string'))) return false;
   }
 
   if (irNullable && !baselineHasNull && irField.required) {

@@ -789,6 +789,11 @@ describe('generateSerializers', () => {
         name: 'Organization',
         fields: [
           { name: 'created_at', type: { kind: 'primitive', type: 'string', format: 'date-time' }, required: true },
+          {
+            name: 'synced_at',
+            type: { kind: 'nullable', inner: { kind: 'primitive', type: 'string' } },
+            required: true,
+          },
           { name: 'label', type: { kind: 'primitive', type: 'string' }, required: true },
           { name: 'customer_id', type: { kind: 'primitive', type: 'string' }, required: false },
         ],
@@ -809,6 +814,7 @@ describe('generateSerializers', () => {
             sourceFile: 'src/organizations/interfaces/organization.interface.ts',
             fields: {
               createdAt: { name: 'createdAt', type: 'string', optional: false },
+              syncedAt: { name: 'syncedAt', type: 'Date | null', optional: false },
               label: { name: 'label', type: 'Date', optional: false },
               customerId: { name: 'customerId', type: 'string | null', optional: true },
             },
@@ -824,6 +830,7 @@ describe('generateSerializers', () => {
     const model = generateModels(models, current)[0].content;
     expect(model).toContain('createdAt: Date;');
     expect(model).toContain('label: string;');
+    expect(model).toContain('syncedAt: string | null;');
     expect(model).toContain('customerId?: string;');
     const serializer = generateSerializers(models, current)[0].content;
     expect(serializer).toContain('createdAt: new Date(response.created_at)');
