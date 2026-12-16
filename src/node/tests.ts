@@ -2188,6 +2188,7 @@ function generateSerializerTests(
       }
     }
 
+    if (prior && models.some((model) => keptSuite(model, dirName))) lines.push(...prior.sideEffectImports);
     for (const group of ['serializer', 'interface', 'fixture'] as const) {
       for (const entry of imports.values()) lines.push(...entry[group]);
     }
