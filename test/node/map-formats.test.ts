@@ -78,16 +78,18 @@ const spec: ApiSpec = {
 };
 const SUITE = 'src/schedules/serializers.spec.ts';
 
-/** The context of a run. `interfaces` are the declarations of the existing SDK. */
+/** The context of a run. `interfaces` are the declarations of the existing SDK; a key with `?` is optional. */
 function context(interfaces?: Record<string, Record<string, string>>): EmitterContext {
   const baseline = Object.fromEntries(
     Object.entries(interfaces ?? {}).map(([name, fields]) => [
       name,
       {
         name,
-        fields: Object.fromEntries(Object.entries(fields).map(([key, type]) => [key, { type, optional: false }])),
+        fields: Object.fromEntries(
+          Object.entries(fields).map(([key, type]) => [key.replace('?', ''), { type, optional: key.endsWith('?') }]),
+        ),
         extends: [],
-        sourceFile: 'src/schedules/interfaces/schedule.interface.ts',
+        sourceFile: `src/schedules/interfaces/${name.startsWith('Set') ? 'set-schedule' : 'schedule'}.interface.ts`,
       },
     ]),
   );
@@ -219,6 +221,56 @@ describe('a map of timestamps or of big integers', () => {
       "expect(result.windows).toEqual({ 'us': new Date('2026-01-15T12:00:00.000Z'), 'eu': new Date('2026-02-01T07:30:00.000Z') });",
     );
     expect(test).toContain("expect(result.budgets).toEqual({ 'us': BigInt(40) });");
+  });
+
+  it('guards the conversion of a map that the existing SDK declares as optional', async () => {
+    // The spec requires `windows` and `budgets`. The existing SDK has them as optional.
+    for (const wireOptional of [true, false]) {
+      const root = tempRoot();
+      const mark = wireOptional ? '?' : '';
+      const files = generate(
+        context({
+          SetSchedule: {
+            'windows?': 'Record<string, Date>',
+            'budgets?': 'Record<string, bigint>',
+            'notes?': 'Record<string, string>',
+          },
+          SetScheduleResponse: {
+            [`windows${mark}`]: 'Record<string, string>',
+            [`budgets${mark}`]: 'Record<string, number>',
+            'notes?': 'Record<string, string>',
+          },
+        }),
+      );
+      writeGenerated(root, files);
+
+      const declaration = contentOf(files, '/set-schedule.interface.ts');
+      expect(declaration).toContain('  windows?: Record<string, Date>;');
+      expect(declaration).toContain('  budgets?: Record<string, bigint>;');
+
+      // A wire field that the SDK requires gets an empty map, as each other
+      // required collection does.
+      const fallback = wireOptional ? 'undefined' : '{}';
+      const entries = (source: string, value: string) =>
+        `Object.fromEntries(Object.entries(${source}).map(([key, value]) => [key, ${value}] as const))`;
+      const serializer = contentOf(files, '/set-schedule.serializer.ts');
+      expect(serializer).toContain(
+        `  windows: model.windows != null ? ${entries('model.windows', 'value.toISOString()')} : ${fallback},`,
+      );
+      expect(serializer).toContain(
+        `  budgets: model.budgets != null ? ${entries('model.budgets', 'Number(value)')} : ${fallback},`,
+      );
+
+      expect(typecheckSuite(root, SUITE)).toBe('');
+      expect((await runSuite(root, SUITE)).failed).toEqual([]);
+
+      // A caller can leave the maps out.
+      const { serializeSetSchedule } = await load(root, 'src/schedules/serializers/set-schedule.serializer.ts');
+      expect(JSON.stringify(serializeSetSchedule({}))).toBe(wireOptional ? '{}' : '{"windows":{},"budgets":{}}');
+      expect(JSON.stringify(serializeSetSchedule({ budgets: { us: BigInt(2) } }))).toBe(
+        wireOptional ? '{"budgets":{"us":2}}' : '{"windows":{},"budgets":{"us":2}}',
+      );
+    }
   });
 
   it('follows the existing SDK for a big integer, and converts a timestamp in each case', async () => {

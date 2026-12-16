@@ -1823,8 +1823,10 @@ function domainValueFromWire(
   const expr = keeps(model, field) ? access : domainValueExpr(field.type, access, modelMap, new Set(), keeps, ctx);
   if (expr === access) return access;
   // An optional field may be absent on the wire; guard so the inversion doesn't
-  // run on `undefined` (the nullable case below guards explicit nulls).
-  return field.required ? expr : `${access} !== undefined ? ${expr} : undefined`;
+  // run on `undefined` (the nullable case below guards explicit nulls). The
+  // interface can declare a field of the spec as optional too.
+  const optional = !field.required || isDeclaredOptional(ctx, model, field);
+  return optional ? `${access} !== undefined ? ${expr} : undefined` : expr;
 }
 
 /** Recursively invert wire→domain conversions for `type`, reading from `access`. */

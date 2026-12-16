@@ -783,7 +783,11 @@ function planSerializeGuard(
   const wire = wireFieldName(field.name);
   const domain = fieldName(field.name);
 
-  const shouldGuardSer = effectivelyOptionalSer || field.type.kind === 'nullable';
+  // The interface keeps a field optional when the existing SDK declares it so,
+  // also when the spec requires the field. A conversion reads the value
+  // (`.toISOString()`, `Object.entries`), so it needs the guard then too.
+  const declaredOptional = baselineDomain?.fields?.[domain]?.optional ?? false;
+  const shouldGuardSer = effectivelyOptionalSer || field.type.kind === 'nullable' || declaredOptional;
   if (expr !== domainAccess && needsNullGuard(field.type, ctx) && shouldGuardSer) {
     let fallback: string = field.type.kind === 'nullable' ? 'null' : 'undefined';
     // If the wire side is required but the field guard would otherwise emit
