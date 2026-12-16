@@ -183,6 +183,9 @@ export function generateModelFixture(
       continue;
     }
     const wireName = wireFieldName(field.name);
+    // A deprecated camelCase alias can normalize to the canonical wire
+    // key. Its placeholder must not overwrite the field's real example.
+    if (field.deprecated && field.name !== wireName && model.fields.some((other) => other.name === wireName)) continue;
     if (branch && !branch.keepWire.has(wireName)) continue;
     if (field.example !== undefined) {
       fixture[wireName] = exampleFixtureValue(field, modelMap, enumMap);

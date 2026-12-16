@@ -905,13 +905,6 @@ function buildCallArgs(
   return pathArgs;
 }
 
-/** Whether the resolved SDK behavior asks for auto-generated idempotency keys on
- *  POSTs. Mirrors the same-named helper in resources.ts so the generated tests
- *  assert exactly what the generated method does. */
-function autoGeneratesIdempotencyKey(ctx?: EmitterContext): boolean {
-  return ctx?.spec.sdk?.idempotency?.autoGenerateForPost ?? false;
-}
-
 /** Emit idempotency-key coverage for POSTs that inject an `Idempotency-Key`.
  *  The happy-path test asserts the body and URL but never inspects request
  *  headers, so a regression that stopped forwarding `requestOptions.idempotencyKey`
@@ -951,17 +944,16 @@ function renderIdempotencyTest(
   lines.push(`      expect(${headerExpr}).toBe('test-idempotency-key');`);
   lines.push('    });');
 
-  // With no caller key, the resource or transport supplies a single key so
+  // With no caller key, the transport supplies a single key so
   // retries reuse a stable key instead of duplicating the write.
-  if (autoGeneratesIdempotencyKey(ctx)) {
+  if (ctx?.spec.sdk?.idempotency?.autoGenerateForPost) {
     lines.push('');
     lines.push("    it('auto-generates an idempotency key when none is supplied', async () => {");
     lines.push(`      fetchOnce(${fixtureExpr});`);
     lines.push('');
     lines.push(`      await workos.${serviceProp}.${method}(${baseArgs});`);
     lines.push('');
-    const prefix = ctx && nodeOptions(ctx).transportGeneratesIdempotencyKeys ? 'retry-' : 'workos-node-';
-    lines.push(`      expect(${headerExpr}).toEqual(expect.stringMatching(/^${prefix}/));`);
+    lines.push(`      expect(${headerExpr}).toEqual(expect.stringMatching(/^retry-/));`);
     lines.push('    });');
   }
 }
@@ -1639,12 +1631,27 @@ function buildTestPayload(
 
   // A named enum carries its choices on the declaration, while inline
   // enums put them on the reference. Both can supply a required body field.
-  const fields = model.fields.map((field) => {
-    const type = field.type;
-    if (type.kind !== 'enum' || type.values?.length) return field;
-    const values = ctx?.spec.enums.find((e) => e.name === type.name)?.values.map((v) => v.value);
-    return values?.length ? { ...field, type: { ...type, values } } : field;
-  });
+  // Build a legal request instead of mixing mutually exclusive variants.
+  const grouped = new Set<string>();
+  const requiredVariant = new Set<string>();
+  for (const group of op.parameterGroups ?? []) {
+    if (group.kind !== 'body' || !group.variants.length) continue;
+    for (const variant of group.variants) for (const param of variant.parameters) grouped.add(param.name);
+    if (!group.optional) {
+      const first = group.variants[0];
+      for (const param of first.parameters)
+        if (!first.optionalParameters?.includes(param.name)) requiredVariant.add(param.name);
+    }
+  }
+  const fields = model.fields
+    .filter((field) => !grouped.has(field.name) || requiredVariant.has(field.name))
+    .map((field) => {
+      if (requiredVariant.has(field.name)) field = { ...field, required: true };
+      const type = field.type;
+      if (type.kind !== 'enum' || type.values?.length) return field;
+      const values = ctx?.spec.enums.find((e) => e.name === type.name)?.values.map((v) => v.value);
+      return values?.length ? { ...field, type: { ...type, values } } : field;
+    });
   const requiredFields = fields.filter((f) => f.required);
   // Only use fields that we can generate deterministic values for (primitives, enums, and nested models)
   const usableRequired = requiredFields.filter(
@@ -1998,9 +2005,10 @@ function generateSerializerTests(spec: ApiSpec, ctx: EmitterContext): GeneratedF
       // function that doesn't exist.
       // A retained serializer can belong to an ignored method. Use its
       // actual exports instead of inferring its direction from this run.
-      const isRequestOnly = isRegenerated(model)
-        ? responseReachableModels !== undefined && !responseReachableModels.has(model.name)
-        : !liveSurfaceHasFunction(`deserialize${domainName}`) && liveSurfaceHasFunction(`serialize${domainName}`);
+      const isRequestOnly =
+        isRegenerated(model) && !serializeSkipped.has(model.name)
+          ? responseReachableModels !== undefined && !responseReachableModels.has(model.name)
+          : !liveSurfaceHasFunction(`deserialize${domainName}`) && liveSurfaceHasFunction(`serialize${domainName}`);
       const deserializeOnly =
         !isRequestOnly && (serializeSkipped.has(model.name) || fixtureIsHandOwned(fixturePath, ctx));
       const serializeOnly = isRequestOnly;

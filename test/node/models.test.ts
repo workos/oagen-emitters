@@ -783,6 +783,53 @@ describe('generateModels', () => {
 });
 
 describe('generateSerializers', () => {
+  it('uses the schema to distinguish a timestamp from a plain string on regeneration', () => {
+    const models: Model[] = [
+      {
+        name: 'Organization',
+        fields: [
+          { name: 'created_at', type: { kind: 'primitive', type: 'string', format: 'date-time' }, required: true },
+          { name: 'label', type: { kind: 'primitive', type: 'string' }, required: true },
+          { name: 'customer_id', type: { kind: 'primitive', type: 'string' }, required: false },
+        ],
+      },
+    ];
+    const spec = makeSpec(models);
+    const current: EmitterContext = {
+      ...ctx,
+      spec,
+      emitterOptions: { ownedServices: ['Organizations'] },
+      apiSurface: {
+        language: 'node',
+        extractedFrom: 'sdk',
+        extractedAt: '2026-01-01T00:00:00Z',
+        interfaces: {
+          Organization: {
+            name: 'Organization',
+            sourceFile: 'src/organizations/interfaces/organization.interface.ts',
+            fields: {
+              createdAt: { name: 'createdAt', type: 'string', optional: false },
+              label: { name: 'label', type: 'Date', optional: false },
+              customerId: { name: 'customerId', type: 'string | null', optional: true },
+            },
+            extends: [],
+          },
+        },
+        classes: {},
+        typeAliases: {},
+        enums: {},
+        exports: {},
+      },
+    };
+    const model = generateModels(models, current)[0].content;
+    expect(model).toContain('createdAt: Date;');
+    expect(model).toContain('label: string;');
+    expect(model).toContain('customerId?: string;');
+    const serializer = generateSerializers(models, current)[0].content;
+    expect(serializer).toContain('createdAt: new Date(response.created_at)');
+    expect(serializer).toContain('label: response.label');
+  });
+
   it('generates deserializer with camelCase mapping', () => {
     const models: Model[] = [
       {

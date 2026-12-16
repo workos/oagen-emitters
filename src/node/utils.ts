@@ -289,7 +289,7 @@ function harvestBaselineDirByModel(ctx: EmitterContext): Map<string, string> {
  * The correction re-homes such models to the owned service that references
  * them, so emission and import planning agree on a directory that is allowed
  * to receive files. It only fires when:
- *  1. `ownedServices` is configured and the run targets an existing SDK;
+ *  1. the SDK already contains generated service classes or opts into migration;
  *  2. the model has no baseline `sourceFile` (otherwise the baseline-dir
  *     override keeps imports pointing at the on-disk location);
  *  3. the model's computed interface path does not already exist on disk;
@@ -665,6 +665,12 @@ export function baselineFieldCompatible(baselineField: { type: string; optional:
 
   const irNullable = irField.type.kind === 'nullable';
   const baselineHasNull = baselineField.type.includes('null');
+  // A previous SDK may have converted an unformatted string to a Date or
+  // accepted null for a non-nullable string. Follow the current schema.
+  if (irField.type.kind === 'primitive' && irField.type.type === 'string') {
+    const variants = baselineField.type.split('|').map((type) => type.trim());
+    if (variants.includes('Date') || (baselineHasNull && variants.includes('string'))) return false;
+  }
 
   if (irNullable && !baselineHasNull && irField.required) {
     return false;

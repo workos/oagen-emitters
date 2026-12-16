@@ -46,7 +46,7 @@ import {
 import { withNodeOperationOverrides } from './node-overrides.js';
 import { markVariantDispatchers } from './variant-dispatch.js';
 import { lossyBaseViewOf, type LossyDiscriminatedBases } from '../shared/discriminated-base.js';
-import { isNodeOwnedService, nodeOptions, remappedEnumNames } from './options.js';
+import { registerGeneratedServices, isNodeOwnedService, nodeOptions, remappedEnumNames } from './options.js';
 import { setInlineEnumUnions, setDomainNameResolver, setRemappedEnumNames } from './type-map.js';
 import { groupByMount, isMountInScope } from '../shared/resolved-ops.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
@@ -105,6 +105,7 @@ function getSurface(ctx: EmitterContext): LiveSurface {
   if (root) markPriorManifestAutogen(surface, root, ctx.priorTargetManifestPaths);
   surfaceCache.set(ctx, surface);
   setActiveLiveSurface(surface);
+  registerGeneratedServices(ctx, surface.autogenFiles);
 
   // Wire the type-map's resolver so field-type references (`schema: X`) and
   // import statements (`import type { X }`) agree on the same name. The
@@ -311,7 +312,6 @@ function buildLiveSurfacePolicy(ctx: EmitterContext, surface: LiveSurface): Live
 
 function computeOwnedServiceDirs(ctx: EmitterContext, includeUnowned = false): Set<string> {
   const dirs = new Set<string>();
-  if (!includeUnowned && (nodeOptions(ctx).ownedServices ?? []).length === 0) return dirs;
 
   const mountGroups = groupByMount(ctx);
   const services =

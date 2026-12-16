@@ -633,23 +633,7 @@ export function planDeserializeField(
   ) {
     fallbackForNullable = wireAccess;
   }
-  let expr = skip ? wireAccess : deserializeExpression(field.type, wireAccess, ctx, fallbackForNullable);
-
-  // Baseline-declared Date for an IR `string` field: the interface body
-  // uses the baseline's `Date` (line 392 in models.ts), so the serializer
-  // must convert with `new Date(...)`. The IR type doesn't carry the
-  // `format: date-time` here (the spec just said `type: string`), so
-  // `deserializeExpression` would otherwise return the raw wire access.
-  const baselineField = baselineDomain?.fields?.[domain];
-  if (
-    !skip &&
-    expr === wireAccess &&
-    baselineField?.type === 'Date' &&
-    field.type.kind === 'primitive' &&
-    field.type.type === 'string'
-  ) {
-    expr = `new Date(${wireAccess})`;
-  }
+  const expr = skip ? wireAccess : deserializeExpression(field.type, wireAccess, ctx, fallbackForNullable);
 
   const isNewField = baselineDomain && !baselineDomain.fields?.[domain];
   // An API can require a collection that older SDK responses still omit.
@@ -741,23 +725,7 @@ export function planSerializeField(
   ) {
     fallbackForNullable = domainAccess;
   }
-  let expr = skip ? domainAccess : serializeExpression(field.type, domainAccess, ctx, fallbackForNullable);
-
-  // Symmetric to `planDeserializeField`: when the baseline declares the
-  // domain field as `Date` but the IR carries a plain `string`, the
-  // serializer must call `.toISOString()` so the wire form gets a string
-  // back. Without this, the serializer assigns a `Date` model field into
-  // a `string` wire field — TS2322.
-  const baselineField = baselineDomain?.fields?.[domain];
-  if (
-    !skip &&
-    expr === domainAccess &&
-    baselineField?.type === 'Date' &&
-    field.type.kind === 'primitive' &&
-    field.type.type === 'string'
-  ) {
-    expr = field.required ? `${domainAccess}.toISOString()` : `${domainAccess}?.toISOString()`;
-  }
+  const expr = skip ? domainAccess : serializeExpression(field.type, domainAccess, ctx, fallbackForNullable);
 
   const isNewSerField = baselineDomain && !baselineDomain.fields?.[domain];
   const effectivelyOptionalSer = !field.required || isNewSerField;

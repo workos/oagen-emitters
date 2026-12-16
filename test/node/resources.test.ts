@@ -63,6 +63,43 @@ describe('generateResources', () => {
     expect(generateResources([], ctx)).toEqual([]);
   });
 
+  it('requires exactly one variant for a mutually exclusive body group', () => {
+    const period = { name: 'period', type: { kind: 'primitive', type: 'string' }, required: false } as const;
+    const days = { name: 'days', type: { kind: 'primitive', type: 'integer' }, required: false } as const;
+    const service: Service = {
+      name: 'Connect',
+      operations: [
+        {
+          ...connectService.operations[0],
+          name: 'updateRetention',
+          httpMethod: 'put',
+          path: '/connect/{id}/retention',
+          pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+          requestBody: { kind: 'model', name: 'Retention' },
+          parameterGroups: [
+            {
+              name: 'duration',
+              kind: 'body',
+              optional: false,
+              variants: [
+                { name: 'period', parameters: [period] },
+                { name: 'days', parameters: [days] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const spec = { ...emptySpec, services: [service], models: [{ name: 'Retention', fields: [period, days] }] };
+    const result = generateResources([service], { ...ctx, spec });
+    const content = result.find((file) => file.path.endsWith('update-retention-options.interface.ts'))?.content;
+    expect(content).toContain('id: string;');
+    expect(content).toContain('period: string;');
+    expect(content).toContain('days?: never;');
+    expect(content).toContain('period?: never;');
+    expect(content).toContain('days: number;');
+  });
+
   it('returns null before deserializing an empty alternate success response', () => {
     const receipt = { kind: 'model', name: 'Receipt' } as const;
     const service: Service = {
