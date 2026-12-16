@@ -329,13 +329,15 @@ function generateServiceTest(
       }
     } else if (plan.responseModelName) {
       const respService = modelToService.get(plan.responseModelName);
-      // An override can point at a hand-written response absent from the IR.
-      const localFixture = `src/${serviceDir}/fixtures/${fileName(plan.responseModelName)}.json`;
-      const respDir = !respService && outputFileExists(localFixture, ctx) ? serviceDir : resolveDir(respService);
-      const fixturePath =
-        respDir === serviceDir
-          ? `./fixtures/${fileName(plan.responseModelName)}.json`
-          : `../${respDir}/fixtures/${fileName(plan.responseModelName)}.json`;
+      // An operation may mount outside its model's directory. A scoped
+      // run must reuse the local fixture when the model's own fixture
+      // is absent, including responses supplied by operation overrides.
+      const modelDir = resolveDir(respService);
+      const fixture = `fixtures/${fileName(plan.responseModelName)}.json`;
+      const useLocal =
+        modelDir === serviceDir ||
+        (outputFileExists(`src/${serviceDir}/${fixture}`, ctx) && !outputFileExists(`src/${modelDir}/${fixture}`, ctx));
+      const fixturePath = useLocal ? `./${fixture}` : `../${modelDir}/${fixture}`;
       fixtureImports.add(`import ${toCamelCase(plan.responseModelName)}Fixture from '${fixturePath}';`);
     }
     // NOTE: Request body fixtures are not imported for body tests because

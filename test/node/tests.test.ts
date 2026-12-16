@@ -85,6 +85,38 @@ describe('node test generation ownership', () => {
     }
   });
 
+  it('uses a local response fixture when the model belongs to a directory with no fixture', () => {
+    const tmpRoot = createTrackedSdkRoot(true);
+    try {
+      const result = nodeEmitter.generateTests!(spec, {
+        ...ctx,
+        outputDir: tmpRoot,
+        emitterOptions: { ownedServices: ['Groups'], regenerateOwnedTests: true },
+        apiSurface: {
+          language: 'node',
+          extractedFrom: tmpRoot,
+          extractedAt: '2026-01-01T00:00:00Z',
+          classes: {},
+          enums: {},
+          typeAliases: {},
+          exports: {},
+          interfaces: {
+            Group: {
+              name: 'Group',
+              extends: [],
+              fields: {},
+              sourceFile: 'src/organizations/interfaces/group.interface.ts',
+            },
+          },
+        },
+      } as EmitterContext);
+      const file = result.find((f) => f.path === 'src/groups/groups.spec.ts');
+      expect(file?.content).toContain("from './fixtures/group.json'");
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it('regenerates over hand-written tests and fixtures for owned services', () => {
     const tmpRoot = createTrackedSdkRoot(true);
     try {
