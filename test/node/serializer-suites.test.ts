@@ -160,13 +160,17 @@ describe('a serializer test follows the format decision of the serializer', () =
     }
   });
 
-  it('makes no exact comparison for a request with a big integer that the serializer converts', () => {
+  it('compares the wire object of a request in full, because the serializer writes a number', async () => {
     const spec = makeSpec([directory, createDirectory], [service]);
-    const suite = contentOf(generate(spec, context(spec)), SUITE);
+    const { files, errors, passed, failed } = await generateAndRun(spec, context(spec));
+    expect(contentOf(files, '/create-directory.serializer.ts')).toContain('  seat_limit: Number(model.seatLimit),');
+    const suite = contentOf(files, SUITE);
     const request = suite.slice(suite.indexOf("describe('CreateDirectorySerializer'"));
-    // The serializer writes a string and the fixture holds a number.
-    expect(request).toContain('expect(serialized).toBeDefined();');
-    expect(request).not.toContain('objectContaining');
+    expect(request).toContain('seatLimit: BigInt(fixture.seat_limit as string | number),');
+    expect(request).toContain('expect(serialized).toEqual(expect.objectContaining(fixture));');
+    expect(errors).toBe('');
+    expect(failed).toEqual([]);
+    expect(passed).toHaveLength(2);
   });
 });
 
