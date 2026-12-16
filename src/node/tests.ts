@@ -1945,6 +1945,26 @@ function generateSerializerTests(
     activeDirs.add(dir);
   }
 
+  // A protected declaration can have an existing test in the generated
+  // suite. Keep that coverage, but avoid guessing a new test for a custom
+  // serializer or an SDK generic whose type arguments the spec cannot supply.
+  const priorSuites = new Map<string, Set<string>>();
+  const hasSerializerTest = (dir: string, name: string): boolean => {
+    const root = ctx.outputDir ?? ctx.targetDir;
+    if (!root) return false;
+    let suites = priorSuites.get(dir);
+    if (!suites) {
+      suites = new Set();
+      priorSuites.set(dir, suites);
+      const file = path.join(root, 'src', dir, 'serializers.spec.ts');
+      if (fs.existsSync(file)) {
+        const content = fs.readFileSync(file, 'utf8');
+        for (const match of content.matchAll(/^describe\(['"]([\w$]+)Serializer['"],/gm)) suites.add(match[1]);
+      }
+    }
+    return suites.has(name);
+  };
+
   // Within a rewritten dir, cover EVERY testable model whose serializer file
   // exists on disk after this run — regenerated now, OR unchanged this run but
   // still present on disk. Node's ownership ratchet only skips RE-EMITTING an
@@ -1954,9 +1974,10 @@ function generateSerializerTests(
   // scoped-drop fixed in the Ruby/Python emitters. The per-model fixture gate
   // below still applies, so a retained model with no fixture is skipped.
   const eligibleModels = spec.models.filter((m) => {
-    if (!baseEligible(m) || isHandOwnedType(ctx, m.name)) return false;
+    if (!baseEligible(m)) return false;
     const dir = resolveDir(modelToService.get(m.name));
     if (!activeDirs.has(dir)) return false;
+    if (isHandOwnedType(ctx, m.name) && !hasSerializerTest(dir, resolveInterfaceName(m.name, ctx))) return false;
     if (isRegenerated(m)) return true;
     // Unchanged this run: retain only if its serializer file is still on disk,
     // so the `(de)serialize<X>` import the test emits resolves.

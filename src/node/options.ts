@@ -1,5 +1,6 @@
 import type { EmitterContext, Operation, OperationPlan } from '@workos/oagen';
 import { planOperation } from '@workos/oagen';
+import type { LiveSurface } from './live-surface.js';
 
 export interface OperationOverride {
   methodName?: string;
@@ -52,16 +53,7 @@ export interface NodeEmitterOptions {
    * without affecting other languages.
    */
   operationOverrides?: Record<string, OperationOverride>;
-  /**
-   * Type/model names whose hand-written declarations are authoritative even
-   * inside an owned service. The emitter will NOT generate an interface or
-   * serializer for these names; instead it treats them like a baseline type,
-   * routing imports and barrel exports to the existing hand-written file.
-   *
-   * Use this to keep hand-owned generics the OpenAPI spec cannot express
-   * (for example `DirectoryUserWithGroups<TCustomAttributes>`) while still
-   * letting oagen own the rest of the service.
-   */
+  /** @deprecated Mark the SDK declaration with `@oagen-ignore-file` instead. */
   handOwnedTypes?: string[];
   /**
    * Remap an enum's raw wire string values to different SDK-facing (domain)
@@ -122,16 +114,21 @@ export function isNodeOwnedService(ctx: EmitterContext, ...names: Array<string |
   );
 }
 
-/**
- * True when `name` is a hand-owned type (see {@link NodeEmitterOptions.handOwnedTypes}).
- * Hand-owned types are never generated; the emitter defers to the existing
- * hand-written declaration and routes imports/barrel exports to it.
- */
+// A single ignored module can declare a generic model, its wire type and
+// several aliases. Match declarations, not the file name or service path.
+const protectedTypes = new WeakMap<EmitterContext, Set<string>>();
+
+export function registerProtectedTypes(ctx: EmitterContext, surface: LiveSurface): void {
+  const names = new Set<string>();
+  for (const [name, info] of surface.interfaces) {
+    if (surface.protectedFiles.has(info.filePath)) names.add(name);
+  }
+  protectedTypes.set(ctx, names);
+}
+
 export function isHandOwnedType(ctx: EmitterContext, name: string | undefined): boolean {
-  if (name === undefined) return false;
-  const configured = nodeOptions(ctx).handOwnedTypes;
-  if (!configured || configured.length === 0) return false;
-  return configured.includes(name);
+  if (!name) return false;
+  return protectedTypes.get(ctx)?.has(name) || nodeOptions(ctx).handOwnedTypes?.includes(name) === true;
 }
 
 /**

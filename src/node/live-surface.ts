@@ -228,7 +228,7 @@ function loadGitTrackedFiles(rootDir: string): Set<string> {
   }
 }
 
-function isProtected(text: string): boolean {
+export function isProtected(text: string): boolean {
   // Look in the first 800 chars only — markers belong at file top.
   const head = text.slice(0, 800);
   return /@oagen-ignore-file\b/.test(head);
@@ -242,7 +242,7 @@ function isAutogen(text: string): boolean {
 
 const CLASS_RE = /^\s*export\s+(?:abstract\s+)?class\s+([A-Z][\w$]*)/gm;
 const INTERFACE_RE = /^\s*export\s+interface\s+([A-Z][\w$]*)/gm;
-const TYPE_ALIAS_RE = /^\s*export\s+type\s+([A-Z][\w$]*)\s*=/gm;
+const TYPE_ALIAS_RE = /^\s*export\s+type\s+([A-Z][\w$]*)\s*[=<]/gm;
 // Picks up both standard declarations (`export function deserializeX(...)`)
 // and arrow-style consts (`export const deserializeX = (...) =>`). The
 // latter is the workos-node house style for serializers, including the

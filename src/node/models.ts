@@ -45,7 +45,12 @@ import {
   emitSerializerBody,
   hasDateTimeConversion,
 } from './field-plan.js';
-import { liveSurfaceHasExistingSdk, liveSurfaceHasManagedFile, liveSurfaceInterfacePath } from './live-surface.js';
+import {
+  isProtected,
+  liveSurfaceHasExistingSdk,
+  liveSurfaceHasManagedFile,
+  liveSurfaceInterfacePath,
+} from './live-surface.js';
 import { isNodeOwnedService, isHandOwnedType, isRemappedEnum, wireEnumName } from './options.js';
 import {
   groupByMount,
@@ -1120,8 +1125,9 @@ export function generateSerializers(
           // with generated exports.
           if (dirIsOwned) {
             const content = fs.readFileSync(path.join(serializersDir, entry), 'utf-8');
-            // Public compatibility aliases can be pure re-exports.
-            if (content.includes('@oagen-ignore-file') && /export\s*\{[^}]*\}\s*from/.test(content)) {
+            // Ignored serializers may expose helpers or compatibility aliases
+            // whose names do not correspond to a schema.
+            if (isProtected(content)) {
               stems.add(stem);
               continue;
             }

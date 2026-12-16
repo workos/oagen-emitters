@@ -46,7 +46,14 @@ import {
 import { withNodeOperationOverrides } from './node-overrides.js';
 import { markVariantDispatchers } from './variant-dispatch.js';
 import { lossyBaseViewOf, type LossyDiscriminatedBases } from '../shared/discriminated-base.js';
-import { registerGeneratedServices, isNodeOwnedService, nodeOptions, remappedEnumNames } from './options.js';
+import {
+  registerGeneratedServices,
+  registerProtectedTypes,
+  isHandOwnedType,
+  isNodeOwnedService,
+  nodeOptions,
+  remappedEnumNames,
+} from './options.js';
 import { setInlineEnumUnions, setDomainNameResolver, setRemappedEnumNames } from './type-map.js';
 import { groupByMount, isMountInScope } from '../shared/resolved-ops.js';
 import { AUTOGEN_NOTICE } from '../shared/file-header.js';
@@ -106,6 +113,7 @@ function getSurface(ctx: EmitterContext): LiveSurface {
   surfaceCache.set(ctx, surface);
   setActiveLiveSurface(surface);
   registerGeneratedServices(ctx, surface.autogenFiles);
+  registerProtectedTypes(ctx, surface);
 
   // Wire the type-map's resolver so field-type references (`schema: X`) and
   // import statements (`import type { X }`) agree on the same name. The
@@ -863,9 +871,10 @@ export const nodeEmitter: Emitter = {
     // has variant interfaces of its own, which do not reach the models that
     // only a variant refers to. Thus it gets no plan for a lossy base.
     for (const name of lossy.keys()) discPlans.delete(name);
-    // The standard pipeline honors handOwnedTypes. Discriminated models
-    // need the same policy so their companion serializers survive as well.
-    for (const name of nodeOptions(nodeCtx).handOwnedTypes ?? []) discPlans.delete(name);
+    // Apply the same protection to union models and their companion serializers.
+    for (const name of discPlans.keys()) {
+      if (isHandOwnedType(nodeCtx, name)) discPlans.delete(name);
+    }
     const discriminatedNames = new Set(discPlans.keys());
     (nodeCtx as { _discriminatedModelNames?: Set<string> })._discriminatedModelNames = discriminatedNames;
     // A variant dispatcher keeps its IR name too: the structural matcher must
