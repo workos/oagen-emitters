@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.31.0](https://github.com/workos/oagen-emitters/compare/v0.30.0...v0.31.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **elixir:** keep reserved words as struct field names ([#360](https://github.com/workos/oagen-emitters/issues/360))
+
+### Features
+
+* **node:** Generate selected SDK services independently ([#362](https://github.com/workos/oagen-emitters/issues/362)) ([b16f5d1](https://github.com/workos/oagen-emitters/commit/b16f5d1809a4dcf0e45415586bb02aab8ad6121a))
+
+
+### Bug Fixes
+
+* **elixir:** keep reserved words as struct field names ([#360](https://github.com/workos/oagen-emitters/issues/360)) ([8af9288](https://github.com/workos/oagen-emitters/commit/8af9288d66e129ec74ca82587180df8ad02e44ab))
+* **node:** Convert the timestamps and big integers of a map ([#364](https://github.com/workos/oagen-emitters/issues/364)) ([078a958](https://github.com/workos/oagen-emitters/commit/078a95815241afb76e5a42998a0d3a6607febd58))
+* **node:** Send a big integer as a JSON number ([#363](https://github.com/workos/oagen-emitters/issues/363)) ([4ae904f](https://github.com/workos/oagen-emitters/commit/4ae904fa70bd44ad5c5fb8e755238e062f9c4159))
+
 ## [0.30.0](https://github.com/workos/oagen-emitters/compare/v0.29.1...v0.30.0) (2026-12-11)
 
 
