@@ -1691,11 +1691,19 @@ function buildTestPayload(
     const type = field.type.kind === 'nullable' ? field.type.inner : field.type;
     if (type.kind !== 'map')
       return fixtureValueForType(field.type, field.name, model.name, modelMap, wire, keeps, kept);
-    // A map with a format conversion has one entry, as its fixture has. The
-    // serializer converts the value of that entry, so the test checks it.
+    // Match generateFieldValue: choose a non-null sample and one entry at
+    // each collection level so the test exercises the conversion at the leaf.
     if (!hasFormatConversion(type)) return null;
-    const value = fixtureValueForType(type.valueType, 'value', model.name, modelMap, wire, keeps, kept);
-    return value === null ? null : `{ key: ${value} }`;
+    const sample = (ref: TypeRef): string | null => {
+      if (ref.kind === 'nullable') return sample(ref.inner);
+      if (ref.kind === 'map' || ref.kind === 'array') {
+        const value = sample(ref.kind === 'map' ? ref.valueType : ref.items);
+        if (value === null) return null;
+        return ref.kind === 'map' ? `{ key: ${value} }` : `[${value}]`;
+      }
+      return fixtureValueForType(ref, 'value', model.name, modelMap, wire, keeps, kept);
+    };
+    return sample(type);
   };
   const usableRequired = requiredFields.filter((f) => valueOf(f, false) !== null);
 

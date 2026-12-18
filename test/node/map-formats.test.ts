@@ -115,6 +115,7 @@ function context(interfaces?: Record<string, Record<string, string>>): EmitterCo
 
 /** Run the model, resource and test passes of the emitter, as the engine does. */
 function generate(ctx: EmitterContext): GeneratedFile[] {
+  const { spec } = ctx;
   return [
     ...nodeEmitter.generateModels(spec.models, ctx),
     ...nodeEmitter.generateEnums(spec.enums, ctx),
@@ -221,6 +222,33 @@ describe('a map of timestamps or of big integers', () => {
       "expect(result.windows).toEqual({ 'us': new Date('2026-01-15T12:00:00.000Z'), 'eu': new Date('2026-02-01T07:30:00.000Z') });",
     );
     expect(test).toContain("expect(result.budgets).toEqual({ 'us': BigInt(40) });");
+  });
+
+  it('supplies required maps with nullable and nested values in resource tests', async () => {
+    const root = tempRoot();
+    const request: Model = {
+      ...setSchedule,
+      fields: [
+        { name: 'windows', type: mapOf({ kind: 'nullable', inner: timestamp }), required: true },
+        { name: 'by_region', type: mapOf(mapOf(timestamp)), required: true },
+        {
+          name: 'budgets',
+          type: mapOf({ kind: 'array', items: { kind: 'nullable', inner: bigInteger } }),
+          required: true,
+        },
+      ],
+    };
+    const files = generate({ ...context(), spec: { ...spec, models: [schedule, request] } });
+    writeGenerated(root, files);
+    const test = contentOf(files, 'src/schedules/schedules.spec.ts');
+    expect(test).toContain("windows: { key: new Date('2023-01-01T00:00:00.000Z') }");
+    expect(test).toContain("byRegion: { key: { key: new Date('2023-01-01T00:00:00.000Z') } }");
+    expect(test).toContain('budgets: { key: [BigInt(1)] }');
+    expect(test).toContain("windows: { key: '2023-01-01T00:00:00.000Z' }");
+    expect(test).toContain("by_region: { key: { key: '2023-01-01T00:00:00.000Z' } }");
+    expect(test).toContain('budgets: { key: [1] }');
+    expect(typecheckSuite(root, SUITE)).toBe('');
+    expect((await runSuite(root, SUITE)).failed).toEqual([]);
   });
 
   it('guards the conversion of a map that the existing SDK declares as optional', async () => {
