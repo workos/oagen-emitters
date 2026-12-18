@@ -192,6 +192,29 @@ describe('a big integer that the SDK has no type for', () => {
     expect(test).not.toContain('toBe([');
   });
 
+  it('uses the SDK type of each field in a nested query fixture', () => {
+    const queryLimit: Model = {
+      name: 'Limit',
+      fields: [
+        { name: 'count', type: bigInteger, required: true },
+        { name: 'offset', type: bigInteger, required: true },
+      ],
+    };
+    const getLimit = operation({
+      name: 'getLimit',
+      httpMethod: 'get',
+      path: '/limits/current',
+      queryParams: [{ name: 'filter', type: { kind: 'model', name: 'Limit' }, required: true }],
+    });
+    const querySpec = makeSpec([queryLimit], [{ name: 'Limits', operations: [getLimit] }]);
+    const ctx = context(querySpec, 'Limits', { Limit: { count: 'number', offset: 'bigint' } });
+    const files = generate(querySpec, ctx);
+    const declaration = contentOf(files, '/limit.interface.ts');
+    expect(declaration).toContain('  count: number;');
+    expect(declaration).toContain('  offset: bigint;');
+    expect(contentOf(files, 'src/limits/limits.spec.ts')).toContain('filter: { count: 1, offset: BigInt(1) }');
+  });
+
   it('stays a number in each test where the existing SDK declares a number', async () => {
     const root = tempRoot();
     const number = {

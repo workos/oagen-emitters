@@ -578,7 +578,8 @@ function queryParamTestValue(
     if (isBigInteger && typeof param.example === 'number') return `BigInt(${param.example})`;
     return renderExampleLiteral(param.example);
   }
-  return fixtureValueForType(param.type, param.name, 'Options', modelMap, false, undefined, !isBigInteger) ?? "'test'";
+  const keeps: KeepsWireFormat = (model, field) => keepsWireFormat(ctx, model, field);
+  return fixtureValueForType(param.type, param.name, 'Options', modelMap, false, keeps, !isBigInteger) ?? "'test'";
 }
 
 /** Build test arguments for all path params (handles multiple path params). */
