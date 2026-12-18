@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { gitQuiet, initTempRepo } from '../shared/git.js';
-import type { EmitterContext, ApiSpec, Service, Model } from '@workos/oagen';
+import type { EmitterContext, ApiSpec, Service, Model, TypeRef } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
 import { nodeEmitter } from '../../src/node/index.js';
 import {
@@ -63,6 +63,76 @@ describe('generateResources', () => {
     expect(generateResources([], ctx)).toEqual([]);
   });
 
+  it('requires exactly one variant for a mutually exclusive body group', () => {
+    const period = { name: 'period', type: { kind: 'primitive', type: 'string' }, required: false } as const;
+    const days = { name: 'days', type: { kind: 'primitive', type: 'integer' }, required: false } as const;
+    const service: Service = {
+      name: 'Connect',
+      operations: [
+        {
+          ...connectService.operations[0],
+          name: 'updateRetention',
+          httpMethod: 'put',
+          path: '/connect/{id}/retention',
+          pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+          requestBody: { kind: 'model', name: 'Retention' },
+          parameterGroups: [
+            {
+              name: 'duration',
+              kind: 'body',
+              optional: false,
+              variants: [
+                { name: 'period', parameters: [period] },
+                { name: 'days', parameters: [days] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const spec = { ...emptySpec, services: [service], models: [{ name: 'Retention', fields: [period, days] }] };
+    const result = generateResources([service], { ...ctx, spec });
+    const content = result.find((file) => file.path.endsWith('update-retention-options.interface.ts'))?.content;
+    expect(content).toContain('id: string;');
+    expect(content).toContain('period: string;');
+    expect(content).toContain('days?: never;');
+    expect(content).toContain('period?: never;');
+    expect(content).toContain('days: number;');
+  });
+
+  it('returns null before deserializing an empty alternate success response', () => {
+    const receipt = { kind: 'model', name: 'Receipt' } as const;
+    const service: Service = {
+      name: 'Radar',
+      operations: [
+        {
+          ...connectService.operations[0],
+          name: 'addListEntry',
+          httpMethod: 'post',
+          path: '/radar/lists',
+          requestBody: { kind: 'model', name: 'Entry' },
+          response: receipt,
+          successResponses: [
+            { statusCode: 200, type: receipt },
+            { statusCode: 204, type: { kind: 'primitive', type: 'unknown' } },
+          ],
+        },
+      ],
+    };
+    const spec: ApiSpec = {
+      ...emptySpec,
+      services: [service],
+      models: [
+        { name: 'Entry', fields: [{ name: 'email', type: { kind: 'primitive', type: 'string' }, required: true }] },
+        { name: 'Receipt', fields: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }] },
+      ],
+    };
+    const resource = generateResources([service], { ...ctx, spec }).find((f) => f.path.endsWith('/radar.ts'))!;
+    expect(resource.content).toContain('Promise<Receipt | null>');
+    expect(resource.content).toContain('if (data == null) return null;');
+    expect(resource.content).toContain('return deserializeReceipt(data);');
+  });
+
   it('generates a resource class with GET method', () => {
     const orgModel: Model = {
       name: 'Organization',
@@ -104,6 +174,54 @@ describe('generateResources', () => {
       'async getOrganization(options: GetOrganizationOptions): Promise<Organization>',
     );
     expect(resourceFile!.content).toContain('deserializeOrganization(data)');
+  });
+
+  it('wraps path params in encodePathParameter and emits the shared helper', () => {
+    const services: Service[] = [
+      {
+        name: 'Organizations',
+        operations: [
+          {
+            name: 'deleteOrganization',
+            httpMethod: 'delete',
+            path: '/organizations/{id}',
+            pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+            queryParams: [],
+            headerParams: [],
+            response: { kind: 'primitive', type: 'unknown' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ];
+
+    const spec: ApiSpec = { ...emptySpec, services };
+    const result = generateResources(services, { ...ctx, spec });
+
+    const resourceFile = result.find((f) => f.path.includes('organizations.ts'));
+    expect(resourceFile).toBeDefined();
+    // Bare encodeURIComponent passes '.'/'..' through and the WHATWG URL
+    // parser collapses them — path params must go through the shared helper.
+    expect(resourceFile!.content).toContain('`/organizations/${encodePathParameter(id)}`');
+    expect(resourceFile!.content).not.toContain('encodeURIComponent(');
+    expect(resourceFile!.content).toContain(
+      "import { encodePathParameter } from '../common/utils/encode-path-parameter';",
+    );
+
+    const helperFile = result.find((f) => f.path === 'src/common/utils/encode-path-parameter.ts');
+    expect(helperFile).toBeDefined();
+    expect(helperFile!.content).toContain('export function encodePathParameter(value: string): string');
+  });
+
+  it('omits the encodePathParameter import and helper when no method has path params', () => {
+    const spec: ApiSpec = { ...emptySpec, services: [connectService] };
+    const result = generateResources([connectService], { ...ctx, spec });
+
+    const resourceFile = result.find((f) => f.path.includes('connect.ts'));
+    expect(resourceFile).toBeDefined();
+    expect(resourceFile!.content).not.toContain('encodePathParameter');
+    expect(result.some((f) => f.path === 'src/common/utils/encode-path-parameter.ts')).toBe(false);
   });
 
   it('generates DELETE method returning void', () => {
@@ -397,9 +515,9 @@ describe('generateResources', () => {
     expect(resourceFile).toBeDefined();
     const content = resourceFile!.content;
     expect(content).toContain('const { organizationId, groupId, organizationMembershipId } = options;');
-    expect(content).toContain('${encodeURIComponent(organizationMembershipId)}');
+    expect(content).toContain('${encodePathParameter(organizationMembershipId)}');
     expect(content).not.toContain('organizationMembershipId: omId');
-    expect(content).not.toContain('encodeURIComponent(omId)');
+    expect(content).not.toContain('encodePathParameter(omId)');
   });
 
   it('drops brand-new service paths in an existing SDK by default', () => {
@@ -768,16 +886,18 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
       '    return new AutoPaginatable(',
       '      await fetchAndDeserialize<AuditLogSchemaResponse, AuditLogSchema>(',
       '        this.workos,',
-      '        `/audit_logs/actions/${encodeURIComponent(actionName)}/schemas`,',
+      '        `/audit_logs/actions/${encodePathParameter(actionName)}/schemas`,',
       '        deserializeAuditLogSchema,',
       '        paginationOptions,',
+      '        { query: paginationOptions },',
       '      ),',
       '      (params) =>',
       '        fetchAndDeserialize<AuditLogSchemaResponse, AuditLogSchema>(',
       '          this.workos,',
-      '          `/audit_logs/actions/${encodeURIComponent(actionName)}/schemas`,',
+      '          `/audit_logs/actions/${encodePathParameter(actionName)}/schemas`,',
       '          deserializeAuditLogSchema,',
       '          params,',
+      '          { query: params },',
       '        ),',
       '      paginationOptions,',
       '    );',
@@ -815,7 +935,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
     const resourceFile = result.find((f) => f.path.includes('audit-logs.ts'));
     expect(resourceFile).toBeDefined();
 
-    // Byte-identical to the pre-fix output: no Omit, no path destructure.
+    // Cursor-only lists must omit the default order on every page.
     const expectedMethod = [
       '  async listActions(options?: ListActionsOptions): Promise<AutoPaginatable<AuditLogSchema, ListActionsOptions>> {',
       '    const paginationOptions = options;',
@@ -825,6 +945,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
       "        '/audit_logs/actions',",
       '        deserializeAuditLogSchema,',
       '        paginationOptions,',
+      '        { query: paginationOptions },',
       '      ),',
       '      (params) =>',
       '        fetchAndDeserialize<AuditLogSchemaResponse, AuditLogSchema>(',
@@ -832,6 +953,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
       "          '/audit_logs/actions',",
       '          deserializeAuditLogSchema,',
       '          params,',
+      '          { query: params },',
       '        ),',
       '      paginationOptions,',
       '    );',
@@ -885,7 +1007,7 @@ describe('paginated list methods and path params (AutoPaginatable typing)', () =
     );
     expect(content).toContain('const { organizationId, groupId, ...paginationOptions } = options;');
     expect(content).toContain(
-      '`/organizations/${encodeURIComponent(organizationId)}/groups/${encodeURIComponent(groupId)}/members`',
+      '`/organizations/${encodePathParameter(organizationId)}/groups/${encodePathParameter(groupId)}/members`',
     );
     expect(content).not.toContain('AutoPaginatable<GroupMember, ListGroupMembersOptions>');
   });
@@ -1034,6 +1156,69 @@ describe('inline object-literal baseline parameter types', () => {
     expect(content).toContain(`async generateLink(options: ${compoundType})`);
     expect(content).not.toContain('async generateLink(options: GenerateLinkBody)');
     expect(content).not.toContain('import type { {');
+  });
+});
+
+describe('DELETE query parameters', () => {
+  // `WorkOS#delete(path, query?)` takes the query object BARE — unlike
+  // get/post/put, whose trailing argument is an options bag (`{ query: ... }`).
+  // Emitting the wrapped shape typechecks (the runtime param was `any`) but
+  // `URLSearchParams` stringifies the nested object, so the request goes out as
+  // `?query=%5Bobject+Object%5D` and every real param is silently dropped.
+  const deleteWithQuery = (queryParams: { name: string; type: TypeRef; required: boolean }[]): Service[] => [
+    {
+      name: 'Vault',
+      operations: [
+        {
+          name: 'deleteObject',
+          httpMethod: 'delete',
+          path: '/vault/v1/kv/{id}',
+          pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+          queryParams,
+          headerParams: [],
+          response: { kind: 'primitive', type: 'unknown' },
+          errors: [],
+          injectIdempotencyKey: false,
+        },
+      ],
+    },
+  ];
+
+  it('passes the query object bare, not wrapped in `{ query: ... }`', () => {
+    const services = deleteWithQuery([
+      { name: 'version_check', type: { kind: 'primitive', type: 'string' }, required: false },
+    ]);
+    const result = generateResources(services, { ...ctx, spec: { ...emptySpec, services } });
+    const content = result.find((f) => f.path.includes('vault.ts'))!.content;
+
+    expect(content).toContain(
+      'await this.workos.delete(`/vault/v1/kv/${encodePathParameter(id)}`, ' +
+        '{ ...(options.versionCheck !== undefined && { version_check: options.versionCheck }) });',
+    );
+    // The wrapped shape is the `?query=[object Object]` bug.
+    expect(content).not.toContain('this.workos.delete(`/vault/v1/kv/${encodePathParameter(id)}`, { query:');
+  });
+
+  it('keeps a required query param bare', () => {
+    const services = deleteWithQuery([
+      { name: 'organization_id', type: { kind: 'primitive', type: 'string' }, required: true },
+    ]);
+    const result = generateResources(services, { ...ctx, spec: { ...emptySpec, services } });
+    const content = result.find((f) => f.path.includes('vault.ts'))!.content;
+
+    expect(content).toContain(
+      'await this.workos.delete(`/vault/v1/kv/${encodePathParameter(id)}`, ' +
+        '{ organization_id: options.organizationId });',
+    );
+    expect(content).not.toContain('{ query:');
+  });
+
+  it('emits no trailing argument when the delete has no query params', () => {
+    const services = deleteWithQuery([]);
+    const result = generateResources(services, { ...ctx, spec: { ...emptySpec, services } });
+    const content = result.find((f) => f.path.includes('vault.ts'))!.content;
+
+    expect(content).toContain('await this.workos.delete(`/vault/v1/kv/${encodePathParameter(id)}`);');
   });
 });
 

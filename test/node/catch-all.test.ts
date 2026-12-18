@@ -328,7 +328,7 @@ describe('node/tests: catch-all map field', () => {
       expect(suite).toContain(
         [
           '    const deserialized = deserializeVaultLabels(fixture);',
-          '    expect(deserialized).toBeDefined();',
+          '    expect(deserialized.name).toEqual(fixture.name);',
           "    expect(Object.keys(deserialized.additionalProperties ?? {})).toEqual(Object.keys(fixture).filter((key) => !['name', 'display_label'].includes(key)));",
         ].join('\n'),
       );

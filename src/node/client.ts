@@ -260,6 +260,11 @@ function generateServiceBarrels(spec: ApiSpec, ctx: EmitterContext): GeneratedFi
   // generation so every barrel entry has a corresponding generated file.
   const barrelReachable =
     generatedResourceInterfaceModelNames(spec.models, ctx) ?? computeNonEventReachable(spec.services, spec.models);
+  // A public domain model (e.g. CredentialsResponse) takes precedence
+  // over the generated wire companion of a different model (Credentials).
+  const domainNames = new Set(
+    spec.models.filter((m) => barrelReachable.has(m.name)).map((m) => resolveInterfaceName(m.name, ctx)),
+  );
   for (const model of spec.models) {
     if (isListMetadataModel(model) || isListWrapperModel(model)) continue;
     if (!barrelReachable.has(model.name)) continue;
@@ -286,6 +291,11 @@ function generateServiceBarrels(spec: ApiSpec, ctx: EmitterContext): GeneratedFi
     }
 
     symbols.add(domainName);
+    if (wireName !== domainName && domainNames.has(wireName)) {
+      globalExistingSymbols.add(domainName);
+      dirExports.get(dirName)!.push(`export type { ${domainName} } from './${fileName(model.name)}.interface';`);
+      continue;
+    }
     symbols.add(wireName);
     // Also track in the global set so subsequent models in other directories
     // don't re-export the same symbol (intra-generation cross-directory dedup).
@@ -375,8 +385,23 @@ function generateServiceBarrels(spec: ApiSpec, ctx: EmitterContext): GeneratedFi
       }
     }
     const symbols = dirSymbols.get(dirName)!;
+    const dirIsOwned = ownedDirNames.has(dirName);
+    const registryScanRoot = ctx.targetDir ?? ctx.outputDir;
     for (const { stem, typeName } of options) {
       if (globalExistingSymbols.has(typeName)) continue;
+      // Skip phantom entries: options recorded for a service that isn't being
+      // emitted this run (non-owned, covered-by-existing) and whose interface
+      // file doesn't physically exist. Such an entry contributes nothing to
+      // that dir's barrel — its `export *` target is missing — yet it would
+      // claim the symbol in globalExistingSymbols, which then suppresses the
+      // SAME-named options file in the dir that actually owns it. Concretely:
+      // the generated UserManagement.getUser `GetUserOptions` (UserManagement
+      // is not owned, so no file is emitted) would otherwise hide the
+      // hand-owned DirectorySync.getUser `GetUserOptions` that exists on disk
+      // under src/directory-sync/interfaces.
+      const fileExists =
+        !!registryScanRoot && fs.existsSync(path.join(registryScanRoot, 'src', dirName, 'interfaces', `${stem}.ts`));
+      if (!dirIsOwned && !fileExists) continue;
       symbols.add(typeName);
       globalExistingSymbols.add(typeName);
       dirExports.get(dirName)!.push(`export * from './${stem}';`);
@@ -488,17 +513,49 @@ function generateServiceBarrels(spec: ApiSpec, ctx: EmitterContext): GeneratedFi
           const exportLine = `export * from './${stem}';`;
           if (exportSet.has(exportLine)) continue;
           const content = fs.readFileSync(path.join(interfacesDir, entry), 'utf-8');
-          const exportedNames: string[] = [];
-          for (const m of content.matchAll(/export\s+(?:interface|type|enum|class|const|function)\s+(\w+)/g)) {
-            exportedNames.push(m[1]);
+          // Capture each export with its kind so a partial collision can be
+          // re-exported by name (types via `export type`, values via `export`).
+          const exported: Array<{ name: string; isType: boolean }> = [];
+          for (const m of content.matchAll(/export\s+(interface|type|enum|class|const|function)\s+(\w+)/g)) {
+            exported.push({ name: m[2], isType: m[1] === 'interface' || m[1] === 'type' });
           }
-          const hasCollision = exportedNames.some((name) => globalExistingSymbols.has(name));
-          if (hasCollision) continue;
-          for (const name of exportedNames) {
-            symbols.add(name);
-            globalExistingSymbols.add(name);
+          // Some protected files only re-export an existing type under
+          // its previous public name. Keep those names in the service barrel.
+          if (content.includes('@oagen-ignore-file')) {
+            for (const block of content.matchAll(/export\s+type\s*\{([^}]+)\}\s*from/g)) {
+              for (const item of block[1].split(',')) {
+                const name = item
+                  .trim()
+                  .split(/\s+as\s+/)
+                  .pop();
+                if (name) exported.push({ name, isType: true });
+              }
+            }
           }
-          exportSet.add(exportLine);
+          const fresh = exported.filter((e) => !globalExistingSymbols.has(e.name));
+          // Fully redundant — every symbol is already exported elsewhere.
+          if (fresh.length === 0) continue;
+          for (const e of fresh) {
+            symbols.add(e.name);
+            globalExistingSymbols.add(e.name);
+          }
+          if (fresh.length === exported.length) {
+            // No collision: re-export the whole file.
+            exportSet.add(exportLine);
+          } else {
+            // Partial collision (e.g. a regenerated options interface duplicates
+            // one symbol of a legacy combined file): re-export only the
+            // still-unique symbols by name so backward-compatible public types
+            // aren't dropped along with the colliding one.
+            const typeNames = fresh.filter((e) => e.isType).map((e) => e.name);
+            const valueNames = fresh.filter((e) => !e.isType).map((e) => e.name);
+            if (typeNames.length > 0) {
+              exportSet.add(`export type { ${typeNames.join(', ')} } from './${stem}';`);
+            }
+            if (valueNames.length > 0) {
+              exportSet.add(`export { ${valueNames.join(', ')} } from './${stem}';`);
+            }
+          }
         }
       } catch {
         // Directory doesn't exist in target

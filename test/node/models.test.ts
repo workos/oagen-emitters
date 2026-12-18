@@ -1,10 +1,17 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { EmitterContext, ApiSpec, Model, GeneratedFile } from '@workos/oagen';
 import { defaultSdkBehavior } from '@workos/oagen';
+import {
+  deserializeExpression,
+  serializeExpression,
+  needsNullGuard,
+  planDeserializeField,
+} from '../../src/node/field-plan.js';
 import { generateModels, generateSerializers } from '../../src/node/models.js';
 import { nodeEmitter, enforceEmittedImportInvariant } from '../../src/node/index.js';
 import { buildLiveSurface, emptyLiveSurface, setActiveLiveSurface } from '../../src/node/live-surface.js';
 import { setBaselineInterfaceNames, setBaselineSerializedNames } from '../../src/node/naming.js';
+import { setRemappedEnumNames } from '../../src/node/type-map.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -25,6 +32,125 @@ const ctx: EmitterContext = {
   namespacePascal: 'WorkOS',
   spec: emptySpec,
 };
+
+describe('arrays of formatted primitives', () => {
+  const dates = { kind: 'array', items: { kind: 'primitive', type: 'string', format: 'date-time' } } as const;
+
+  it('converts every rotation timestamp in both directions', () => {
+    expect(deserializeExpression(dates, 'wire', ctx)).toBe('wire.map((item) => new Date(item))');
+    expect(serializeExpression(dates, 'value', ctx)).toBe('value.map((item) => item.toISOString())');
+    expect(needsNullGuard(dates, ctx)).toBe(true);
+    expect(deserializeExpression({ kind: 'nullable', inner: dates }, 'wire', ctx)).toBe(
+      'wire != null ? wire.map((item) => new Date(item)) : null',
+    );
+  });
+
+  it('leaves arrays of unformatted strings alone', () => {
+    const strings = { kind: 'array', items: { kind: 'primitive', type: 'string' } } as const;
+    expect(needsNullGuard(strings, ctx)).toBe(false);
+    expect(deserializeExpression(strings, 'wire', ctx)).toBe('wire');
+  });
+
+  // The existing SDK declares both arrays with their wire types. The interface
+  // and the serializer must make the same decision for each of them.
+  describe('when the existing SDK declares the wire type', () => {
+    const keyModel: Model = {
+      name: 'Key',
+      fields: [
+        { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+        { name: 'rotated_at', type: dates, required: true },
+        {
+          name: 'counters',
+          type: { kind: 'array', items: { kind: 'primitive', type: 'integer', format: 'int64' } },
+          required: true,
+        },
+      ],
+    };
+    const keySpec = makeSpec(
+      [keyModel],
+      [
+        {
+          name: 'Keys',
+          operations: [
+            {
+              name: 'updateKey',
+              httpMethod: 'put',
+              path: '/keys/{id}',
+              pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+              queryParams: [],
+              headerParams: [],
+              requestBody: { kind: 'model', name: 'Key' },
+              response: { kind: 'model', name: 'Key' },
+              errors: [],
+              injectIdempotencyKey: false,
+            },
+          ],
+        },
+      ],
+    );
+    const sourceFile = 'src/keys/interfaces/key.interface.ts';
+    const keyCtx = {
+      ...ctx,
+      spec: keySpec,
+      emitterOptions: { ownedServices: ['Keys'] },
+      apiSurface: {
+        language: 'node',
+        extractedFrom: '/tmp/sdk',
+        extractedAt: '2026-12-16T00:00:00Z',
+        classes: {},
+        interfaces: {
+          Key: {
+            name: 'Key',
+            fields: {
+              id: { type: 'string', optional: false },
+              rotatedAt: { type: 'string[]', optional: false },
+              counters: { type: 'number[]', optional: false },
+            },
+            extends: [],
+            sourceFile,
+          },
+          KeyResponse: {
+            name: 'KeyResponse',
+            fields: {
+              id: { type: 'string', optional: false },
+              rotated_at: { type: 'string[]', optional: false },
+              counters: { type: 'number[]', optional: false },
+            },
+            extends: [],
+            sourceFile,
+          },
+        },
+        typeAliases: {},
+        enums: {},
+        exports: {},
+      },
+    } as unknown as EmitterContext;
+
+    it('declares the timestamps as dates, because the serializer converts them', () => {
+      const iface = generateModels([keyModel], keyCtx).find((f) => f.path === sourceFile)!.content;
+      expect(iface).toContain('  rotatedAt: Date[];');
+      expect(iface).toContain('  rotated_at: string[];');
+
+      const serializer = generateSerializers([keyModel], keyCtx).find((f) =>
+        f.path.endsWith('/key.serializer.ts'),
+      )!.content;
+      expect(serializer).toContain('  rotatedAt: response.rotated_at.map((item) => new Date(item)),');
+      expect(serializer).toContain('  rotated_at: model.rotatedAt.map((item) => item.toISOString()),');
+    });
+
+    it('keeps the big integers as the SDK declares them, with no conversion', () => {
+      const iface = generateModels([keyModel], keyCtx).find((f) => f.path === sourceFile)!.content;
+      expect(iface.match(/^ {2}counters: number\[\];$/gm)).toHaveLength(2);
+
+      const serializer = generateSerializers([keyModel], keyCtx).find((f) =>
+        f.path.endsWith('/key.serializer.ts'),
+      )!.content;
+      expect(serializer).toContain('  counters: response.counters,');
+      expect(serializer).toContain('  counters: model.counters,');
+      expect(serializer).not.toContain('BigInt');
+    });
+  });
+});
 
 function makeSpec(models: Model[], services?: any[]): ApiSpec {
   return {
@@ -657,6 +783,60 @@ describe('generateModels', () => {
 });
 
 describe('generateSerializers', () => {
+  it('uses the schema to distinguish a timestamp from a plain string on regeneration', () => {
+    const models: Model[] = [
+      {
+        name: 'Organization',
+        fields: [
+          { name: 'created_at', type: { kind: 'primitive', type: 'string', format: 'date-time' }, required: true },
+          {
+            name: 'synced_at',
+            type: { kind: 'nullable', inner: { kind: 'primitive', type: 'string' } },
+            required: true,
+          },
+          { name: 'label', type: { kind: 'primitive', type: 'string' }, required: true },
+          { name: 'customer_id', type: { kind: 'primitive', type: 'string' }, required: false },
+        ],
+      },
+    ];
+    const spec = makeSpec(models);
+    const current: EmitterContext = {
+      ...ctx,
+      spec,
+      emitterOptions: { ownedServices: ['Organizations'] },
+      apiSurface: {
+        language: 'node',
+        extractedFrom: 'sdk',
+        extractedAt: '2026-01-01T00:00:00Z',
+        interfaces: {
+          Organization: {
+            name: 'Organization',
+            sourceFile: 'src/organizations/interfaces/organization.interface.ts',
+            fields: {
+              createdAt: { name: 'createdAt', type: 'string', optional: false },
+              syncedAt: { name: 'syncedAt', type: 'Date | null', optional: false },
+              label: { name: 'label', type: 'Date', optional: false },
+              customerId: { name: 'customerId', type: 'string | null', optional: true },
+            },
+            extends: [],
+          },
+        },
+        classes: {},
+        typeAliases: {},
+        enums: {},
+        exports: {},
+      },
+    };
+    const model = generateModels(models, current)[0].content;
+    expect(model).toContain('createdAt: Date;');
+    expect(model).toContain('label: string;');
+    expect(model).toContain('syncedAt: string | null;');
+    expect(model).toContain('customerId?: string;');
+    const serializer = generateSerializers(models, current)[0].content;
+    expect(serializer).toContain('createdAt: new Date(response.created_at)');
+    expect(serializer).toContain('label: response.label');
+  });
+
   it('generates deserializer with camelCase mapping', () => {
     const models: Model[] = [
       {
@@ -689,6 +869,11 @@ describe('generateSerializers', () => {
     {
       name: 'UpdateDataIntegration',
       fields: [
+        {
+          name: 'expires_at',
+          type: { kind: 'nullable', inner: { kind: 'primitive', type: 'string', format: 'date-time' } },
+          required: false,
+        },
         {
           name: 'description',
           type: { kind: 'nullable', inner: { kind: 'primitive', type: 'string' } },
@@ -733,6 +918,7 @@ describe('generateSerializers', () => {
   };
 
   function expectPassthrough(content: string): void {
+    expect(content).toContain('expires_at: model.expiresAt != null ? model.expiresAt.toISOString() : model.expiresAt');
     expect(content).toContain('description: model.description,');
     expect(content).toContain('scopes: model.scopes,');
     expect(content).not.toContain('description: model.description ?? null');
@@ -809,7 +995,19 @@ describe('generateSerializers', () => {
     expect(orgSerializer?.content).toContain('domains: response.domains.map(deserializeOrganizationDomain)');
   });
 
-  it('preserves null fallback for optional nullable model fields', () => {
+  it('keeps the empty map default on a second run with an optional wire field', () => {
+    const baseline = { fields: { metadata: { type: 'Record<string, string>', optional: true } } };
+    const assignment = planDeserializeField(
+      { name: 'metadata', required: true, type: { kind: 'map', valueType: { kind: 'primitive', type: 'string' } } },
+      baseline,
+      baseline,
+      new Set(),
+      ctx,
+    );
+    expect(assignment.line).toContain('metadata: response.metadata ?? {}');
+  });
+
+  it('preserves absent and null optional nested model fields separately', () => {
     const models: Model[] = [
       {
         name: 'Organization',
@@ -849,7 +1047,7 @@ describe('generateSerializers', () => {
       (f) => f.path.includes('organization.serializer.ts') && !f.path.includes('parent'),
     );
     expect(orgSerializer?.content).toContain(
-      'parent: response.parent != null ? deserializeParentOrg(response.parent) : null',
+      'parent: response.parent != null ? deserializeParentOrg(response.parent) : response.parent',
     );
   });
 
@@ -961,6 +1159,99 @@ describe('generateSerializers', () => {
       setBaselineSerializedNames(new Set());
       setBaselineInterfaceNames(new Set());
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers protected declarations and preserves their serializer exports without a type list', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-protected-models-'));
+    try {
+      const dir = path.join(root, 'src', 'organizations');
+      fs.mkdirSync(path.join(dir, 'interfaces'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'serializers'));
+      fs.writeFileSync(
+        path.join(dir, 'organizations.ts'),
+        '// This file is auto-generated by oagen.\nexport class Organizations {}',
+      );
+      fs.writeFileSync(
+        path.join(dir, 'interfaces', 'custom.interface.ts'),
+        [
+          '// @oagen-ignore-file',
+          'export interface Owner<T> { attributes: T }',
+          'export type Contact<T> = Owner<T>;',
+        ].join('\n'),
+      );
+      fs.writeFileSync(
+        path.join(dir, 'serializers', 'owner.serializer.ts'),
+        'export const deserializeOwner = (owner) => owner;',
+      );
+      fs.writeFileSync(
+        path.join(dir, 'serializers', 'events.serializer.ts'),
+        '// @oagen-ignore-file\nexport const decodeEvent = () => ({});',
+      );
+      fs.writeFileSync(
+        path.join(dir, 'serializers', 'stale.serializer.ts'),
+        '// This file is auto-generated by oagen.\nexport const deserializeStale = () => ({});',
+      );
+      initTempRepo(root);
+      const models: Model[] = [
+        {
+          name: 'Organization',
+          fields: [
+            { name: 'owner', type: { kind: 'model', name: 'Owner' }, required: true },
+            { name: 'contact', type: { kind: 'model', name: 'Contact' }, required: true },
+          ],
+        },
+        ...['Owner', 'Contact'].map((name): Model => ({
+          name,
+          fields: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+        })),
+      ];
+      const spec = makeSpec(models);
+      const context = { ...ctx, spec, outputDir: root, emitterOptions: { regenerateOwnedTests: true } };
+      const files = nodeEmitter.generateModels(models, context);
+      const paths = files.map((file) => file.path);
+      expect(paths).toContain('src/organizations/interfaces/organization.interface.ts');
+      expect(paths.some((p) => /\/(owner|contact)\.(interface|serializer)\.ts$/.test(p))).toBe(false);
+      const barrel = files.find((f) => f.path === 'src/organizations/serializers/index.ts')!;
+      expect(barrel.content).toContain('./owner.serializer');
+      expect(barrel.content).toContain('./events.serializer');
+      expect(barrel.content).not.toContain('./stale.serializer');
+      const tests = nodeEmitter.generateTests!(spec, context).find((file) =>
+        file.path.endsWith('/serializers.spec.ts'),
+      );
+      expect(tests?.content).toContain('OrganizationSerializer');
+      expect(tests?.content).not.toMatch(/(Owner|Contact)Serializer/);
+      fs.writeFileSync(path.join(dir, 'serializers.spec.ts'), "describe('OwnerSerializer', () => {});");
+      const repeated = nodeEmitter.generateTests!(spec, context).find((file) =>
+        file.path.endsWith('/serializers.spec.ts'),
+      );
+      expect(repeated?.content).toContain('OwnerSerializer');
+      expect(repeated?.content).not.toContain('ContactSerializer');
+    } finally {
+      setActiveLiveSurface(emptyLiveSurface());
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retains SDK serializers alongside union-only output in an owned directory', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-union-barrel-'));
+    try {
+      const dir = path.join(root, 'src', 'pipes', 'serializers');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'legacy.serializer.ts'), 'export const deserializeLegacy = () => ({});');
+      const localCtx = {
+        ...ctx,
+        outputDir: root,
+        emitterOptions: { ownedServices: ['Pipes'], handOwnedTypes: ['Legacy'] },
+      };
+      const files = generateSerializers([{ name: 'Other', fields: [] }], localCtx, undefined, [
+        { path: 'src/pipes/serializers/token.serializer.ts', content: '' },
+      ]);
+      const barrel = files.find((f) => f.path === 'src/pipes/serializers/index.ts')!;
+      expect(barrel.content).toContain("export * from './legacy.serializer';");
+      expect(barrel.content).toContain("export * from './token.serializer';");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1297,6 +1588,27 @@ describe('enforceEmittedImportInvariant', () => {
     expect(barrel.content).toContain("export * from '../../common/interfaces/generate-link-intent.interface';");
   });
 
+  it('merges relocated exports without dropping aliases', () => {
+    const surface = emptyLiveSurface();
+    const filePath = 'src/agents/interfaces/agent.interface.ts';
+    surface.files.add(filePath);
+    surface.interfaces.set('Registration', { filePath, fields: new Set() });
+    const barrel: GeneratedFile = {
+      path: 'src/agents/interfaces/index.ts',
+      content: [
+        "export * from './agent.interface';",
+        "export * from './registration.interface';",
+        "export type { Registration } from './agent.interface';",
+        "export type { Registration as LegacyRegistration } from './agent.interface';",
+      ].join('\n'),
+    };
+    expect(enforceEmittedImportInvariant([barrel], new Set([barrel.path]), surface)).toEqual([]);
+    expect(barrel.content.split('\n')).toEqual([
+      "export * from './agent.interface';",
+      "export type { Registration as LegacyRegistration } from './agent.interface';",
+    ]);
+  });
+
   it('drops barrel exports whose target exists nowhere, with a warning', () => {
     // Real instance: the MultiFactorAuth barrel exported
     // `./authentication-challenge.interface` — never emitted, not on disk.
@@ -1476,5 +1788,113 @@ describe('enforceEmittedImportInvariant', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe('remapped enum wire companion', () => {
+  const directoryModel: Model = {
+    name: 'Directory',
+    fields: [
+      { name: 'id', type: { kind: 'primitive', type: 'string' }, required: true },
+      {
+        name: 'state',
+        type: { kind: 'enum', name: 'DirectoryState', values: ['linked', 'unlinked', 'validating'] },
+        required: true,
+      },
+    ],
+  };
+  const directorySpec: ApiSpec = {
+    ...emptySpec,
+    models: [directoryModel],
+    enums: [
+      {
+        name: 'DirectoryState',
+        values: [
+          { name: 'LINKED', value: 'linked' },
+          { name: 'UNLINKED', value: 'unlinked' },
+          { name: 'VALIDATING', value: 'validating' },
+        ],
+      },
+    ],
+    services: [
+      {
+        name: 'DirectorySync',
+        operations: [
+          {
+            name: 'getDirectory',
+            httpMethod: 'get',
+            path: '/directories/{id}',
+            pathParams: [{ name: 'id', type: { kind: 'primitive', type: 'string' }, required: true }],
+            queryParams: [],
+            headerParams: [],
+            response: { kind: 'model', name: 'Directory' },
+            errors: [],
+            injectIdempotencyKey: false,
+          },
+        ],
+      },
+    ],
+  };
+  const remapCtx: EmitterContext = {
+    ...ctx,
+    spec: directorySpec,
+    emitterOptions: {
+      enumValueRemaps: { DirectoryState: { linked: 'active', unlinked: 'inactive' } },
+    },
+  } as EmitterContext;
+
+  // `mapWireTypeRef` reads a module-level set populated by index.ts at run time.
+  const withRemapNames = <T>(fn: () => T): T => {
+    setRemappedEnumNames(new Set(['DirectoryState']));
+    try {
+      return fn();
+    } finally {
+      setRemappedEnumNames(new Set());
+    }
+  };
+
+  it('types the domain field as the domain enum and the wire field as the companion', () => {
+    const result = withRemapNames(() => generateModels([directoryModel], remapCtx));
+    const iface = result.find((f) => f.path === 'src/directory-sync/interfaces/directory.interface.ts');
+    expect(iface).toBeDefined();
+    // Domain interface keeps the SDK-facing enum…
+    expect(iface!.content).toContain('export interface Directory {');
+    expect(iface!.content).toMatch(/export interface Directory \{[\s\S]*state: DirectoryState;/);
+    // …while the wire interface references the raw-wire companion.
+    expect(iface!.content).toMatch(/export interface DirectoryResponse \{[\s\S]*state: DirectoryStateResponse;/);
+    // Both names are imported from the enum's interface file.
+    expect(iface!.content).toContain(
+      "import type { DirectoryState, DirectoryStateResponse } from './directory-state.interface';",
+    );
+  });
+
+  it('converts remapped enums in request fields, arrays and maps', () => {
+    const state = directoryModel.fields[1].type;
+    const states = { kind: 'array', items: state } as const;
+    const lookup = { kind: 'map', valueType: state } as const;
+    expect(serializeExpression(state, 'state', remapCtx)).toBe('serializeDirectoryState(state)');
+    expect(deserializeExpression(states, 'wire', remapCtx)).toContain('deserializeDirectoryState(item)');
+    expect(serializeExpression(states, 'states', remapCtx)).toContain('serializeDirectoryState(item)');
+    expect(deserializeExpression(lookup, 'wire', remapCtx)).toContain('deserializeDirectoryState(value)');
+    expect(serializeExpression(lookup, 'states', remapCtx)).toContain('serializeDirectoryState(value)');
+    const requestSpec = structuredClone(directorySpec);
+    const op = requestSpec.services[0].operations[0];
+    op.httpMethod = 'post';
+    op.requestBody = { kind: 'model', name: 'Directory' };
+    const result = withRemapNames(() => generateSerializers([directoryModel], { ...remapCtx, spec: requestSpec }));
+    const serializer = result.find((f) => f.path.endsWith('/directory.serializer.ts'))!.content;
+    expect(serializer).toContain('const serializeDirectoryState = (value: DirectoryState): DirectoryStateResponse');
+    expect(serializer).toContain("if (value === 'active') {");
+    expect(serializer).toContain("return 'linked';");
+  });
+
+  it('types the serializer mapper param as the wire companion and imports it', () => {
+    const result = withRemapNames(() => generateSerializers([directoryModel], remapCtx));
+    const ser = result.find((f) => f.path === 'src/directory-sync/serializers/directory.serializer.ts');
+    expect(ser).toBeDefined();
+    expect(ser!.content).toContain('const deserializeDirectoryState = (value: DirectoryStateResponse): DirectoryState');
+    expect(ser!.content).toContain("if (value === 'linked') {");
+    expect(ser!.content).toContain("return 'active';");
+    expect(ser!.content).toContain('DirectoryStateResponse');
   });
 });

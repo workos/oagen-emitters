@@ -1,5 +1,6 @@
 import { tsStringLiteral, tsPropertyAccess } from './strings.js';
 import type { Model, Field, EmitterContext, TypeRef, UnionType, PrimitiveType } from '@workos/oagen';
+import { collectFieldDependencies } from '@workos/oagen';
 import { mapTypeRef as tsMapTypeRef } from './type-map.js';
 import { fieldName, wireFieldName, fileName, resolveInterfaceName, wireInterfaceName } from './naming.js';
 import {
@@ -18,10 +19,39 @@ import {
   liveSurfaceFunctionPath,
   liveSurfaceHasAutogenFile,
 } from './live-surface.js';
-import { isNodeOwnedService } from './options.js';
 import { isModelInScope } from '../shared/resolved-ops.js';
 import type { DiscriminatedBaseUnion } from '../shared/discriminated-base.js';
 import { holdsVariantDispatcher, variantDispatchOf } from './variant-dispatch.js';
+import { isNodeOwnedService, isRemappedEnum, enumValueRemap, nodeOptions, wireEnumName } from './options.js';
+
+/**
+ * Names of every remapped enum the model deserializes (see
+ * NodeEmitterOptions.enumValueRemaps), sorted for stable output. Drives both
+ * the domain-type import and the local mapper emission in the serializer file.
+ */
+function collectRemappedEnumDeps(model: Model, ctx: EmitterContext): string[] {
+  if (!nodeOptions(ctx).enumValueRemaps) return [];
+  const used = collectFieldDependencies(model).enums;
+  return [...used].filter((name) => isRemappedEnum(ctx, name)).sort();
+}
+
+// Emit a local mapper for each direction used by this file. The wire
+// companion and public enum can have different literal unions.
+function renderEnumMapper(enumName: string, ctx: EmitterContext, direction: 'serialize' | 'deserialize'): string[] {
+  const wireName = wireEnumName(enumName);
+  const reverse = direction === 'serialize';
+  const [from, to] = reverse ? [enumName, wireName] : [wireName, enumName];
+  const lines = [`const ${direction}${enumName} = (value: ${from}): ${to} => {`];
+  for (const [wire, domain] of Object.entries(enumValueRemap(ctx, enumName) ?? {})) {
+    lines.push(
+      `  if (value === ${tsStringLiteral(reverse ? domain : wire)}) {`,
+      `    return ${tsStringLiteral(reverse ? wire : domain)};`,
+      '  }',
+    );
+  }
+  lines.push(`  return value as ${to};`, '};');
+  return lines;
+}
 
 // ---------------------------------------------------------------------------
 // Guard strategy
@@ -108,8 +138,14 @@ export function deserializeExpression(
   switch (ref.kind) {
     case 'primitive':
       return deserializePrimitive(ref, wireExpr);
-    case 'literal':
     case 'enum':
+      // A remapped enum routes its wire value through the file-local
+      // `deserialize<Enum>` mapper emitted by `emitSerializerBody`.
+      if (isRemappedEnum(ctx, ref.name)) {
+        return `deserialize${ref.name}(${wireExpr})`;
+      }
+      return wireExpr;
+    case 'literal':
       return wireExpr;
     case 'model': {
       const name = resolveInterfaceName(ref.name, ctx);
@@ -162,8 +198,9 @@ export function serializeExpression(
   switch (ref.kind) {
     case 'primitive':
       return serializePrimitive(ref, domainExpr);
-    case 'literal':
     case 'enum':
+      return isRemappedEnum(ctx, ref.name) ? `serialize${ref.name}(${domainExpr})` : domainExpr;
+    case 'literal':
       return domainExpr;
     case 'model': {
       const name = resolveInterfaceName(ref.name, ctx);
@@ -209,10 +246,10 @@ export function serializeExpression(
  * Such a value passes through as it is, with two exceptions. If these values
  * passed through, the SDK would give wire data the type of the domain model.
  *
- * - An array whose items hold a model (`Model | null`, `Model[]`). The models
+ * - An array of timestamps, big integers or nested models. The models
  *   that a variant dispatcher reaches have such a field
  *   (`also_matched_lists`), and each item goes through `convert`.
- * - A map whose values hold a variant dispatcher. Each value becomes the
+ * - A map whose values hold a variant dispatcher or a remapped enum. Each value becomes the
  *   variant that its discriminator selects. A map of an ordinary model still
  *   passes through.
  */
@@ -238,21 +275,25 @@ function convertElements(
  * dispatchers are not known, and a map does not convert.
  */
 function convertsElements(ref: Extract<TypeRef, { kind: 'array' | 'map' }>, ctx: EmitterContext | undefined): boolean {
-  const holdsModel = (inner: TypeRef): boolean => {
+  const needsConversion = (inner: TypeRef, inMap = false): boolean => {
     switch (inner.kind) {
+      case 'primitive':
+        return !inMap && hasFormatConversion(inner);
+      case 'enum':
+        return ctx !== undefined && isRemappedEnum(ctx, inner.name);
       case 'model':
-        return true;
+        return !inMap || (ctx !== undefined && holdsVariantDispatcher(inner, ctx));
       case 'nullable':
-        return holdsModel(inner.inner);
+        return needsConversion(inner.inner, inMap);
       case 'array':
-        return holdsModel(inner.items);
+        return needsConversion(inner.items, inMap);
       case 'map':
-        return ctx !== undefined && holdsVariantDispatcher(inner.valueType, ctx);
+        return needsConversion(inner.valueType, true);
       default:
         return false;
     }
   };
-  return holdsModel(ref.kind === 'array' ? ref.items : ref);
+  return needsConversion(ref.kind === 'array' ? ref.items : ref);
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +368,8 @@ export function needsNullGuard(ref: TypeRef, ctx?: EmitterContext): boolean {
   switch (ref.kind) {
     case 'model':
       return true;
+    case 'enum':
+      return ctx !== undefined && isRemappedEnum(ctx, ref.name);
     case 'primitive':
       return hasFormatConversion(ref);
     case 'array':
@@ -344,23 +387,38 @@ export function needsNullGuard(ref: TypeRef, ctx?: EmitterContext): boolean {
   }
 }
 
+/**
+ * Whether the serializer converts `ref` because of its format: a timestamp or
+ * a big integer, or an array of them (`convertElements` converts each item).
+ * A map of such values passes through, so it does not count.
+ *
+ * The interface emitter and `buildSkipFormatFields` use these checks to decide
+ * if a field keeps the type of the existing SDK. They must see each value that
+ * the serializer converts. If they do not, the interface keeps `string[]`
+ * while the deserializer returns `Date[]`.
+ */
 export function hasFormatConversion(ref: TypeRef): boolean {
   switch (ref.kind) {
     case 'primitive':
       return ref.format === 'date-time' || ref.format === 'int64';
     case 'nullable':
       return hasFormatConversion(ref.inner);
+    case 'array':
+      return hasFormatConversion(ref.items);
     default:
       return false;
   }
 }
 
+/** Whether `ref` is a timestamp or an array of timestamps (see `hasFormatConversion`). */
 export function hasDateTimeConversion(ref: TypeRef): boolean {
   switch (ref.kind) {
     case 'primitive':
       return ref.format === 'date-time';
     case 'nullable':
       return hasDateTimeConversion(ref.inner);
+    case 'array':
+      return hasDateTimeConversion(ref.items);
     default:
       return false;
   }
@@ -565,28 +623,33 @@ export function planDeserializeField(
   } else {
     fallbackForNullable = 'undefined';
   }
-  let expr = skip ? wireAccess : deserializeExpression(field.type, wireAccess, ctx, fallbackForNullable);
-
-  // Baseline-declared Date for an IR `string` field: the interface body
-  // uses the baseline's `Date` (line 392 in models.ts), so the serializer
-  // must convert with `new Date(...)`. The IR type doesn't carry the
-  // `format: date-time` here (the spec just said `type: string`), so
-  // `deserializeExpression` would otherwise return the raw wire access.
-  const baselineField = baselineDomain?.fields?.[domain];
+  // An optional, nullable nested value can be missing on older payloads.
+  // Preserve the distinction between absent and explicitly cleared.
   if (
-    !skip &&
-    expr === wireAccess &&
-    baselineField?.type === 'Date' &&
-    field.type.kind === 'primitive' &&
-    field.type.type === 'string'
+    field.type.kind === 'nullable' &&
+    field.type.inner.kind === 'model' &&
+    (!field.required || baselineDomainField?.optional || (baselineDomain && !baselineDomainField)) &&
+    (!baselineDomainField || (baselineDomainField.optional && baselineDomainAcceptsNull))
   ) {
-    expr = `new Date(${wireAccess})`;
+    fallbackForNullable = wireAccess;
   }
+  const expr = skip ? wireAccess : deserializeExpression(field.type, wireAccess, ctx, fallbackForNullable);
 
   const isNewField = baselineDomain && !baselineDomain.fields?.[domain];
-  const effectivelyOptional = !field.required || isNewField;
+  // An API can require a collection that older SDK responses still omit.
+  // Guard the conversion using the wire interface we actually emitted.
+  const effectivelyOptional = !field.required || isNewField || baselineResponse?.fields?.[wire]?.optional;
 
-  const guard = planDeserializeGuard(field, expr, wireAccess, effectivelyOptional, isNewField, baselineResponse, ctx);
+  const guard = planDeserializeGuard(
+    field,
+    expr,
+    wireAccess,
+    effectivelyOptional,
+    isNewField,
+    baselineResponse,
+    ctx,
+    baselineDomainField?.optional ?? false,
+  );
   return { line: emitAssignment(domain, expr, wireAccess, guard), skip: false };
 }
 
@@ -598,6 +661,7 @@ function planDeserializeGuard(
   isNewField: boolean | null | undefined,
   baselineResponse: BaselineInterface | undefined,
   ctx: EmitterContext,
+  domainFieldOptional: boolean | null | undefined,
 ): GuardStrategy {
   if (effectivelyOptional && expr !== wireAccess && needsNullGuard(field.type, ctx)) {
     const fallback = field.type.kind === 'nullable' ? 'null' : 'undefined';
@@ -608,7 +672,17 @@ function planDeserializeGuard(
     const wire = wireFieldName(field.name);
     const responseFieldInfo = baselineResponse?.fields?.[wire];
     const responseFieldOptional = responseFieldInfo?.optional ?? false;
-    const needsFallback = responseFieldOptional || !!isNewField;
+    // Required maps are collections. Older payloads can omit them, and the
+    // generated response type keeps that optionality on the next run.
+    // Keep the empty map default when the generated SDK becomes the baseline.
+    if (responseFieldOptional && field.type.kind === 'map') return { kind: 'coalesce', fallback: '{}' };
+    // Only fabricate a default (e.g. `''`) when the emitted DOMAIN field is
+    // required — it must carry a value. When the domain field is optional
+    // (preserved from a baseline that declared it optional, even though the IR
+    // marks it required), coalescing to `''` violates the `?:` contract and
+    // changes runtime behavior vs. the hand-written serializer (an absent value
+    // was `undefined`, not `''`). Pass through instead so `undefined` is kept.
+    const needsFallback = (responseFieldOptional || !!isNewField) && !domainFieldOptional;
     const fallback = needsFallback ? defaultForType(field.type) : null;
     if (fallback) {
       return { kind: 'coalesce', fallback };
@@ -642,23 +716,16 @@ export function planSerializeField(
   } else {
     fallbackForNullable = 'undefined';
   }
-  let expr = skip ? domainAccess : serializeExpression(field.type, domainAccess, ctx, fallbackForNullable);
-
-  // Symmetric to `planDeserializeField`: when the baseline declares the
-  // domain field as `Date` but the IR carries a plain `string`, the
-  // serializer must call `.toISOString()` so the wire form gets a string
-  // back. Without this, the serializer assigns a `Date` model field into
-  // a `string` wire field — TS2322.
-  const baselineField = baselineDomain?.fields?.[domain];
+  // On optional request fields, omission and an explicit null have
+  // different API semantics. Keep both through date and model conversions.
   if (
-    !skip &&
-    expr === domainAccess &&
-    baselineField?.type === 'Date' &&
-    field.type.kind === 'primitive' &&
-    field.type.type === 'string'
+    field.type.kind === 'nullable' &&
+    !field.required &&
+    (!baselineWireField || (baselineWireField.optional && baselineWireAcceptsNull))
   ) {
-    expr = field.required ? `${domainAccess}.toISOString()` : `${domainAccess}?.toISOString()`;
+    fallbackForNullable = domainAccess;
   }
+  const expr = skip ? domainAccess : serializeExpression(field.type, domainAccess, ctx, fallbackForNullable);
 
   const isNewSerField = baselineDomain && !baselineDomain.fields?.[domain];
   const effectivelyOptionalSer = !field.required || isNewSerField;
@@ -758,7 +825,9 @@ function planSerializeGuard(
     // correct and compat-faithful: `undefined` omits the field (matching the
     // hand-written serializers) and an explicit `null` is preserved. Inventing
     // `?? null` here would send `description: null` for an omitted optional
-    // field, turning a partial update into an unintended clear.
+    // field, turning a partial update into an unintended clear (and
+    // `organization_id: null` for an absent optional, non-nullable-per-spec
+    // body field — a wire behavior change).
     const wireFieldIsRequired2 = baselineWireRequired(responseBaselineField2, field);
     if (fieldEffectivelyOptional && wireFieldIsRequired2) {
       // The wire side may not accept `null` (e.g. `metadata?: Record<...>`).
@@ -795,6 +864,9 @@ function emitAssignment(lhs: string, expr: string, accessExpr: string, guard: Gu
 
 interface SerializerContext {
   modelToService: Map<string, string>;
+  /** Enum name → IR service, so a remapped enum's domain type can be imported
+   *  from its owning service directory. */
+  enumToService: Map<string, string>;
   resolveDir: (irService: string | undefined) => string;
   dedup: Map<string, string>;
   skippedSerializeModels: Set<string>;
@@ -911,6 +983,18 @@ export function buildSerializerImports(
       lines.push(`import { deserialize${depName}, serialize${depName} } from '${rel}';`);
     }
   }
+
+  // Type imports for any remapped enum the model deserializes — the file-local
+  // mapper's return type (domain, e.g. `): DirectoryState =>`) and its param
+  // type (wire companion, e.g. `(value: DirectoryStateResponse)`). Both are
+  // declared in the same interface file.
+  for (const enumName of collectRemappedEnumDeps(model, sctx.ctx)) {
+    const enumDir = sctx.resolveDir(sctx.enumToService.get(enumName));
+    const enumInterfacePath = `src/${enumDir}/interfaces/${fileName(enumName)}.interface.ts`;
+    lines.push(
+      `import type { ${enumName}, ${wireEnumName(enumName)} } from '${relativeImport(serializerPath, enumInterfacePath)}';`,
+    );
+  }
   lines.push('');
   return lines;
 }
@@ -1014,6 +1098,19 @@ function catchAllSerializeLine(catchAll: Field, ctx: EmitterContext): string {
   return `  ...Object.fromEntries(Object.entries(${access} ?? {}).map(([key, value]) => [key, ${converted}] as const)),`;
 }
 
+/**
+ * The fields of `model` whose wire value the serializer keeps, with no format
+ * conversion: a big integer that the existing SDK declares with another type
+ * (`number`). A timestamp always converts.
+ *
+ * An SDK that declares `bigint` has the converted type already. The generator
+ * writes that type on the first run, so the conversion must stay on each
+ * later run. Without it, the deserializer returns a `number` for a `bigint`
+ * field.
+ *
+ * The serializer tests call this function too (see tests.ts), so that a test
+ * expects the value that the serializer returns.
+ */
 export function buildSkipFormatFields(model: Model, baselineDomain: BaselineInterface | undefined): Set<string> {
   const skipFormatFields = new Set<string>();
   if (baselineDomain) {
@@ -1022,6 +1119,7 @@ export function buildSkipFormatFields(model: Model, baselineDomain: BaselineInte
       const baselineField = baselineDomain.fields?.[fieldName(field.name)];
       if (baselineField && !baselineField.type.includes('Date') && hasFormatConversion(field.type)) {
         if (hasDateTimeConversion(field.type)) continue;
+        if (/\bbigint\b/.test(baselineField.type)) continue;
         skipFormatFields.add(field.name);
       }
     }
@@ -1103,6 +1201,11 @@ export function emitSerializerBody(
       lines.push(`const ${namedKeysConstant(domainName)} = new Set<string>([${namedKeys.join(', ')}]);`);
       lines.push('');
     }
+    // File-local wire→domain mappers for remapped enum fields, emitted before
+    // the deserializer that calls them (see deserializeExpression's enum case).
+    for (const enumName of collectRemappedEnumDeps(model, ctx)) {
+      lines.push(...renderEnumMapper(enumName, ctx, 'deserialize'), '');
+    }
     const seenDeserFields = new Set<string>();
     const deserParamPrefix = model.fields.length === 0 ? '_' : '';
     lines.push(`export const deserialize${domainName} = ${typeParams.decl}(`);
@@ -1124,6 +1227,9 @@ export function emitSerializerBody(
 
   if (!effectiveShouldSkipSerialize) {
     if (!shouldSkipDeserialize) lines.push('');
+    for (const enumName of collectRemappedEnumDeps(model, ctx)) {
+      lines.push(...renderEnumMapper(enumName, ctx, 'serialize'), '');
+    }
     const serParamPrefix = model.fields.length === 0 ? '_' : '';
     lines.push(`export const serialize${domainName} = ${typeParams.decl}(`);
     lines.push(`  ${serParamPrefix}model: ${domainName}${typeParams.usage},`);

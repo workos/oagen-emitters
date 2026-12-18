@@ -2,7 +2,14 @@ import { tsStringLiteral, tsPropertyName, tsPropertyAccess } from './strings.js'
 import { docComment } from './utils.js';
 import type { EmitterContext, GeneratedFile, Model } from '@workos/oagen';
 import { loadRawSpec } from '../shared/model-utils.js';
-import { fileName, wireInterfaceName, toPascalCase, toCamelCase } from './naming.js';
+import {
+  fileName,
+  wireInterfaceName,
+  toPascalCase,
+  toCamelCase,
+  type DiscriminatedFixtureBranch,
+  type DiscriminatedTestBranch,
+} from './naming.js';
 import { createServiceDirResolver } from './utils.js';
 
 /**
@@ -585,6 +592,75 @@ export function generateDiscriminatedFiles(
     files.push(buildSerializerFile(plan, ctx));
   }
   return files;
+}
+
+/**
+ * Map each discriminated model to the wire-field set + discriminator value of
+ * its FIRST variant, so the fixture generator can emit one valid branch rather
+ * than merging every variant's fields. `FieldSpec.name` and
+ * `discriminatorProperty` are raw OpenAPI keys (wire/snake_case), matching the
+ * `wireFieldName(field.name)` the fixture pass compares against.
+ *
+ * Scoped to pure `oneOf` inline unions (`inlineUnion`), where branches carry
+ * MUTUALLY EXCLUSIVE fields (e.g. `{ active: true; access_token } |
+ * { active: false; error }`) so a merged fixture is genuinely impossible. The
+ * `allOf [base, oneOf]` shapes share a common base and their merged fixture is
+ * already a valid superset of one variant; narrowing them would wrongly drop
+ * that variant's own fields, so leave those untouched.
+ */
+export function discriminatedFixtureBranches(
+  plans: Map<string, DiscriminatedPlan>,
+): Map<string, DiscriminatedFixtureBranch> {
+  const out = new Map<string, DiscriminatedFixtureBranch>();
+  for (const [name, plan] of plans) {
+    const { shape } = plan;
+    if (!shape.inlineUnion) continue;
+    if (shape.variants.length === 0) continue;
+    const first = shape.variants[0];
+    const keepWire = new Set<string>([shape.discriminatorProperty]);
+    for (const f of shape.baseFields) keepWire.add(f.name);
+    for (const f of first.fields) keepWire.add(f.name);
+    const discriminatorValue = first.discriminatorIsBoolean
+      ? first.discriminatorValue === 'true'
+      : first.discriminatorValue;
+    out.set(name, { discriminatorWire: shape.discriminatorProperty, discriminatorValue, keepWire });
+  }
+  return out;
+}
+
+/**
+ * Like {@link discriminatedFixtureBranches}, but returns EVERY branch (not just
+ * the first) so the test generator can exercise each arm of a union response.
+ * Same `inlineUnion`-only scoping — the `allOf [base, oneOf]` shapes merge to a
+ * valid superset and don't need per-branch coverage. Skips unions with a single
+ * variant, since the generated happy-path test already covers that arm.
+ */
+export function discriminatedTestBranches(
+  plans: Map<string, DiscriminatedPlan>,
+): Map<string, DiscriminatedTestBranch[]> {
+  const out = new Map<string, DiscriminatedTestBranch[]>();
+  for (const [name, plan] of plans) {
+    const { shape } = plan;
+    if (!shape.inlineUnion) continue;
+    if (shape.variants.length < 2) continue;
+    const branches: DiscriminatedTestBranch[] = [];
+    for (const variant of shape.variants) {
+      const keepWire = new Set<string>([shape.discriminatorProperty]);
+      for (const f of shape.baseFields) keepWire.add(f.name);
+      for (const f of variant.fields) keepWire.add(f.name);
+      const discriminatorValue = variant.discriminatorIsBoolean
+        ? variant.discriminatorValue === 'true'
+        : variant.discriminatorValue;
+      branches.push({
+        discriminatorWire: shape.discriminatorProperty,
+        discriminatorDomain: shape.discriminatorPropertyDomain,
+        discriminatorValue,
+        keepWire,
+      });
+    }
+    out.set(name, branches);
+  }
+  return out;
 }
 
 function buildInterfaceFile(plan: DiscriminatedPlan, _ctx: EmitterContext): GeneratedFile {

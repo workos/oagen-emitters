@@ -228,7 +228,7 @@ function loadGitTrackedFiles(rootDir: string): Set<string> {
   }
 }
 
-function isProtected(text: string): boolean {
+export function isProtected(text: string): boolean {
   // Look in the first 800 chars only — markers belong at file top.
   const head = text.slice(0, 800);
   return /@oagen-ignore-file\b/.test(head);
@@ -242,7 +242,7 @@ function isAutogen(text: string): boolean {
 
 const CLASS_RE = /^\s*export\s+(?:abstract\s+)?class\s+([A-Z][\w$]*)/gm;
 const INTERFACE_RE = /^\s*export\s+interface\s+([A-Z][\w$]*)/gm;
-const TYPE_ALIAS_RE = /^\s*export\s+type\s+([A-Z][\w$]*)\s*=/gm;
+const TYPE_ALIAS_RE = /^\s*export\s+type\s+([A-Z][\w$]*)\s*[=<]/gm;
 // Picks up both standard declarations (`export function deserializeX(...)`)
 // and arrow-style consts (`export const deserializeX = (...) =>`). The
 // latter is the workos-node house style for serializers, including the
@@ -291,6 +291,18 @@ function extractDeclarations(text: string, relPath: string, surface: LiveSurface
   }
   for (const m of text.matchAll(CONST_FN_RE)) {
     surface.functions.set(m[1], relPath);
+  }
+
+  // Aliased models delegate their conversion to a canonical serializer.
+  // Subsequent runs still need the named re-export as an import target.
+  for (const clause of text.matchAll(/^export\s*\{([^}]+)\}\s*from\s*['"]/gm)) {
+    for (const entry of clause[1].split(',')) {
+      const exported = entry
+        .trim()
+        .split(/\s+as\s+/)
+        .at(-1);
+      if (exported && /^(?:serialize|deserialize)[A-Z]\w*$/.test(exported)) surface.functions.set(exported, relPath);
+    }
   }
 
   // `export const X = { Member: 'value', ... } as const;` — capture the

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Model, TypeRef, EmitterContext, GeneratedFile, Operation, Service } from '@workos/oagen';
-import { planOperation } from '@workos/oagen';
+import { planOperation, walkTypeRef } from '@workos/oagen';
 import { mapTypeRef, mapWireTypeRef, isInlineEnum } from './type-map.js';
 import {
   fieldName,
@@ -11,6 +11,7 @@ import {
   wireInterfaceName,
   resolveMethodName,
   isAdoptedModelName,
+  isHandOwnedModel,
   buildServiceNameMap,
 } from './naming.js';
 import {
@@ -45,8 +46,13 @@ import {
   emitSerializerBody,
   hasDateTimeConversion,
 } from './field-plan.js';
-import { liveSurfaceHasExistingSdk, liveSurfaceHasManagedFile, liveSurfaceInterfacePath } from './live-surface.js';
-import { isNodeOwnedService, isHandOwnedType } from './options.js';
+import {
+  isProtected,
+  liveSurfaceHasExistingSdk,
+  liveSurfaceHasManagedFile,
+  liveSurfaceInterfacePath,
+} from './live-surface.js';
+import { isNodeOwnedService, isHandOwnedType, isRemappedEnum, wireEnumName } from './options.js';
 import {
   groupByMount,
   buildResolvedLookup,
@@ -56,7 +62,7 @@ import {
 } from '../shared/resolved-ops.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { collectWrapperResponseModels } from './wrappers.js';
-import { resolveResourceClassName } from './resources.js';
+import { ignoredResourceMethodNames, resolveResourceClassName, resolveResourceDir } from './resources.js';
 import { unionAliasLines, variantDispatchOf, variantNames } from './variant-dispatch.js';
 
 // ---------------------------------------------------------------------------
@@ -85,6 +91,11 @@ function buildSharedContext(models: Model[], ctx: EmitterContext): SharedModelCo
   enrichGenericDefaultsFromBaseline(genericDefaults, models, ctx, resolveDir, modelToService);
   const nonEventReachable = computeNonEventReachable(ctx.spec.services, models);
   const dedup = buildDeduplicationMap(models, ctx, nonEventReachable);
+  // Pagination metadata is normally omitted, except when a plain response
+  // references it. Such a response cannot alias a skipped pagination type.
+  for (const model of models) {
+    if (isListMetadataModel(model)) dedup.delete(model.name);
+  }
   return { modelToService, resolveDir, dedup, genericDefaults };
 }
 
@@ -168,6 +179,22 @@ function isSupportedFieldType(
     default:
       return true;
   }
+}
+
+/**
+ * True when a field type references a remapped enum (see enumValueRemaps). The
+ * wire interface must render such fields via `mapWireTypeRef` (→ the raw-wire
+ * `<Enum>Response`) rather than reuse the baseline type, which carries the
+ * remapped domain enum and would misdescribe the wire shape.
+ */
+function refReferencesRemappedEnum(ref: TypeRef, ctx: EmitterContext): boolean {
+  let found = false;
+  walkTypeRef(ref, {
+    enum: (r: { name: string }) => {
+      if (isRemappedEnum(ctx, r.name)) found = true;
+    },
+  });
+  return found;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,11 +284,7 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
     // Hand-owned types are declared in a hand-written file (e.g. generics the
     // spec cannot express). Never generate an interface for them; references
     // route to the existing declaration via its baseline source file.
-    if (
-      isHandOwnedType(ctx, model.name) ||
-      isHandOwnedType(ctx, resolveInterfaceName(model.name, ctx, { skipTypeAlias: true }))
-    )
-      continue;
+    if (isHandOwnedModel(ctx, model.name)) continue;
     const service = modelToService.get(model.name);
     const isOwnedModel = isNodeOwnedService(ctx, service);
     if (!isOwnedModel && !modelHasNewFields(model, ctx) && !forceGenerate.has(model.name)) continue;
@@ -361,6 +384,9 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
     }
     for (const dep of deps.enums) {
       importableNames.add(dep);
+      // Remapped enums carry a wire companion (`<Enum>Response`) declared in the
+      // same file; the wire interface references it.
+      if (isRemappedEnum(ctx, dep)) importableNames.add(wireEnumName(dep));
     }
 
     const typeDecls = new Map<string, string>();
@@ -504,8 +530,14 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
       const generatedPath = `src/${depDir}/interfaces/${fileName(dep)}.interface.ts`;
       const currentFilePath = `src/${dirName}/interfaces/${fileName(model.name)}.interface.ts`;
 
+      // A remapped enum also declares a wire companion (`<Enum>Response`) in the
+      // same interface file (see enums.ts); pull it in too so `*Response` fields
+      // that reference the raw-wire type resolve.
+      const enumImports = isRemappedEnum(ctx, dep) ? `${dep}, ${wireEnumName(dep)}` : dep;
+
       if (baselineSrc === currentFilePath) {
         importableNames.add(dep);
+        if (isRemappedEnum(ctx, dep)) importableNames.add(wireEnumName(dep));
         continue;
       }
 
@@ -516,7 +548,7 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
         relPath =
           depDir === dirName ? `./${fileName(dep)}.interface` : `../../${depDir}/interfaces/${fileName(dep)}.interface`;
       }
-      lines.push(`import type { ${dep} } from '${relPath}';`);
+      lines.push(`import type { ${enumImports} } from '${relPath}';`);
     }
     for (const [, imp] of crossServiceImports) {
       lines.push(`import type { ${imp.name} } from '${imp.relPath}';`);
@@ -638,6 +670,11 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
           if (seenWireFields.has(wireField)) continue;
           seenWireFields.add(wireField);
           const baselineField = baselineResponse?.fields?.[wireField];
+          // A remapped-enum field must reflect the raw-wire companion
+          // (`<Enum>Response`) on the wire interface; the baseline carries the
+          // remapped domain enum, so bypass baseline reuse and let
+          // `mapWireTypeRef` emit the wire name.
+          const isRemappedEnumField = refReferencesRemappedEnum(field.type, ctx);
           if (
             genericDefaults.has(model.name) &&
             baselineField &&
@@ -648,6 +685,7 @@ export function generateModels(models: Model[], ctx: EmitterContext, shared?: Sh
             const opt = baselineField.optional ? '?' : '';
             lines.push(`  ${wireField}${opt}: ${substituteGenericParam(baselineField.type, unresolvableNames)};`);
           } else if (
+            !isRemappedEnumField &&
             baselineField &&
             baselineTypeResolvable(baselineField.type, importableNames) &&
             baselineFieldCompatible(baselineField, field)
@@ -799,10 +837,12 @@ export function generateSerializers(
   models: Model[],
   ctx: EmitterContext,
   shared?: SharedModelContext,
+  discriminatedFiles: GeneratedFile[] = [],
 ): GeneratedFile[] {
   if (models.length === 0) return [];
 
   const { modelToService, resolveDir, dedup } = shared ?? buildSharedContext(models, ctx);
+  const enumToService = assignEnumsToServices(ctx.spec.enums, ctx.spec.services, ctx.spec.models, ctx);
   const files: GeneratedFile[] = [];
   const skippedSerializeModels = new Set<string>();
   const projectedModels = models.map((model) =>
@@ -913,11 +953,7 @@ export function generateSerializers(
     if (isListWrapperModel(model) && !serializerNonPaginatedRefs.has(model.name)) continue;
     if (discriminatedSerializerSkip?.has(model.name)) continue;
     // Hand-owned types keep their hand-written serializer (see generateModels).
-    if (
-      isHandOwnedType(ctx, model.name) ||
-      isHandOwnedType(ctx, resolveInterfaceName(model.name, ctx, { skipTypeAlias: true }))
-    )
-      continue;
+    if (isHandOwnedModel(ctx, model.name)) continue;
     const service = modelToService.get(model.name);
     const isOwnedModel = isNodeOwnedService(ctx, service);
     if (!isOwnedModel && !modelHasNewFields(model, ctx) && !forceGenerateSerializer.has(model.name)) continue;
@@ -1013,6 +1049,7 @@ export function generateSerializers(
 
     const sctx = {
       modelToService,
+      enumToService,
       resolveDir,
       dedup,
       skippedSerializeModels,
@@ -1057,7 +1094,7 @@ export function generateSerializers(
   // `*.serializer.ts` files in the same directory (e.g. hand-written option
   // serializers in an owned service) so we don't strand them from the barrel.
   const serializersByDir = new Map<string, Set<string>>();
-  for (const f of files) {
+  for (const f of [...files, ...discriminatedFiles]) {
     const match = f.path.match(/^src\/([^/]+)\/serializers\/(.+)\.serializer\.ts$/);
     if (!match) continue;
     const [, dir, stem] = match;
@@ -1081,7 +1118,12 @@ export function generateSerializers(
           // with generated exports.
           if (dirIsOwned) {
             const content = fs.readFileSync(path.join(serializersDir, entry), 'utf-8');
-            if (/auto-generated by oagen/i.test(content.slice(0, 400))) continue;
+            // Ignored serializers may expose helpers or compatibility aliases
+            // whose names do not correspond to a schema.
+            if (isProtected(content)) {
+              stems.add(stem);
+              continue;
+            }
             const serializerFns = [
               ...content.matchAll(/export\s+(?:const|function)\s+((?:de)?serialize[A-Za-z0-9_]+)/g),
             ].map((m) => m[1].replace(/^(?:de)?serialize/, ''));
@@ -1108,10 +1150,14 @@ export function generateSerializers(
 // Combined generation
 // ---------------------------------------------------------------------------
 
-export function generateModelsAndSerializers(models: Model[], ctx: EmitterContext): GeneratedFile[] {
+export function generateModelsAndSerializers(
+  models: Model[],
+  ctx: EmitterContext,
+  discriminatedFiles: GeneratedFile[] = [],
+): GeneratedFile[] {
   if (models.length === 0) return [];
   const shared = buildSharedContext(models, ctx);
-  return [...generateModels(models, ctx, shared), ...generateSerializers(models, ctx, shared)];
+  return [...generateModels(models, ctx, shared), ...generateSerializers(models, ctx, shared, discriminatedFiles)];
 }
 
 export function generatedResourceInterfaceModelNames(models: Model[], ctx: EmitterContext): Set<string> | undefined {
@@ -1173,7 +1219,12 @@ function buildGeneratedResourceModelUsage(
     }
     if (plans.length === 0) continue;
 
-    for (const { op, plan } of plans) {
+    // A preserved method already supplies its own models and serializers.
+    // Generate their dependencies only when a generated method also uses them.
+    const resourcePath = `src/${resolveResourceDir(service, ctx)}/${fileName(resourceClass)}.ts`;
+    const ignored = ignoredResourceMethodNames(ctx, resourcePath);
+    for (const { op, plan, method } of plans) {
+      if (ignored.has(method)) continue;
       if (plan.isPaginated && op.pagination && op.httpMethod === 'get') {
         let itemName = op.pagination.itemType.kind === 'model' ? op.pagination.itemType.name : undefined;
         if (itemName) {

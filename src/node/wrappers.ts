@@ -8,12 +8,17 @@ import { buildNodePathExpression } from './path-expression.js';
 /**
  * Generate TypeScript wrapper method lines for union split operations.
  */
-export function generateWrapperMethods(resolvedOp: ResolvedOperation, ctx: EmitterContext): string[] {
+export function generateWrapperMethods(
+  resolvedOp: ResolvedOperation,
+  ctx: EmitterContext,
+  ignored: ReadonlySet<string> = new Set(),
+): string[] {
   if (!resolvedOp.wrappers || resolvedOp.wrappers.length === 0) return [];
 
   const lines: string[] = [];
 
   for (const wrapper of resolvedOp.wrappers) {
+    if (ignored.has(toCamelCase(wrapper.name))) continue;
     lines.push('');
     emitWrapperMethod(lines, resolvedOp, wrapper, ctx);
   }

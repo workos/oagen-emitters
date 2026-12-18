@@ -132,7 +132,7 @@ describe('node: a DELETE operation that declares a response body', () => {
       [
         '  async deleteKey(options: DeleteKeyOptions): Promise<DeleteVaultKeyResponse> {',
         '    const { id } = options;',
-        '    const { data } = await this.workos.deleteWithResponse<DeleteVaultKeyResponseWire>(`/vault/v1/keys/${encodeURIComponent(id)}`);',
+        '    const { data } = await this.workos.deleteWithResponse<DeleteVaultKeyResponseWire>(`/vault/v1/keys/${encodePathParameter(id)}`);',
         '    return deserializeDeleteVaultKeyResponse(data);',
         '  }',
         '',
@@ -152,7 +152,7 @@ describe('node: a DELETE operation that declares a response body', () => {
   it('passes the query record itself, as `deleteWithResponse(path, query)` takes it', () => {
     // A GET passes an options object that holds the record under `query`.
     const query = '{ ...(options.versionCheck !== undefined && { version_check: options.versionCheck }) }';
-    const path = '`/vault/v1/kv/${encodeURIComponent(id)}`';
+    const path = '`/vault/v1/kv/${encodePathParameter(id)}`';
 
     expect(method(generateResource(deleteObjectOp), 'deleteObject')).toBe(
       [
@@ -220,6 +220,12 @@ describe('node: a DELETE operation that declares a response body', () => {
         "      expect(result.scheduledDeletion.toISOString()).toBe('2024-06-22T10:30:00.000Z');",
         '      expect(result.success).toBe(true);',
         '    });',
+        '',
+        "    it('throws when the API responds with an error', async () => {",
+        "      fetchOnce({ message: 'Bad Request' }, { status: 400 });",
+        '',
+        '      await expect(workos.vault.deleteKey({ id: "test_id" })).rejects.toThrow();',
+        '    });',
         '  });',
         '',
       ].join('\n'),
@@ -263,7 +269,7 @@ describe('node: a DELETE operation that declares no response body', () => {
       [
         '  async deleteSecret(options: DeleteSecretOptions): Promise<void> {',
         '    const { id } = options;',
-        '    await this.workos.delete(`/vault/v1/secrets/${encodeURIComponent(id)}`);',
+        '    await this.workos.delete(`/vault/v1/secrets/${encodePathParameter(id)}`);',
         '  }',
         '',
       ].join('\n'),
@@ -282,7 +288,7 @@ describe('node: a DELETE operation that declares no response body', () => {
       [
         '  async deleteObject(options: DeleteObjectOptions): Promise<void> {',
         '    const { id } = options;',
-        '    await this.workos.delete(`/vault/v1/kv/${encodeURIComponent(id)}`, { ...(options.versionCheck !== undefined && { version_check: options.versionCheck }) });',
+        '    await this.workos.delete(`/vault/v1/kv/${encodePathParameter(id)}`, { ...(options.versionCheck !== undefined && { version_check: options.versionCheck }) });',
         '  }',
         '',
       ].join('\n'),
@@ -325,6 +331,12 @@ describe('node: a DELETE operation that declares no response body', () => {
         '',
         "      expect(fetchMethod()).toBe('DELETE');",
         "      expect(new URL(String(fetchURL())).pathname).toBe('/vault/v1/secrets/test_id');",
+        '    });',
+        '',
+        "    it('throws when the API responds with an error', async () => {",
+        "      fetchOnce({ message: 'Bad Request' }, { status: 400 });",
+        '',
+        '      await expect(workos.vault.deleteSecret({ id: "test_id" })).rejects.toThrow();',
         '    });',
         '  });',
         '',

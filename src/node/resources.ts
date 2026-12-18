@@ -87,7 +87,11 @@ import {
 } from '../shared/resolved-ops.js';
 import { generateWrapperMethods, collectWrapperResponseModels } from './wrappers.js';
 import { mountTargetDescription } from '../shared/mount-docs.js';
-import { buildNodePathExpression } from './path-expression.js';
+import {
+  buildNodePathExpression,
+  ENCODE_PATH_PARAMETER_PATH,
+  ENCODE_PATH_PARAMETER_SOURCE,
+} from './path-expression.js';
 import { resolveWrapperParams } from '../shared/wrapper-utils.js';
 import { isNodeOwnedService, operationOverrideFor, planOperationFor } from './options.js';
 import { isDeleteWithoutResponse } from '../shared/delete-response.js';
@@ -439,6 +443,9 @@ function preferredBaselineTypeName(ctx: EmitterContext, typeName: string | undef
       }
     | undefined;
   const sourceFile = baselineTypeSourceFile(ctx, typeName);
+  // An SDK method can use an internal type omitted from the public barrel.
+  // Fall back to the IR for both the import and the signature in that case.
+  if (!sourceFile && !surface?.interfaces?.[typeName] && !surface?.typeAliases?.[typeName]) return undefined;
   for (const [alias, info] of Object.entries(surface?.typeAliases ?? {})) {
     if (info.value !== typeName) continue;
     if (sourceFile && info.sourceFile !== sourceFile) continue;
@@ -590,6 +597,28 @@ function deduplicateMethodNames(
   }
 }
 
+function renderBodyGroup(
+  group: NonNullable<Operation['parameterGroups']>[number],
+  bodyModel: Model,
+  specEnumNames: Set<string>,
+): string {
+  const members = new Set(group.variants.flatMap((v) => v.parameters.map((p) => p.name)));
+  const fields = bodyModel.fields.filter((f) => members.has(f.name));
+  const variants = group.variants.map((variant) => {
+    const selected = new Set(variant.parameters.map((p) => p.name));
+    const body = fields.map((field) => {
+      const name = fieldName(field.name);
+      if (!selected.has(field.name)) return `${name}?: never;`;
+      const opt = variant.optionalParameters?.includes(field.name) ? '?' : '';
+      const doc = field.deprecated ? '/** @deprecated */\n' : '';
+      return `${doc}${name}${opt}: ${mapParamType(field.type, specEnumNames)};`;
+    });
+    return `{\n${body.join('\n')}\n}`;
+  });
+  if (group.optional) variants.push(`{ ${fields.map((f) => `${fieldName(f.name)}?: never;`).join(' ')} }`);
+  return `(${variants.join(' | ')})`;
+}
+
 /**
  * Emit one interface/type file per generated options-object operation.
  * Placing the options type under `interfaces/` lets the per-service barrel
@@ -606,18 +635,52 @@ function generateOptionsInterfaces(service: Service, ctx: EmitterContext, specEn
     method: resolveMethodName(op, service, ctx),
   }));
 
+  const ignored = ignoredResourceMethodNames(
+    ctx,
+    `src/${serviceDir}/${fileName(resolveResourceClassName(service, ctx))}.ts`,
+  );
   for (const { op, plan, method } of plans) {
+    if (ignored.has(method)) continue;
     const resolvedOp = lookupResolved(op, resolvedLookup);
     const baselineMethod = baselineMethodFor(service, method, ctx);
     const optionInfo = optionsObjectInfo(service, method, op, plan, ctx, baselineMethod, resolvedOp);
-    if (!optionInfo?.generated) continue;
+    if (!optionInfo) continue;
+    // Generated list filters can gain query parameters after the first run.
+    // Keep hand-written and shared option types authoritative.
+    const optionsPath = `src/${serviceDir}/interfaces/${fileName(optionInfo.type)}.interface.ts`;
+    const refreshFilters =
+      plan.isPaginated &&
+      !plan.hasBody &&
+      op.pathParams.length === 0 &&
+      baselineTypeSourceFile(ctx, optionInfo.type) === optionsPath &&
+      liveSurfaceHasAutogenFile(optionsPath) &&
+      visibleQueryParamsForOptions(op, plan, resolvedOp).some(
+        (param) => !ctx.apiSurface?.interfaces?.[optionInfo.type]?.fields?.[fieldName(param.name)],
+      );
+    const bodyGroups = (op.parameterGroups ?? []).filter((group) => group.kind === 'body');
+    // An old single-variant options interface cannot represent a new
+    // request alternative. Only rebuild service-local option declarations.
+    const refreshGroups =
+      bodyGroups.length > 0 &&
+      optionInfo.type.endsWith('Options') &&
+      baselineTypeSourceFile(ctx, optionInfo.type) === optionsPath &&
+      (liveSurfaceHasAutogenFile(optionsPath) ||
+        bodyGroups.some((group) =>
+          group.variants.some((variant) =>
+            variant.parameters.some(
+              (param) => !ctx.apiSurface?.interfaces?.[optionInfo.type]?.fields?.[fieldName(param.name)],
+            ),
+          ),
+        ));
+    if (!optionInfo.generated && !refreshFilters && !refreshGroups) continue;
     // A baseline type of the same name normally means "hand-owned / preserved —
     // do not regenerate" (guards the alias-feedback loop). But when the op has
     // path params, the modernized resource folds them INTO the options object
     // (`const { organizationId, ...payload } = options`), so a body-only
     // baseline interface (from a legacy `(pathParam, options)` signature) is
     // definitionally incompatible. Regenerate it to include the path params.
-    if (op.pathParams.length === 0 && baselineTypeSourceFile(ctx, optionInfo.type)) continue;
+    if (!refreshGroups && !refreshFilters && op.pathParams.length === 0 && baselineTypeSourceFile(ctx, optionInfo.type))
+      continue;
 
     const optionsName = optionInfo.type;
     const optionFileStem = `${fileName(optionsName)}.interface`;
@@ -707,8 +770,17 @@ function generateOptionsInterfaces(service: Service, ctx: EmitterContext, specEn
 
     if (bodyInfo?.kind === 'model') {
       const bodyModel = ctx.spec.models.find((m) => m.name === bodyInfo.name);
+      const groups = bodyGroups.filter(
+        (group) =>
+          group.variants.length &&
+          group.variants.every((variant) =>
+            variant.parameters.every((p) => bodyModel?.fields.some((field) => field.name === p.name)),
+          ),
+      );
+      const groupNames = new Set(groups.flatMap((g) => g.variants.flatMap((v) => v.parameters.map((p) => p.name))));
       if (bodyModel) {
         for (const field of bodyModel.fields) {
+          if (groupNames.has(field.name)) continue;
           pushField(
             fieldName(field.name),
             field.required,
@@ -718,9 +790,20 @@ function generateOptionsInterfaces(service: Service, ctx: EmitterContext, specEn
           );
         }
       }
-      lines.push(`export interface ${optionsName}${plan.isPaginated ? ' extends PaginationOptions' : ''} {`);
-      lines.push(...headerParts);
-      lines.push('}');
+      if (groups.length && bodyModel) {
+        // Each mutually exclusive request group contributes one union.
+        // Explicit never fields also reject variables that mix variants.
+        const parts = headerParts.length ? [`{\n${headerParts.join('\n')}\n}`] : [];
+        if (plan.isPaginated) parts.push('PaginationOptions');
+        for (const group of groups) {
+          parts.push(renderBodyGroup(group, bodyModel, specEnumNames));
+        }
+        lines.push(`export type ${optionsName} = ${parts.join(' & ')};`);
+      } else {
+        lines.push(`export interface ${optionsName}${plan.isPaginated ? ' extends PaginationOptions' : ''} {`);
+        lines.push(...headerParts);
+        lines.push('}');
+      }
     } else if (bodyInfo?.kind === 'union') {
       const baseType = headerParts.length > 0 ? `{\n${headerParts.join('\n')}\n}` : '{}';
       lines.push(`export type ${optionsName} = ${baseType} & (${bodyInfo.typeStr});`);
@@ -828,6 +911,15 @@ export function generateResources(services: Service[], ctx: EmitterContext): Gen
     if (!isOwnedService && isServiceCoveredByExisting(service, ctx) && !hasMethodsAbsentFromBaseline(service, ctx))
       continue;
     files.push(...generateOptionsInterfaces(service, ctx, topLevelEnumNames));
+  }
+
+  // Any resource method that interpolates a path param calls the shared
+  // encodePathParameter helper. Emit the helper alongside the resources so a
+  // fresh SDK (or a fixture SDK in tests) is self-contained; when the target
+  // SDK already carries a hand-written copy, the live-surface filter drops
+  // this emission and the SDK's copy stays authoritative.
+  if (files.some((f) => f.content.includes('${encodePathParameter('))) {
+    files.push({ path: ENCODE_PATH_PARAMETER_PATH, content: ENCODE_PATH_PARAMETER_SOURCE });
   }
 
   return files;
@@ -986,7 +1078,7 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
     // compile errors. Redundant imports are harmless (eslint --fix prunes
     // them post-generation via `formatCommand`).
 
-    const baselinePaginatedItemType = existingOptions
+    const baselinePaginatedItemType = plan.isPaginated
       ? preferredBaselineTypeName(ctx, autoPaginatableItemType(baselineMethod?.returnType))
       : undefined;
     if (plan.isPaginated && baselinePaginatedItemType) {
@@ -1355,7 +1447,11 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
           for (const param of extraParams) {
             const camel = fieldName(param.name);
             const snake = wireFieldName(param.name);
-            lines.push(`  if (options.${camel} !== undefined) wire.${snake} = options.${camel};`);
+            const value =
+              param.type.kind === 'array' && param.explode === false
+                ? `options.${camel}.join(',')`
+                : `options.${camel}`;
+            lines.push(`  if (options.${camel} !== undefined) wire.${snake} = ${value};`);
           }
           lines.push('  return wire as PaginationOptions;');
           lines.push('};');
@@ -1414,7 +1510,7 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
     lines.push(...docComment(service.description));
   }
   lines.push(`export class ${serviceClass} {`);
-  lines.push('  constructor(private readonly workos: WorkOS) {}');
+  if (!ignoredMethodNames.has('constructor')) lines.push('  constructor(private readonly workos: WorkOS) {}');
 
   for (const { op, plan, method } of plans) {
     lines.push('');
@@ -1423,7 +1519,7 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
 
     // Emit union split wrapper methods (typed convenience methods for each variant)
     if (resolved?.wrappers && resolved.wrappers.length > 0) {
-      lines.push(...generateWrapperMethods(resolved, ctx));
+      lines.push(...generateWrapperMethods(resolved, ctx, ignoredMethodNames));
     }
   }
 
@@ -1433,6 +1529,14 @@ function generateResourceClass(service: Service, ctx: EmitterContext): Generated
   }
 
   lines.push('}');
+
+  // Path expressions (methods and wrappers alike) wrap every interpolated
+  // path param in the SDK's shared encodePathParameter helper; import it only
+  // when at least one rendered body actually uses it — the check runs on the
+  // assembled content because wrapper methods can introduce the only usage.
+  if (lines.some((line) => line.includes('${encodePathParameter('))) {
+    lines.splice(1, 0, "import { encodePathParameter } from '../common/utils/encode-path-parameter';");
+  }
 
   return { path: resourcePath, content: lines.join('\n'), skipIfExists: true };
 }
@@ -1667,7 +1771,14 @@ function renderMethod(
           // When the body is folded into an options-style param (not 'payload'),
           // expand individual fields so IDEs surface per-field documentation.
           if (bodyParamName !== 'payload' && bodyModel) {
+            // A baseline-preserved (curated) options type drops deprecated fields
+            // — the emitter is not regenerating the interface, so documenting a
+            // deprecated spec field would reference one the public type omits
+            // (e.g. AuditLogExportOptions has no `actors`). Mirror the curated
+            // baseline by skipping deprecated fields in that case.
+            const optionTypeIsCurated = optionInfo?.generated === false;
             for (const bField of bodyModel.fields) {
+              if (optionTypeIsCurated && bField.deprecated) continue;
               const fName = `${bodyParamName}.${fieldName(bField.name)}`;
               const deprecatedPrefix = bField.deprecated ? '(deprecated) ' : '';
               if (bField.description) {
@@ -1713,6 +1824,7 @@ function renderMethod(
     // matches the actual TypeScript signature (the overlay may use a
     // different model name than the OpenAPI schema).
     const documentedReturnType =
+      operationOverrideFor(ctx, op)?.returnType ??
       preferredBaselineReturnType(ctx, baselineClassMethod?.returnType) ??
       preferredBaselineReturnType(ctx, overlayMethod?.returnType);
     if (documentedReturnType) {
@@ -1732,7 +1844,8 @@ function renderMethod(
       docParts.push(`@returns {Promise<AutoPaginatable<${itemTypeName}>>}`);
     } else if (responseModel) {
       const returnTypeDoc = plan.isArrayResponse ? `${responseModel}[]` : responseModel;
-      docParts.push(`@returns {Promise<${returnTypeDoc}>}`);
+      const nullable = plan.hasBody && op.successResponses?.some((r) => r.statusCode === 204);
+      docParts.push(`@returns {Promise<${returnTypeDoc}${nullable ? ' | null' : ''}>}`);
     } else {
       docParts.push('@returns {Promise<void>}');
     }
@@ -1869,7 +1982,11 @@ function renderOptionsObjectMethod(
     Object.keys(getOpDefaults(resolvedOp)).length > 0 ||
     getOpInferFromClient(resolvedOp).length > 0;
   const queryExpr = hasQuery ? renderQueryExprWithOptions(visibleQueryParams, optionParam.optional, resolvedOp) : null;
-  const queryOptionsArg = queryExpr ? `, { query: ${queryExpr} }` : '';
+  // Forward declared request options. The transport owns retry keys.
+  const idempotencyFields = plan.isIdempotentPost ? ['...requestOptions'] : [];
+  const requestOptionsParam = idempotencyFields.length ? ', requestOptions: PostOptions = {}' : '';
+  const trailingOptionParts = [...idempotencyFields, ...(queryExpr ? [`query: ${queryExpr}`] : [])];
+  const queryOptionsArg = trailingOptionParts.length ? `, { ${trailingOptionParts.join(', ')} }` : '';
   // `WorkOS.delete(path, query)` and `WorkOS.deleteWithResponse(path, query)`
   // take the query record itself. Each other verb takes an options object
   // that holds the record under `query`.
@@ -1916,7 +2033,10 @@ function renderOptionsObjectMethod(
     lines.push(`        this.workos,`);
     lines.push(`        ${pathStr},`);
     lines.push(`        deserialize${itemType},`);
+    // The HTTP helper otherwise adds order=desc even to cursor-only lists.
+    const omitOrder = !op.queryParams.some((p) => p.name === 'order');
     lines.push(`        ${listOptionsExpr},`);
+    if (omitOrder) lines.push(`        { query: ${listOptionsExpr} },`);
     lines.push(`      ),`);
     lines.push(`      (params) =>`);
     lines.push(`        fetchAndDeserialize<${wireType}, ${itemType}>(`);
@@ -1924,6 +2044,7 @@ function renderOptionsObjectMethod(
     lines.push(`          ${pathStr},`);
     lines.push(`          deserialize${itemType},`);
     lines.push(`          params,`);
+    if (omitOrder) lines.push(`          { query: params },`);
     lines.push(`        ),`);
     lines.push(`      ${listOptionsExpr},`);
     lines.push(`    );`);
@@ -1973,7 +2094,7 @@ function renderOptionsObjectMethod(
     }
 
     if (!responseModel) {
-      lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): Promise<void> {`);
+      lines.push(`  async ${method}(${renderOptionsParam(optionParam)}${requestOptionsParam}): Promise<void> {`);
       renderOptionsObjectDestructure(lines, [...pathBindings, ...queryBindings], 'payload');
       const bodyParam = renderOptionsObjectBodyFieldMap(lines, bodyFieldMap);
       bodyExpr = bodyArgExprWithParam(bodyExpr, bodyParam);
@@ -1985,14 +2106,15 @@ function renderOptionsObjectMethod(
     }
 
     const returnType = plan.isArrayResponse ? `${responseModel}[]` : responseModel;
-    const methodReturnType = override?.returnType ?? `Promise<${returnType}>`;
+    const canBeEmpty = op.successResponses?.some((r) => r.statusCode === 204);
+    const methodReturnType = override?.returnType ?? `Promise<${returnType}${canBeEmpty ? ' | null' : ''}>`;
     const wireType = plan.isArrayResponse ? `${wireInterfaceName(responseModel)}[]` : wireInterfaceName(responseModel);
     const returnExpr = plan.isArrayResponse
       ? `data.map(deserialize${responseModel})`
       : `deserialize${responseModel}(data)`;
     const finalReturnExpr = override?.returnDataProperty ? `${returnExpr}.${override.returnDataProperty}` : returnExpr;
 
-    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): ${methodReturnType} {`);
+    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}${requestOptionsParam}): ${methodReturnType} {`);
     renderOptionsObjectDestructure(lines, [...pathBindings, ...queryBindings], 'payload');
     const bodyParam = renderOptionsObjectBodyFieldMap(lines, bodyFieldMap);
     bodyExpr = bodyArgExprWithParam(bodyExpr, bodyParam);
@@ -2000,6 +2122,7 @@ function renderOptionsObjectMethod(
     lines.push(`      ${pathStr},`);
     lines.push(`      ${bodyExpr}${queryOptionsArg},`);
     lines.push('    );');
+    if (canBeEmpty) lines.push('    if (data == null) return null;');
     if (override?.returnExpression) {
       lines.push(`    const result = ${returnExpr};`);
       lines.push(`    return ${override.returnExpression};`);
@@ -2019,7 +2142,7 @@ function renderOptionsObjectMethod(
       : `deserialize${responseModel}(data)`;
     const finalReturnExpr = override?.returnDataProperty ? `${returnExpr}.${override.returnDataProperty}` : returnExpr;
 
-    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): ${methodReturnType} {`);
+    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}${requestOptionsParam}): ${methodReturnType} {`);
     renderOptionsObjectDestructure(lines, pathBindings);
     // POST/PUT/PATCH require the entity argument even without a request body —
     // the client signature is `post(path, entity, options?)`, so a body-less
@@ -2044,7 +2167,7 @@ function renderOptionsObjectMethod(
   // fall through to the positional renderVoidMethod, which is inconsistent with
   // the options-object surface the rest of an owned service uses.
   {
-    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}): Promise<void> {`);
+    lines.push(`  async ${method}(${renderOptionsParam(optionParam)}${requestOptionsParam}): Promise<void> {`);
     renderOptionsObjectDestructure(lines, pathBindings);
     const emptyBodyArg = httpMethodNeedsBody(op.httpMethod) ? ', {}' : '';
     lines.push(`    await this.workos.${op.httpMethod}(${pathStr}${emptyBodyArg}${queryOptionsArg});`);
@@ -2290,19 +2413,13 @@ function renderBodyMethod(
 
   lines.push(`  async ${method}(${paramsStr}): Promise<${returnType}> {`);
   if (plan.isIdempotentPost) {
-    if (hasCustomEncoding) {
-      lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}, ${entityType}>(`);
-      lines.push(`      ${pathStr},`);
-      lines.push(`      ${bodyExpr},`);
-      lines.push(`      { ...requestOptions${encodingOption} },`);
-      lines.push('    );');
-    } else {
-      lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}, ${entityType}>(`);
-      lines.push(`      ${pathStr},`);
-      lines.push(`      ${bodyExpr},`);
-      lines.push('      requestOptions,');
-      lines.push('    );');
-    }
+    // The transport supplies a retry key when the caller omits one.
+    const optionFields = ['...requestOptions', ...(hasCustomEncoding ? [encodingOption.slice(2)] : [])];
+    lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}, ${entityType}>(`);
+    lines.push(`      ${pathStr},`);
+    lines.push(`      ${bodyExpr},`);
+    lines.push(`      { ${optionFields.join(', ')} },`);
+    lines.push('    );');
   } else {
     if (hasCustomEncoding) {
       lines.push(`    const { data } = await this.workos.${op.httpMethod}<${wireType}, ${entityType}>(`);
