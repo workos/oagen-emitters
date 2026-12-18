@@ -249,9 +249,11 @@ export function serializeExpression(
  * - An array of timestamps, big integers or nested models. The models
  *   that a variant dispatcher reaches have such a field
  *   (`also_matched_lists`), and each item goes through `convert`.
- * - A map whose values hold a variant dispatcher or a remapped enum. Each value becomes the
- *   variant that its discriminator selects. A map of an ordinary model still
- *   passes through.
+ * - A map whose values hold a timestamp, a big integer, a remapped enum or a
+ *   variant dispatcher. Each value goes through `convert`: the interface
+ *   declares `Record<string, Date>` for a map of timestamps, as it declares
+ *   `Date[]` for an array of them. A map of an ordinary model still passes
+ *   through.
  */
 function convertElements(
   ref: Extract<TypeRef, { kind: 'array' | 'map' }>,
@@ -278,7 +280,7 @@ function convertsElements(ref: Extract<TypeRef, { kind: 'array' | 'map' }>, ctx:
   const needsConversion = (inner: TypeRef, inMap = false): boolean => {
     switch (inner.kind) {
       case 'primitive':
-        return !inMap && hasFormatConversion(inner);
+        return hasFormatConversion(inner);
       case 'enum':
         return ctx !== undefined && isRemappedEnum(ctx, inner.name);
       case 'model':
@@ -391,8 +393,8 @@ export function needsNullGuard(ref: TypeRef, ctx?: EmitterContext): boolean {
 
 /**
  * Whether the serializer converts `ref` because of its format: a timestamp or
- * a big integer, or an array of them (`convertElements` converts each item).
- * A map of such values passes through, so it does not count.
+ * a big integer, or an array or a map of them (`convertElements` converts
+ * each item and each value).
  *
  * The interface emitter and `buildSkipFormatFields` use these checks to decide
  * if a field keeps the type of the existing SDK. They must see each value that
@@ -407,12 +409,14 @@ export function hasFormatConversion(ref: TypeRef): boolean {
       return hasFormatConversion(ref.inner);
     case 'array':
       return hasFormatConversion(ref.items);
+    case 'map':
+      return hasFormatConversion(ref.valueType);
     default:
       return false;
   }
 }
 
-/** Whether `ref` is a timestamp or an array of timestamps (see `hasFormatConversion`). */
+/** Whether `ref` is a timestamp, or an array or a map of timestamps (see `hasFormatConversion`). */
 export function hasDateTimeConversion(ref: TypeRef): boolean {
   switch (ref.kind) {
     case 'primitive':
@@ -421,6 +425,8 @@ export function hasDateTimeConversion(ref: TypeRef): boolean {
       return hasDateTimeConversion(ref.inner);
     case 'array':
       return hasDateTimeConversion(ref.items);
+    case 'map':
+      return hasDateTimeConversion(ref.valueType);
     default:
       return false;
   }
@@ -777,7 +783,11 @@ function planSerializeGuard(
   const wire = wireFieldName(field.name);
   const domain = fieldName(field.name);
 
-  const shouldGuardSer = effectivelyOptionalSer || field.type.kind === 'nullable';
+  // The interface keeps a field optional when the existing SDK declares it so,
+  // also when the spec requires the field. A conversion reads the value
+  // (`.toISOString()`, `Object.entries`), so it needs the guard then too.
+  const declaredOptional = baselineDomain?.fields?.[domain]?.optional ?? false;
+  const shouldGuardSer = effectivelyOptionalSer || field.type.kind === 'nullable' || declaredOptional;
   if (expr !== domainAccess && needsNullGuard(field.type, ctx) && shouldGuardSer) {
     let fallback: string = field.type.kind === 'nullable' ? 'null' : 'undefined';
     // If the wire side is required but the field guard would otherwise emit
@@ -1003,9 +1013,9 @@ export function buildSerializerImports(
 
 /**
  * The type each field's serializer line converts. A named field converts its
- * own type, and a map passes through as it is. The catch-all map is the
- * exception: its lines convert every entry (`catchAllDeserializeLine`), so it
- * stands for its value type here and pulls in the helpers its values need.
+ * own type, and a map of models passes through as it is. The catch-all map is
+ * the exception: its lines convert every entry (`catchAllDeserializeLine`), so
+ * it stands for its value type here and pulls in the helpers its values need.
  * A map whose values hold a variant dispatcher does the same, because its
  * line converts each value (`convertElements`).
  *

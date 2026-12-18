@@ -246,11 +246,18 @@ describe('a serializer test follows the conversion of the values of a map', () =
     expect(passed).toHaveLength(2);
   });
 
-  it('makes no exact comparison for a request whose map the serializer converts', () => {
-    const suite = contentOf(generate(spec, ctx), SUITE);
+  it('gives the serializer of a request the domain values of a map, and compares the wire object in full', async () => {
+    const { files, errors, failed } = await generateAndRun(spec, ctx);
+    const suite = contentOf(files, SUITE);
     const request = suite.slice(suite.indexOf("describe('CreateDirectorySerializer'"));
-    expect(request).toContain('expect(serialized).toBeDefined();');
-    expect(request).not.toContain('objectContaining');
+    // The model has `active`, and the serializer writes `linked` again.
+    const mapped = "(String(value) === 'linked' ? 'active' : String(value) === 'unlinked' ? 'inactive' : value)";
+    expect(request).toContain(
+      `regionStates: Object.fromEntries(Object.entries(fixture.region_states).map(([key, value]) => [key, ${mapped}] as const)),`,
+    );
+    expect(request).toContain('expect(serialized).toEqual(expect.objectContaining(fixture));');
+    expect(errors).toBe('');
+    expect(failed).toEqual([]);
   });
 });
 
