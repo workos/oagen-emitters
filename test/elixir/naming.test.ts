@@ -21,9 +21,20 @@ describe('elixir request params keys', () => {
     expect(paramKey('Limit')).toBe('"Limit"');
   });
 
-  it('leaves the reserved-word guard on variables and struct fields', () => {
+  it('leaves the reserved-word guard on variables', () => {
     expect(varName('after')).toBe('after_');
-    expect(fieldName('after')).toBe('after_');
+  });
+});
+
+describe('elixir struct field names', () => {
+  it('keeps a reserved word, because a field is an atom, a keyword key or a name after a dot', () => {
+    expect(fieldName('after')).toBe('after');
+    expect(fieldName('end')).toBe('end');
+    expect(fieldName('use')).toBe('use');
+  });
+
+  it('changes the name to snake_case', () => {
+    expect(fieldName('organizationId')).toBe('organization_id');
   });
 });
 

@@ -325,6 +325,30 @@ describe('elixir/models', () => {
     expect(files[0].content).not.toContain('"createdAt" =>');
   });
 
+  it('keeps a reserved word as the name of a struct field', () => {
+    // `:after`, `after: value` and `struct.after` are valid Elixir. A guard
+    // that writes `after_` gives the field a name that is not the wire name.
+    const files = generate([
+      {
+        name: 'Cursors',
+        fields: [
+          { name: 'before', type: { kind: 'primitive', type: 'string' }, required: false },
+          { name: 'after', type: { kind: 'primitive', type: 'string' }, required: false },
+          { name: 'use', type: { kind: 'primitive', type: 'string' }, required: false },
+        ],
+      },
+    ]);
+    const content = files[0].content;
+    expect(content).toContain('    :after,');
+    expect(content).toContain('after: String.t() | nil');
+    expect(content).toContain('after: map["after"]');
+    expect(content).toContain('"after" => struct.after');
+    expect(content).toContain('use: map["use"]');
+    expect(content).toContain('"use" => struct.use');
+    expect(content).not.toContain('after_');
+    expect(content).not.toContain('use_');
+  });
+
   it('escapes doc terminators in descriptions', () => {
     const files = generate([
       {
