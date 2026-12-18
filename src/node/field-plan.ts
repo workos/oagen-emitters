@@ -308,7 +308,9 @@ function deserializePrimitive(ref: PrimitiveType, wireExpr: string): string {
 
 function serializePrimitive(ref: PrimitiveType, domainExpr: string): string {
   if (ref.format === 'date-time') return `${domainExpr}.toISOString()`;
-  if (ref.format === 'int64') return `String(${domainExpr})`;
+  // The wire type of a big integer is `number` (`mapWirePrimitive`), and the
+  // API reads a JSON number. `JSON.stringify` does not accept a bigint.
+  if (ref.format === 'int64') return `Number(${domainExpr})`;
   return domainExpr;
 }
 

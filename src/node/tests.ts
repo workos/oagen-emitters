@@ -566,14 +566,20 @@ function queryParamTestValue(
       typeof param.example === 'string' && enumValues.includes(param.example) ? param.example : enumValues[0];
     return typeof valid === 'string' ? tsStringLiteral(valid) : String(valid);
   }
+  // A big integer is a `bigint` in the options, unless the existing SDK
+  // declares the option with another type.
+  const isBigInteger =
+    isBigIntegerType(param.type) && (optionFieldType === undefined || /\bbigint\b/.test(optionFieldType));
   if (param.example !== undefined) {
     const isDateTime = param.type.kind === 'primitive' && param.type.format === 'date-time';
     if (isDateTime && optionFieldType !== 'string' && typeof param.example === 'string') {
       return `new Date(${tsStringLiteral(param.example)})`;
     }
+    if (isBigInteger && typeof param.example === 'number') return `BigInt(${param.example})`;
     return renderExampleLiteral(param.example);
   }
-  return fixtureValueForType(param.type, param.name, 'Options', modelMap) ?? "'test'";
+  const keeps: KeepsWireFormat = (model, field) => keepsWireFormat(ctx, model, field);
+  return fixtureValueForType(param.type, param.name, 'Options', modelMap, false, keeps, !isBigInteger) ?? "'test'";
 }
 
 /** Build test arguments for all path params (handles multiple path params). */
@@ -1309,7 +1315,11 @@ function buildFieldAssertions(
     // serializer (see `mapPrimitive` in type-map.ts). Asserting against a
     // string literal would fail Object.is — compare via `.toISOString()`.
     const isDateTime = isDateTimeFieldType(field.type);
-    const optional = field.type.kind === 'nullable' ? '?' : '';
+    // A big integer deserializes to a `bigint`, unless the field keeps the
+    // type of the existing SDK (see `KeepsWireFormat`).
+    const kept = keepsWireFormat(ctx, model, field);
+    const isBigInteger = isBigIntegerType(field.type) && !kept;
+    const optional = field.type.kind === 'nullable' || isDeclaredOptional(ctx, model, field) ? '?' : '';
     const fieldAccessor = isDateTime
       ? `${accessor}.${domainField}${optional}.toISOString()`
       : `${accessor}.${domainField}`;
@@ -1340,10 +1350,10 @@ function buildFieldAssertions(
         // that the deserializer converts needs its domain form instead.
         let literal: string | null = JSON.stringify(example);
         if (needsNullGuard(field.type, ctx)) {
-          literal = convertedExampleLiteral(field.type, example, ctx);
+          literal = convertedExampleLiteral(field.type, example, ctx, false, kept);
           // No assertion is better than a wrong one: the test cannot predict
-          // a model inside `held`, or a big integer (its type can come from
-          // the existing SDK). A top-level example keeps the raw comparison.
+          // a model inside `held`, or a value whose format does not agree
+          // with its example. A top-level example keeps the raw comparison.
           if (literal === null && (held || hasFormatConversion(field.type))) continue;
           literal ??= JSON.stringify(example);
         }
@@ -1356,18 +1366,22 @@ function buildFieldAssertions(
             ? tsStringLiteral(new Date(example).toISOString())
             : typeof example === 'string'
               ? tsStringLiteral(toDomain(example))
-              : String(example);
+              : isBigInteger && typeof example === 'number'
+                ? `BigInt(${example})`
+                : String(example);
         assertions.push(`expect(${fieldAccessor}).toBe(${exampleLiteral});`);
       }
       continue;
     }
-    const value = fixtureValueForType(field.type, field.name, model.name);
+    const value = fixtureValueForType(field.type, field.name, model.name, undefined, false, undefined, kept);
     if (value === null) continue;
     // Remap the wire enum literal (e.g. `'linked'`) to its domain value when
     // the field has no example and falls back to a generated fixture value.
     const first = field.type.kind === 'enum' ? field.type.values?.[0] : undefined;
     const remapped = enumRemap && typeof first === 'string' ? tsStringLiteral(toDomain(first)) : value;
-    assertions.push(`expect(${fieldAccessor}).toBe(${remapped});`);
+    // `toBe` compares an array by identity, so an array needs `toEqual`.
+    const matcher = remapped.startsWith('[') ? 'toEqual' : 'toBe';
+    assertions.push(`expect(${fieldAccessor}).${matcher}(${remapped});`);
   }
 
   // When no primitive assertions were found (e.g. wrapper types like
@@ -1402,28 +1416,31 @@ function buildFieldAssertions(
  * by item (see `convertElements` in field-plan.ts): an array of timestamps or
  * remapped enums, and a map of remapped enums.
  *
+ * `kept` is true when the field keeps the wire value of a big integer (see
+ * `KeepsWireFormat`).
+ *
  * Returns null when the test cannot predict the value: a model or a union has
- * its own domain shape, and a big integer keeps the type of the existing SDK
- * when there is one (`buildSkipFormatFields`).
+ * its own domain shape, and an example can disagree with its format.
  */
 function convertedExampleLiteral(
   type: TypeRef,
   example: unknown,
   ctx: EmitterContext | undefined,
   inMap = false,
+  kept = false,
 ): string | null {
   switch (type.kind) {
     case 'nullable':
-      return example === null ? 'null' : convertedExampleLiteral(type.inner, example, ctx, inMap);
+      return example === null ? 'null' : convertedExampleLiteral(type.inner, example, ctx, inMap, kept);
     case 'array': {
       if (!Array.isArray(example)) return null;
-      const items = example.map((item) => convertedExampleLiteral(type.items, item, ctx, inMap));
+      const items = example.map((item) => convertedExampleLiteral(type.items, item, ctx, inMap, kept));
       return items.some((item) => item === null) ? null : `[${items.join(', ')}]`;
     }
     case 'map': {
       if (!isPlainObject(example)) return null;
       const entries = Object.entries(example).map(([key, value]) => {
-        const literal = convertedExampleLiteral(type.valueType, value, ctx, true);
+        const literal = convertedExampleLiteral(type.valueType, value, ctx, true, kept);
         return literal === null ? null : `${tsStringLiteral(key)}: ${literal}`;
       });
       if (entries.some((entry) => entry === null)) return null;
@@ -1435,6 +1452,8 @@ function convertedExampleLiteral(
       if (type.format === 'date-time' && typeof example === 'string' && !Number.isNaN(Date.parse(example))) {
         return `new Date(${tsStringLiteral(new Date(example).toISOString())})`;
       }
+      if (type.format === 'int64' && kept) return JSON.stringify(example);
+      if (type.format === 'int64' && typeof example === 'number') return `BigInt(${example})`;
       return null;
     case 'enum': {
       const remap = ctx ? enumValueRemap(ctx, type.name) : undefined;
@@ -1509,6 +1528,11 @@ function catchAllFixtureAssertion(model: Model, deserialized: string, fixture: s
  * Returns null for types that cannot be deterministically generated.
  * When a modelMap is provided, recursively builds object literals for nested model types.
  * When wire is true, uses snake_case keys for nested model objects (wire format).
+ *
+ * A big integer is a `bigint` in the domain and a number on the wire. `kept`
+ * is true when the field keeps its wire value in the domain (see
+ * `KeepsWireFormat`), and `keeps` gives that decision for the fields of a
+ * nested model.
  */
 function fixtureValueForType(
   ref: TypeRef,
@@ -1516,10 +1540,12 @@ function fixtureValueForType(
   modelName: string,
   modelMap?: Map<string, Model>,
   wire?: boolean,
+  keeps?: KeepsWireFormat,
+  kept = false,
 ): string | null {
   switch (ref.kind) {
     case 'primitive':
-      return fixtureValueForPrimitive(ref.type, ref.format, name, modelName, wire);
+      return fixtureValueForPrimitive(ref.type, ref.format, name, modelName, wire, kept);
     case 'literal':
       return typeof ref.value === 'string' ? tsStringLiteral(ref.value) : String(ref.value);
     case 'enum':
@@ -1533,7 +1559,7 @@ function fixtureValueForType(
       // For arrays of primitives/enums, generate a single-element array assertion.
       // For arrays of models/complex types, return null to skip the assertion —
       // the fixture will have populated items that we can't predict here.
-      const itemValue = fixtureValueForType(ref.items, name, modelName, modelMap, wire);
+      const itemValue = fixtureValueForType(ref.items, name, modelName, modelMap, wire, keeps, kept);
       if (itemValue !== null) return `[${itemValue}]`;
       return null;
     }
@@ -1544,7 +1570,8 @@ function fixtureValueForType(
       const requiredFields = nested.fields.filter((f) => f.required);
       const entries: string[] = [];
       for (const field of requiredFields) {
-        const value = fixtureValueForType(field.type, field.name, nested.name, modelMap, wire);
+        const fieldKept = keeps?.(nested, field) ?? false;
+        const value = fixtureValueForType(field.type, field.name, nested.name, modelMap, wire, keeps, fieldKept);
         if (value === null) return null; // Can't build a complete object
         const key = wire ? wireFieldName(field.name) : fieldName(field.name);
         entries.push(`${key}: ${value}`);
@@ -1562,6 +1589,7 @@ function fixtureValueForPrimitive(
   name: string,
   modelName: string,
   wire?: boolean,
+  kept = false,
 ): string | null {
   switch (type) {
     case 'string':
@@ -1578,7 +1606,7 @@ function fixtureValueForPrimitive(
       if (name.includes('name')) return "'Test'";
       return tsStringLiteral(`test_${wireFieldName(name)}`);
     case 'integer':
-      return '1';
+      return format === 'int64' && !wire && !kept ? 'BigInt(1)' : '1';
     case 'number':
       return '1';
     case 'boolean':
@@ -1659,9 +1687,10 @@ function buildTestPayload(
     });
   const requiredFields = fields.filter((f) => f.required);
   // Only use fields that we can generate deterministic values for (primitives, enums, and nested models)
-  const usableRequired = requiredFields.filter(
-    (f) => fixtureValueForType(f.type, f.name, model.name, modelMap) !== null,
-  );
+  const keeps: KeepsWireFormat = (owner, field) => keepsWireFormat(ctx, owner, field);
+  const valueOf = (field: Field, wire: boolean): string | null =>
+    fixtureValueForType(field.type, field.name, model.name, modelMap, wire, keeps, keeps(model, field));
+  const usableRequired = requiredFields.filter((f) => valueOf(f, false) !== null);
 
   let chosenFields: typeof model.fields;
   if (requiredFields.length > 0) {
@@ -1673,9 +1702,7 @@ function buildTestPayload(
     // All-optional model (e.g. PATCH `Update<X>` bodies). Pick the first few
     // optional fields with available fixture values so the test asserts the
     // wire format instead of falling back to `expect(fetchBody()).toBeDefined()`.
-    const usableOptional = fields.filter(
-      (f) => !f.required && fixtureValueForType(f.type, f.name, model.name, modelMap) !== null,
-    );
+    const usableOptional = fields.filter((f) => !f.required && valueOf(f, false) !== null);
     if (usableOptional.length === 0) return null;
     chosenFields = usableOptional.slice(0, 2);
   }
@@ -1684,8 +1711,8 @@ function buildTestPayload(
   const snakeEntries: string[] = [];
 
   for (const field of chosenFields) {
-    const camelValue = fixtureValueForType(field.type, field.name, model.name, modelMap)!;
-    const wireValue = fixtureValueForType(field.type, field.name, model.name, modelMap, true)!;
+    const camelValue = valueOf(field, false)!;
+    const wireValue = valueOf(field, true)!;
     const camelKey = fieldName(field.name);
     const snakeKey = wireFieldName(field.name);
     camelEntries.push(`${camelKey}: ${camelValue}`);
@@ -1843,10 +1870,9 @@ function domainValueExpr(
  * need a wire→domain mapping the reconstruction doesn't apply, so either makes
  * the round-trip inexact — fall back to a `toBeDefined()` smoke check there.
  *
- * Two more values make it inexact. The serializer converts each value of a
- * map that holds a remapped enum or a variant dispatcher, and the
- * reconstruction passes a map through. The serializer writes a big integer as
- * a string, and a generated fixture holds a number.
+ * A map makes it inexact too, when the serializer converts each value of the
+ * map (a remapped enum or a variant dispatcher): the reconstruction passes a
+ * map through.
  */
 function isReconstructableTree(
   ref: TypeRef,
@@ -1866,8 +1892,7 @@ function isReconstructableTree(
     return model.fields.every((f) => isReconstructableField(model, f, modelMap, ctx, keeps, next));
   }
   if (ref.kind === 'map') return !needsNullGuard(ref, ctx);
-  if (ref.kind === 'primitive') return ref.format !== 'int64';
-  return ref.kind === 'literal';
+  return ref.kind === 'primitive' || ref.kind === 'literal';
 }
 
 /** `isReconstructableTree` for a field. A field that keeps its wire value passes through. */
@@ -1885,11 +1910,55 @@ function isReconstructableField(
 /**
  * Whether the serializer of `model` keeps the wire value of `field`, with no
  * format conversion. It does so for a big integer that the existing SDK
- * declares with another type (`buildSkipFormatFields`). A serializer test must
- * make the same decision, or it expects a value that the serializer does not
- * return.
+ * declares with another type (`buildSkipFormatFields`). A generated test must
+ * make the same decision, or it passes or expects a value of the wrong type.
  */
 type KeepsWireFormat = (model: Model, field: Field) => boolean;
+
+const keptFormatsByContext = new WeakMap<EmitterContext, Map<string, Set<string>>>();
+
+/** The decision of `KeepsWireFormat` for one field. Each model has one computation for each run. */
+function keepsWireFormat(ctx: EmitterContext | undefined, model: Model, field: Field): boolean {
+  if (!ctx) return false;
+  let byModel = keptFormatsByContext.get(ctx);
+  if (!byModel) {
+    byModel = new Map();
+    keptFormatsByContext.set(ctx, byModel);
+  }
+  let kept = byModel.get(model.name);
+  if (!kept) {
+    kept = buildSkipFormatFields(model, ctx.apiSurface?.interfaces?.[resolveInterfaceName(model.name, ctx)]);
+    byModel.set(model.name, kept);
+  }
+  return kept.has(field.name);
+}
+
+/**
+ * Whether the generated interface declares `field` as optional, although the
+ * spec requires it. The generator does so when the existing SDK declares the
+ * field as optional, and when the existing SDK has the model without the
+ * field (models.ts). A test must not read such a field as a value that is
+ * always there.
+ */
+function isDeclaredOptional(ctx: EmitterContext | undefined, model: Model, field: Field): boolean {
+  const interfaces = ctx?.apiSurface?.interfaces;
+  if (!ctx || !interfaces) return false;
+  const domainName = resolveInterfaceName(model.name, ctx);
+  const optionalIn = (name: string, key: string): boolean => {
+    const fields = interfaces[name]?.fields;
+    return fields !== undefined && fields[key]?.optional !== false;
+  };
+  return (
+    optionalIn(domainName, domainFieldName(field)) ||
+    optionalIn(wireInterfaceName(domainName), wireFieldName(field.name))
+  );
+}
+
+/** Whether `type` is a big integer, or a nullable one. */
+function isBigIntegerType(type: TypeRef): boolean {
+  if (type.kind === 'nullable') return isBigIntegerType(type.inner);
+  return type.kind === 'primitive' && type.format === 'int64';
+}
 
 /** The domain value of a remapped enum, read from the wire value at `access`. */
 function remappedEnumExpr(access: string, remap: Record<string, string>): string {
@@ -1946,20 +2015,25 @@ function mapValueDomainExpr(type: TypeRef, access: string, ctx: EmitterContext):
  * `int64` via `BigInt(...)`). Only meaningful for reconstructable fields.
  *
  * `keepsWireFormat` is the decision of the serializer for a big integer (see
- * `KeepsWireFormat`). Returns null when the test cannot predict the value of
- * a map that the deserializer converts (see `mapValueDomainExpr`).
+ * `KeepsWireFormat`). `declaredOptional` is true when the generated interface
+ * declares the field as optional, although the spec requires it. Returns null
+ * when the test cannot predict the value of a map that the deserializer
+ * converts (see `mapValueDomainExpr`).
  */
 function deserializeFieldAssertion(
   field: Field,
   ctx: EmitterContext | undefined,
   keepsWireFormat: boolean,
+  declaredOptional: boolean,
 ): string | null {
   const camel = domainFieldName(field);
   const wire = wireFieldName(field.name);
   // A nullable/optional field can deserialize to null/undefined when the wire
   // value is null, so the conversion (`.toISOString()`, `BigInt(...)`) must be
   // guarded — otherwise the generated assertion throws on a null fixture value.
-  const mayBeAbsent = field.type.kind === 'nullable' || !field.required;
+  // The same guard lets the assertion compile for a field that the interface
+  // declares as optional.
+  const mayBeAbsent = field.type.kind === 'nullable' || !field.required || declaredOptional;
   let t = field.type;
   if (t.kind === 'nullable') t = t.inner;
   // A remapped enum deserializes wire→domain, so the round-trip must map the
@@ -2064,15 +2138,7 @@ function generateSerializerTests(
 
   // The serializer keeps the wire value of a big integer that the existing
   // SDK declares with another type. Each test follows the same decision.
-  const keptFormats = new Map<string, Set<string>>();
-  const keepsWireFormat: KeepsWireFormat = (model, field) => {
-    let kept = keptFormats.get(model.name);
-    if (!kept) {
-      kept = buildSkipFormatFields(model, ctx.apiSurface?.interfaces?.[resolveInterfaceName(model.name, ctx)]);
-      keptFormats.set(model.name, kept);
-    }
-    return kept.has(field.name);
-  };
+  const keeps: KeepsWireFormat = (model, field) => keepsWireFormat(ctx, model, field);
 
   // Within a rewritten dir, cover EVERY testable model whose serializer file
   // exists on disk after this run — regenerated now, OR unchanged this run but
@@ -2213,7 +2279,7 @@ function generateSerializerTests(
         // bare `toBeDefined()`, which passes even when the mapping is wrong.
         const assertions = model.fields
           .filter((f) => f.required && isReconstructableFromWire(f.type))
-          .map((f) => deserializeFieldAssertion(f, ctx, keepsWireFormat(model, f)))
+          .map((f) => deserializeFieldAssertion(f, ctx, keeps(model, f), isDeclaredOptional(ctx, model, f)))
           .filter((assertion) => assertion !== null);
         lines.push(`describe('${domainName}Serializer', () => {`);
         lines.push("  it('deserializes correctly', () => {");
@@ -2238,8 +2304,7 @@ function generateSerializerTests(
         // recursively, through nested models and arrays — and assert the exact
         // serialized wire output when the shape round-trips losslessly.
         const fullyReconstructable =
-          model.fields.length > 0 &&
-          model.fields.every((f) => isReconstructableField(model, f, modelMap, ctx, keepsWireFormat));
+          model.fields.length > 0 && model.fields.every((f) => isReconstructableField(model, f, modelMap, ctx, keeps));
         const seen = new Set<string>();
         lines.push(`describe('${domainName}Serializer', () => {`);
         lines.push("  it('serializes correctly', () => {");
@@ -2249,7 +2314,7 @@ function generateSerializerTests(
           const camel = domainFieldName(field);
           if (seen.has(camel)) continue;
           seen.add(camel);
-          lines.push(`      ${camel}: ${domainValueFromWire(model, field, 'fixture', keepsWireFormat, modelMap)},`);
+          lines.push(`      ${camel}: ${domainValueFromWire(model, field, 'fixture', keeps, modelMap)},`);
         }
         lines.push('    };');
         lines.push(`    const serialized = serialize${domainName}(model as any);`);
