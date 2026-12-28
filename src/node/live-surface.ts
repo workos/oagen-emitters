@@ -516,6 +516,32 @@ export function classMethodsIn(text: string): Map<string, Set<string>> {
 }
 
 /**
+ * The classes of `generatedText` whose new members the AST merge of the
+ * engine adds to `existingText`, as one text.
+ *
+ * The merge adds each new field and method to a class that the two texts
+ * declare. It leaves the class as it is when a new member refers to
+ * `this.<name>` and the class has no member `<name>` (`shouldSkipDeepMerge`
+ * of the Node merge adapter), or when an `@oagen-ignore` region holds the
+ * class. This function does not read the members as the parser of the engine
+ * does. Thus it keeps a class only when the merge is sure to add its members:
+ * the generated class has no `this.<name>`, and the existing text has no
+ * `@oagen-ignore` region.
+ */
+export function classesThatMergeExtends(existingText: string, generatedText: string): string {
+  if (existingText.includes('@oagen-ignore-start')) return '';
+  const existing = new Set(parseClassesByLine(existingText.split('\n')).map((cls) => cls.name));
+  const lines = generatedText.split('\n');
+  const kept: string[] = [];
+  for (const cls of parseClassesByLine(lines)) {
+    if (!existing.has(cls.name)) continue;
+    const block = lines.slice(cls.declLine, cls.closeLine + 1);
+    if (!block.some((line) => /this\.\w/.test(line))) kept.push(...block);
+  }
+  return kept.join('\n');
+}
+
+/**
  * Extract the full source block of `method` (attached comments included) from
  * a parsed class. Returns null if the block cannot be delimited.
  */
