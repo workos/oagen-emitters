@@ -26,6 +26,8 @@ import {
 } from './discriminated-models.js';
 import {
   buildLiveSurface,
+  classesThatMergeExtends,
+  classMethodsIn,
   emptyLiveSurface,
   mergeGeneratedClassMethodsIntoExisting,
   setActiveLiveSurface,
@@ -44,6 +46,7 @@ import {
   toPascalCase,
 } from './naming.js';
 import { withNodeOperationOverrides } from './node-overrides.js';
+import { buildOperationsMap, clientAccessorsIn, type SdkMembers } from './manifest.js';
 import { markVariantDispatchers } from './variant-dispatch.js';
 import { lossyBaseViewOf, type LossyDiscriminatedBases } from '../shared/discriminated-base.js';
 import {
@@ -419,6 +422,94 @@ function readExistingSurfaceFile(surface: LiveSurface, relPath: string): string 
   } catch {
     return null;
   }
+}
+
+const CLIENT_PATH = 'src/workos.ts';
+
+/**
+ * The live surface of the directory that holds the SDK after the run.
+ *
+ * With a target, the output directory is a staging directory: the engine
+ * writes the run there, and then applies the run to the target. The surface
+ * of the run is then the staging directory, which does not hold the
+ * hand-maintained client and classes of the SDK.
+ */
+function sdkSurfaceAfterRun(ctx: EmitterContext, surface: LiveSurface): LiveSurface {
+  const { targetDir } = ctx;
+  if (!targetDir || path.resolve(targetDir) === path.resolve(surface.rootDir)) return surface;
+  return buildLiveSurface(targetDir);
+}
+
+/**
+ * The texts that hold the members of one SDK file after the run. A later
+ * text has priority when two texts declare one name.
+ *
+ * The rules are those of the writer of the engine (`writeFiles`). `onDisk` is
+ * the file of the SDK before the run, and `emitted` is the file of the run.
+ * `staged` tells that the engine applies the run to a target. The target
+ * pass does not read `skipIfExists`.
+ */
+function textsAfterRun(onDisk: string | null, emitted: GeneratedFile | undefined, staged: boolean): string[] {
+  if (!emitted) return onDisk === null ? [] : [onDisk];
+  if (onDisk === null) return [emitted.content];
+  // The writer does not change the file.
+  if ((emitted.skipIfExists && !staged) || onDisk.includes('@oagen-ignore-file')) return [onDisk];
+  // The writer replaces the file and keeps its `@oagen-ignore` regions. The
+  // emitter leaves out the members of such a region, so the two texts count.
+  if (emitted.overwriteExisting) return [onDisk, emitted.content];
+  // The writer merges the emitted text into the file. The merge removes no
+  // member, and it adds the members of some classes only.
+  return [classesThatMergeExtends(onDisk, emitted.content), onDisk];
+}
+
+/**
+ * The service accessors of the client and the methods of each class, as the
+ * SDK holds them after this run.
+ *
+ * The SDK is the target of the run, or the output directory when the run has
+ * no target (`sdkSurfaceAfterRun`). Each file of the SDK has the members that
+ * the writer of the engine leaves in it (`textsAfterRun`). The emitted text
+ * alone is not sufficient. The emitter leaves out the accessors that the
+ * baseline client has, and the engine merges the emitted client into the
+ * client of a target.
+ *
+ * A merge can add a member that this function does not count
+ * (`classesThatMergeExtends`). The operation of such a member gets its entry
+ * in the next run, when the member is in the file on disk.
+ *
+ * Returns undefined when the run has no client to read. The operations map
+ * then has each name that the emitter resolves.
+ */
+function sdkMembersAfterRun(ctx: EmitterContext, surface: LiveSurface): SdkMembers | undefined {
+  const emitted = getEmittedFiles(ctx);
+  const sdk = sdkSurfaceAfterRun(ctx, surface);
+  const textsOf = (relPath: string): string[] =>
+    textsAfterRun(readExistingSurfaceFile(sdk, relPath), emitted.get(relPath), sdk !== surface);
+
+  const clientTexts = textsOf(CLIENT_PATH);
+  if (clientTexts.length === 0) return undefined;
+  const accessors = new Map<string, string>();
+  for (const text of clientTexts) {
+    for (const [name, className] of clientAccessorsIn(text)) accessors.set(name, className);
+  }
+
+  const classPaths = new Set<string>();
+  for (const className of new Set(accessors.values())) {
+    const filePath = sdk.classes.get(className)?.filePath;
+    if (filePath) classPaths.add(filePath);
+  }
+  for (const file of emitted.values()) {
+    if (file.path.endsWith('.ts') && !/\.(?:spec|test)\.ts$/.test(file.path)) classPaths.add(file.path);
+  }
+  const methods = new Map<string, Set<string>>();
+  for (const relPath of classPaths) {
+    for (const text of textsOf(relPath)) {
+      for (const [name, found] of classMethodsIn(text)) {
+        methods.set(name, new Set([...(methods.get(name) ?? []), ...found]));
+      }
+    }
+  }
+  return { accessors, methods };
 }
 
 function extractRelativeImportPaths(content: string, fromPath: string): string[] {
@@ -965,10 +1056,13 @@ export const nodeEmitter: Emitter = {
     return result;
   },
 
-  // No operations map needed — the manifest belongs to the staging+target flow,
-  // which the literal `--output <SDK>` command does not use.
-  buildOperationsMap(): Record<string, never> {
-    return {};
+  // The engine calls this after every generate hook, so the emitted-files
+  // cache holds the whole run. The map then has only the names that the SDK
+  // has after the run (see `sdkMembersAfterRun`). With a target, the SDK is
+  // the target, and the engine writes the same map to the staging directory.
+  buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {
+    const nodeCtx = withNodeOperationOverrides(ctx);
+    return buildOperationsMap(spec, nodeCtx, sdkMembersAfterRun(nodeCtx, getSurface(nodeCtx)));
   },
 
   fileHeader(): string {
