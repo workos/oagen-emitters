@@ -26,6 +26,7 @@ import {
 } from './discriminated-models.js';
 import {
   buildLiveSurface,
+  classMethodsIn,
   emptyLiveSurface,
   mergeGeneratedClassMethodsIntoExisting,
   setActiveLiveSurface,
@@ -44,6 +45,7 @@ import {
   toPascalCase,
 } from './naming.js';
 import { withNodeOperationOverrides } from './node-overrides.js';
+import { buildOperationsMap, clientAccessorsIn, type SdkMembers } from './manifest.js';
 import { markVariantDispatchers } from './variant-dispatch.js';
 import { lossyBaseViewOf, type LossyDiscriminatedBases } from '../shared/discriminated-base.js';
 import {
@@ -419,6 +421,44 @@ function readExistingSurfaceFile(surface: LiveSurface, relPath: string): string 
   } catch {
     return null;
   }
+}
+
+const CLIENT_PATH = 'src/workos.ts';
+
+/**
+ * The service accessors of the client and the methods of each class, as the
+ * SDK holds them after this run.
+ *
+ * The client is the emitted one, or the one on disk when the run does not
+ * write it. A class has the methods of its file on disk and the methods of the
+ * text that the run emits for it. The union is correct for a file that the
+ * run writes in full too: the emitter leaves out the methods of an
+ * `@oagen-ignore` region, and the engine keeps that region in the file.
+ *
+ * Returns undefined when the run has no client to read. The operations map
+ * then has each name that the emitter resolves.
+ */
+function sdkMembersAfterRun(ctx: EmitterContext, surface: LiveSurface): SdkMembers | undefined {
+  const emitted = getEmittedFiles(ctx);
+  const clientText = emitted.get(CLIENT_PATH)?.content ?? readExistingSurfaceFile(surface, CLIENT_PATH);
+  if (clientText === null) return undefined;
+
+  const accessors = clientAccessorsIn(clientText);
+  const methods = new Map<string, Set<string>>();
+  const read = (text: string): void => {
+    for (const [name, found] of classMethodsIn(text)) {
+      methods.set(name, new Set([...(methods.get(name) ?? []), ...found]));
+    }
+  };
+  for (const className of new Set(accessors.values())) {
+    const filePath = surface.classes.get(className)?.filePath;
+    const text = filePath ? readExistingSurfaceFile(surface, filePath) : null;
+    if (text !== null) read(text);
+  }
+  for (const file of emitted.values()) {
+    if (file.path.endsWith('.ts') && !/\.(?:spec|test)\.ts$/.test(file.path)) read(file.content);
+  }
+  return { accessors, methods };
 }
 
 function extractRelativeImportPaths(content: string, fromPath: string): string[] {
@@ -965,10 +1005,12 @@ export const nodeEmitter: Emitter = {
     return result;
   },
 
-  // No operations map needed — the manifest belongs to the staging+target flow,
-  // which the literal `--output <SDK>` command does not use.
-  buildOperationsMap(): Record<string, never> {
-    return {};
+  // The engine calls this after every generate hook, so the emitted-files
+  // cache holds the whole run. The map then has only the names that the SDK
+  // has after the run (see `sdkMembersAfterRun`).
+  buildOperationsMap(spec: ApiSpec, ctx: EmitterContext) {
+    const nodeCtx = withNodeOperationOverrides(ctx);
+    return buildOperationsMap(spec, nodeCtx, sdkMembersAfterRun(nodeCtx, getSurface(nodeCtx)));
   },
 
   fileHeader(): string {

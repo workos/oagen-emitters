@@ -489,6 +489,32 @@ function parseClassesByLine(lines: string[]): ParsedClassLines[] {
   return classes;
 }
 
+// A method that a caller can use: no `private` or `protected` modifier, and
+// not a `get` or `set` accessor. The type parameters can hold a nested `>`
+// (`<T extends Record<string, unknown>>`), so the name only has to come
+// before `<` or `(`.
+const PUBLIC_METHOD_RE = /^ {2}(?:(?:public|static|override)\s+)*(?:async\s+)?([a-zA-Z_$][\w$]*)\s*[<(]/;
+
+/**
+ * The methods that a caller can use on each exported class of `text`.
+ *
+ * The scan counts code braces only (`parseClassesByLine`), so a brace in a
+ * doc comment or in a string does not end a class early.
+ */
+export function classMethodsIn(text: string): Map<string, Set<string>> {
+  const lines = text.split('\n');
+  const classes = new Map<string, Set<string>>();
+  for (const cls of parseClassesByLine(lines)) {
+    const methods = new Set<string>();
+    for (let j = cls.declLine + 1; j < cls.closeLine; j++) {
+      const name = lines[j].match(PUBLIC_METHOD_RE)?.[1];
+      if (name && name !== 'constructor' && !METHOD_KEYWORD_BLOCKLIST.has(name)) methods.add(name);
+    }
+    classes.set(cls.name, methods);
+  }
+  return classes;
+}
+
 /**
  * Extract the full source block of `method` (attached comments included) from
  * a parsed class. Returns null if the block cannot be delimited.
