@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.0](https://github.com/workos/oagen-emitters/compare/v0.31.0...v0.32.0) (2026-12-28)
+
+
+### Features
+
+* **node:** Write the operations map of the SDK manifest ([#367](https://github.com/workos/oagen-emitters/issues/367)) ([02f06dd](https://github.com/workos/oagen-emitters/commit/02f06ddec340d126554aef32c7cedde6c8ad2773))
+
 ## [0.31.0](https://github.com/workos/oagen-emitters/compare/v0.30.0...v0.31.0) (2026-12-18)
 
 
