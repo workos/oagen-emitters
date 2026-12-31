@@ -837,3 +837,105 @@ describe('generateTests for a mount target that has no IR service with its name'
     expect(content).not.toContain('pipes_provider');
   });
 });
+
+describe('generateTests request body assertions', () => {
+  const str = { kind: 'primitive', type: 'string' } as const;
+  const bool = { kind: 'primitive', type: 'boolean' } as const;
+  const bodyModels: Model[] = [
+    { name: 'FlagRule', fields: [{ name: 'id', type: str, required: true }] },
+    {
+      name: 'CreateFlagRule',
+      fields: [
+        { name: 'flag_slug', type: str, required: true },
+        { name: 'value', type: bool, required: true },
+      ],
+    },
+  ];
+  const flagRules: Service = {
+    name: 'FlagRules',
+    operations: [
+      {
+        name: 'createFlagRule',
+        httpMethod: 'post',
+        path: '/flag_rules',
+        pathParams: [],
+        queryParams: [],
+        headerParams: [],
+        requestBody: { kind: 'model', name: 'CreateFlagRule' },
+        response: { kind: 'model', name: 'FlagRule' },
+        errors: [],
+        injectIdempotencyKey: false,
+      },
+    ],
+  };
+  const bodySpec: ApiSpec = { ...spec, models: bodyModels, services: [flagRules] };
+  const bodyCtx: EmitterContext = { ...ctx, spec: bodySpec };
+  const testFileOf = (context: EmitterContext): string =>
+    generateTests(bodySpec, context).find((f) => f.path === 'tests/test_flag_rules.py')!.content;
+
+  // Ruff rule E712 rejects an equality comparison with `True` or `False`.
+  it('checks a required boolean body field with an identity check', () => {
+    const content = testFileOf(bodyCtx);
+    expect(content).toContain('assert body["flag_slug"] == "test_flag_slug"');
+    expect(content).toContain('assert body["value"] is True');
+    expect(content).not.toMatch(/[=!]= (True|False)\b/);
+  });
+
+  it('checks a boolean wrapper default with an identity check', () => {
+    const wrapperCtx: EmitterContext = {
+      ...bodyCtx,
+      resolvedOperations: [
+        {
+          operation: flagRules.operations[0],
+          service: flagRules,
+          methodName: 'create_flag_rule',
+          mountOn: 'FlagRules',
+          wrappers: [
+            {
+              name: 'create_disabled_flag_rule',
+              targetVariant: 'CreateFlagRule',
+              defaults: { value: false, target_type: 'organization' },
+              inferFromClient: [],
+              exposedParams: ['flag_slug'],
+              optionalParams: [],
+              responseModelName: 'FlagRule',
+            },
+          ],
+        },
+      ] as any,
+    };
+    const content = testFileOf(wrapperCtx);
+    expect(content).toContain('def test_create_disabled_flag_rule(');
+    expect(content).toContain('assert body["value"] is False');
+    expect(content).toContain('assert body["target_type"] == "organization"');
+    expect(content).not.toMatch(/[=!]= (True|False)\b/);
+  });
+
+  // A `const` field has a literal type. `true`, `false` and `null` are not
+  // Python names.
+  it('writes a boolean or null const body field as a Python literal', () => {
+    const constModels: Model[] = [
+      bodyModels[0],
+      {
+        name: 'CreateFlagRule',
+        fields: [
+          { name: 'kind', type: { kind: 'literal', value: 'rule' }, required: true },
+          { name: 'enabled', type: { kind: 'literal', value: true }, required: true },
+          { name: 'archived', type: { kind: 'literal', value: false }, required: true },
+          { name: 'parent', type: { kind: 'literal', value: null }, required: true },
+        ],
+      },
+    ];
+    const constSpec: ApiSpec = { ...bodySpec, models: constModels };
+    const content = generateTests(constSpec, { ...bodyCtx, spec: constSpec }).find(
+      (f) => f.path === 'tests/test_flag_rules.py',
+    )!.content;
+    expect(content).toContain('create_flag_rule(kind="rule", enabled=True, archived=False, parent=None)');
+    expect(content).toContain('assert body["kind"] == "rule"');
+    expect(content).toContain('assert body["enabled"] is True');
+    expect(content).toContain('assert body["archived"] is False');
+    expect(content).toContain('assert body["parent"] is None');
+    expect(content).not.toMatch(/\b(true|false|null)\b/);
+    expect(content).not.toMatch(/[=!]= (True|False|None)\b/);
+  });
+});
