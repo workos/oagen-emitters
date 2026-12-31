@@ -688,7 +688,7 @@ function generateServiceTest(
             const testVal = generateTestValue(f.type, f.name);
             // Only assert primitives (strings, numbers, booleans) — skip complex types
             if (f.type.kind === 'primitive' || f.type.kind === 'enum' || f.type.kind === 'literal') {
-              lines.push(`        assert body["${f.name}"] == ${testVal}`);
+              lines.push(bodyValueAssertion(f.name, testVal));
             } else {
               lines.push(`        assert "${f.name}" in body`);
             }
@@ -1209,7 +1209,7 @@ function emitWrapperTests(
       if (Object.keys(wrapper.defaults).length > 0) {
         lines.push('        body = json.loads(request.content)');
         for (const [key, value] of Object.entries(wrapper.defaults)) {
-          lines.push(`        assert body["${key}"] == ${pythonLiteral(value)}`);
+          lines.push(bodyValueAssertion(key, pythonLiteral(value)));
         }
       }
     }
@@ -1550,6 +1550,16 @@ function buildQueryEncodingAssertions(op: Operation, spec: ApiSpec): string[] {
 }
 
 /**
+ * Write the assertion that a request body key has the given Python literal.
+ * Ruff rules E711 and E712 reject `== None`, `== True` and `== False`, so
+ * these literals get an identity check.
+ */
+function bodyValueAssertion(key: string, literal: string): string {
+  const operator = literal === 'True' || literal === 'False' || literal === 'None' ? 'is' : '==';
+  return `        assert body["${key}"] ${operator} ${literal}`;
+}
+
+/**
  * Generate a representative Python value literal for a given type, for use in tests.
  */
 function generateTestValue(ref: TypeRef, name: string): string {
@@ -1586,7 +1596,9 @@ function generateTestValue(ref: TypeRef, name: string): string {
     case 'map':
       return '{}';
     case 'literal':
-      return typeof ref.value === 'string' ? `"${ref.value}"` : String(ref.value);
+      // `toPythonLiteral` writes `True`, `False` and `None`. `String` writes the
+      // JavaScript text, which is not valid Python.
+      return typeof ref.value === 'string' ? `"${ref.value}"` : toPythonLiteral(ref.value);
     case 'union':
       if (ref.variants.length > 0) return generateTestValue(ref.variants[0], name);
       return 'None';
